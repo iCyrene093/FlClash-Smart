@@ -28,6 +28,7 @@ permissions:
   contents: read
 
 env:
+  PYTHONUTF8: "1"
   FLUTTER_VERSION: '3.50.2'
   GO_VERSION: '1.27.3'
   LLVM_MINGW_VERSION: '20261104'
