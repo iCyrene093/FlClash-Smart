@@ -10,7 +10,7 @@ on:
         type: boolean
         default: true
       resume_run:
-        description: '可选，填写同源历史运行 ID，仅补建缺失的产物（平台选择 all）'
+        description: '可选，填写同源历史运行 ID，多个用逗号分隔，仅补建缺失的产物（平台选择 all）'
         type: string
         required: false
       build_target:
@@ -25,7 +25,7 @@ on:
         default: all
 
 concurrency:
-  group: sync-and-build
+  group: sync-and-build${{ inputs.resume_run && '-resume' || '' }}
   cancel-in-progress: false
 
 permissions:
@@ -49,6 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.check.outputs.matrix }}
+      downloads: ${{ steps.check.outputs.downloads }}
       need_build: ${{ steps.check.outputs.need_build }}
       target_tag: ${{ steps.check.outputs.target_tag }}
       upstream_tag: ${{ steps.check.outputs.upstream_tag }}
@@ -230,14 +231,17 @@ jobs:
           path: artifacts/
           pattern: artifact-*
 
-      - name: Recover matching builds from the selected run
+      - name: Recover completed platform packages
         if: inputs.resume_run != ''
-        uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: ${{ inputs.resume_run }}
-          path: artifacts/
-          pattern: artifact-*
+        env:
+          DOWNLOADS: ${{ needs.check.outputs.downloads }}
+        run: |
+          python - <<'PYTHON'
+          import json, os, subprocess
+          for run, name in json.loads(os.environ["DOWNLOADS"]):
+              subprocess.run(["gh", "run", "download", run, "--name", name,
+                              "--dir", f"artifacts/{name}"], check=True)
+          PYTHON
 
       - name: Merge manifests and verify packages
         id: merge
@@ -246,6 +250,10 @@ jobs:
       - name: Publish complete releases
         run: |
           if [[ "$EXISTING" != true ]]; then
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              echo "Another build already created $TAG"
+              exit 0
+            fi
             cat > release.md <<'EOF'
           ${{ needs.check.outputs.marker }}
           ## FlClash Smart ${{ needs.check.outputs.target_tag }}
