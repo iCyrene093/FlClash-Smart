@@ -256,10 +256,22 @@ jobs:
           ${{ needs.check.outputs.marker }}
           ## FlClash Smart ${{ needs.check.outputs.target_tag }}
 
-          - 客户端基于 [FlClash ${{ needs.check.outputs.upstream_tag }}](https://github.com/concord-net/FlClash/releases/tag/${{ needs.check.outputs.upstream_tag }}) 锁定的 Concord 内核。
-          - Smart 策略组支持 LightGBM、按 ASN 选路、训练样本采集及模型更新，特征表来自 [vernesong/mihomo](https://github.com/vernesong/mihomo/commit/${{ needs.check.outputs.smart_commit }})。
-          - Android 提供三种架构的 APK。Windows、macOS、Linux 均提供 AMD64 和 ARM64 安装包。
-          - 应用内更新来自 [${{ github.repository }}](https://github.com/${{ github.repository }}/releases)。文件校验见 SHA256SUMS.txt。
+          基于 [FlClash ${{ needs.check.outputs.upstream_tag }}](https://github.com/concord-net/FlClash/releases/tag/${{ needs.check.outputs.upstream_tag }}) 及其锁定的 [Concord 内核](https://github.com/concord-net/concord)。
+
+          ### Concord 已完成 Smart 策略组的完整功能适配
+
+          - **LightGBM 选路**。在 `type: smart` 组中设置 `uselightgbm: true` 即可使用内置模型。保留延迟探测、站点记忆、节点优先级和故障重试。
+          - **ASN 分组**。`prefer-asn` 支持按目标 ASN 汇总评分，共享网络和未知 ASN 回退到站点。
+          - **模型维护**。支持 `lgbm-url`、`lgbm-auto-update`、`lgbm-update-interval`，以及资源页手动更新和模型热加载。
+          - **训练样本**。支持 `collectdata`、`sample-rate` 和 `profile.smart-collector-size`。采集默认关闭，开启后本地 CSV 会包含域名、IP 和节点名。
+
+          [配置示例与特征说明](https://github.com/${{ github.repository }}#启用-smart) · [Smart 特征表来源](https://github.com/vernesong/mihomo/commit/${{ needs.check.outputs.smart_commit }})
+
+          ### 下载与升级
+
+          Android 提供 arm64、armv7 和 amd64 APK。Windows、macOS 和 Linux 均提供 amd64 和 arm64 安装包。Windows 请使用完整安装包或便携包，内核与配套组件需要一起升级。
+
+          应用内检查更新指向[本仓库](https://github.com/${{ github.repository }}/releases)。下载后可对照 `SHA256SUMS.txt` 核验文件。
           EOF
             gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "FlClash Smart $TAG" --notes-file release.md
           fi
