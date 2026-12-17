@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Source patcher for FlClash-Smart.
-Customizes upstream chen08209/FlClash source code:
-1. Updates update repository URL to refined-fish/FlClash-Smart.
+Customizes upstream concord-net/FlClash source code:
+1. Routes update checks and downloads to the repository running the build.
 2. Updates publisher URL and publisher name in Windows packaging config.
 3. Updates default configurations:
    - System proxy defaults to false (VPN and Network).
@@ -60,6 +60,7 @@ Customizes upstream chen08209/FlClash source code:
 import os
 import re
 import sys
+from pathlib import Path
 
 def apply_snippet_replacement(content: str, old_snippet: str, new_snippet: str, desc: str) -> str:
     """Replaces a snippet using exact match first, falling back to flexible whitespace regex."""
@@ -71,10 +72,9 @@ def apply_snippet_replacement(content: str, old_snippet: str, new_snippet: str, 
         print(f"  [+] Exact match applied: {desc}")
         return content_norm.replace(old_norm, new_norm)
 
-    # Whitespace-tolerant regex fallback
-    pattern = re.escape(old_norm)
-    pattern = re.sub(r"\\\s+", r"\\s+", pattern)
-    new_content, count = re.subn(pattern, new_norm, content_norm)
+    # Collapse whitespace runs before matching to avoid exponential backtracking.
+    pattern = r"\s+".join(re.escape(part) for part in re.split(r"\s+", old_norm))
+    new_content, count = re.subn(pattern, lambda _: new_norm, content_norm)
     if count > 0:
         print(f"  [+] Regex fallback applied: {desc}")
         return new_content
@@ -83,33 +83,86 @@ def apply_snippet_replacement(content: str, old_snippet: str, new_snippet: str, 
         return content_norm
 
 def patch_constant_dart(src_dir: str, target_repo: str):
-    path = os.path.join(src_dir, "lib", "common", "constant.dart")
-    if not os.path.exists(path):
-        print(f"[!] File not found: {path}")
-        return
-    with open(path, "r", encoding="utf-8", newline="") as f:
-        content = f.read()
+    if not re.fullmatch(r"[\w-]+/[\w.-]+", target_repo, re.ASCII):
+        raise ValueError(f"Invalid update repository: {target_repo}")
+    path = Path(src_dir, "lib", "common", "constant.dart")
+    content, count = re.subn(
+        r"""(?m)^const\s+(?:String\s+)?repository\s*=\s*['"][^'"]+['"]\s*;""",
+        f"const repository = '{target_repo}';",
+        path.read_text(encoding="utf-8"),
+    )
+    if count != 1:
+        raise ValueError(f"Expected one update repository in {path}, found {count}")
+    path.write_text(content, encoding="utf-8")
 
-    old_line = "const repository = 'chen08209/FlClash';"
-    new_line = f"const repository = '{target_repo}';"
-    content = apply_snippet_replacement(content, old_line, new_line, "Repository URL redirection")
 
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write(content)
+def patch_version(src_dir: str, tag: str):
+    match = re.fullmatch(r"v(\d+\.\d+\.\d+)(?:\.([1-9]\d*))?", tag)
+    if not match:
+        raise ValueError(f"Invalid Smart release tag: {tag}")
+    base, revision = match.groups(default="0")
+    root = Path(src_dir)
+
+    def replace_once(file, replacements):
+        path = root / file
+        content = path.read_text(encoding="utf-8")
+        for old, new in replacements:
+            if content.count(old) != 1:
+                raise ValueError(f"Expected one {old!r} in {path}")
+            content = content.replace(old, new)
+        path.write_text(content, encoding="utf-8")
+
+    # Dart pub and Windows CMake require SemVer. Android versionCode must
+    # keep growing even when a new upstream version resets the Smart revision.
+    build = 2030000000 + int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
+    path = root / "pubspec.yaml"
+    content, count = re.subn(
+        r"(?m)^version:.*$", f"version: {base}+{build}", path.read_text(encoding="utf-8")
+    )
+    if count != 1:
+        raise ValueError(f"Expected one version in {path}, found {count}")
+    path.write_text(content, encoding="utf-8")
+
+    replace_once("tool/package.dart", [
+        ("    context.buildName,", "    android ? context.version : context.buildName,"),
+        ("    context.buildNumber,", f"    android ? context.buildNumber : '{revision}',"),
+    ])
+    replace_once("tool/src/package/windows.dart", [
+        ("'APP_VERSION': context.pubspecVersion,", "'APP_VERSION': context.version,"),
+    ])
+    replace_once("windows/runner/Runner.rc", [
+        ("#define VERSION_AS_STRING FLUTTER_VERSION", f'#define VERSION_AS_STRING "{tag[1:]}"'),
+    ])
+
+    # The updater and packager share the asset validator. Keep +build distinct
+    # from the dotted revision even though GitHub rewrites '+' in asset names.
+    replace_once("lib/common/release_asset.dart", [
+        (r"^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$", r"^\d+\.\d+\.\d+(\.[1-9]\d*|-[0-9A-Za-z.]+)?$"),
+        ("bool namesReleaseFiles(String tag) =>",
+         "bool namesReleaseFiles(String tag) =>\n    (!tag.contains('+') || tag.contains('-')) &&"),
+    ])
+    replace_once("lib/common/release_version.dart", [
+        ("    this.prerelease = const [],", "    this.revision = 0,\n    this.prerelease = const [],"),
+        ("  final int patch;", "  final int patch;\n  final int revision;"),
+        (r"^v?(\d+)\.(\d+)\.(\d+)", r"^v?(\d+)\.(\d+)\.(\d+)(?:\.([1-9]\d*))?"),
+        ("      prerelease: match[4]?.split('.') ?? const [],",
+         "      revision: int.parse(match[4] ?? '0'),\n      prerelease: match[5]?.split('.') ?? const [],"),
+        ("build: match[5] == null ? 0 : int.parse(match[5]!),", "build: int.parse(match[6] ?? '0'),"),
+        ("      (patch, other.patch),", "      (patch, other.patch),\n      (revision, other.revision),"),
+        ("    return 'v$major.$minor.$patch$pre$rebuild';",
+         "    final suffix = revision == 0 ? '' : '.$revision';\n    return 'v$major.$minor.$patch$suffix$pre$rebuild';"),
+    ])
+
 
 def patch_make_config_yaml(src_dir: str, target_repo: str):
-    path = os.path.join(src_dir, "windows", "packaging", "exe", "make_config.yaml")
-    if not os.path.exists(path):
+    path = Path(src_dir, "windows", "packaging", "exe", "make_config.yaml")
+    if not path.exists():
         return
-    with open(path, "r", encoding="utf-8", newline="") as f:
-        content = f.read()
+    content = path.read_text(encoding="utf-8")
+    content = re.sub(r"(?m)^publisher_url:.*$", f"publisher_url: https://github.com/{target_repo}", content)
+    content = re.sub(r"(?m)^publisher:.*$", f"publisher: {target_repo.split('/')[0]}", content)
+    path.write_text(content, encoding="utf-8")
 
-    content = content.replace("publisher_url: https://github.com/chen08209/FlClash",
-                              f"publisher_url: https://github.com/{target_repo}")
-    content = content.replace("publisher: chen08209", "publisher: refined-fish")
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write(content)
-    print(f"[+] Patched Windows installer config in {path}")
 
 def patch_defaults(src_dir: str):
     # 1. lib/models/config.dart (systemProxy, onlyStatisticsProxy, openLogs)
@@ -245,7 +298,7 @@ const defaultSmartModelUrl =
         # geoAutoUpdate default to true, geoUpdateInterval default to 168
         content = apply_snippet_replacement(
             content,
-            """    @Default(false) @JsonKey(name: 'geo-auto-update') bool geoAutoUpdate,
+            """    @Default(true) @JsonKey(name: 'geo-auto-update') bool geoAutoUpdate,
     @Default(24) @JsonKey(name: 'geo-update-interval') int geoUpdateInterval,""",
             """    @Default(true) @JsonKey(name: 'geo-auto-update') bool geoAutoUpdate,
     @Default(168) @JsonKey(name: 'geo-update-interval') int geoUpdateInterval,""",
@@ -470,7 +523,7 @@ enum TriOption {
     GeneralOverrideKey.allowLan => l.allowLan,
     GeneralOverrideKey.geoXUrl => l.geoResources,
     GeneralOverrideKey.externalController => l.externalController,
-    GeneralOverrideKey.findProcessMode => l.findProcessMode,
+    GeneralOverrideKey.findProcessMode => l.alwaysFindProcess,
     GeneralOverrideKey.disableKeepAlive => l.disableKeepAlive,
   };
 }"""
@@ -523,7 +576,7 @@ enum TriOption {
         GeneralOverrideKey.findProcessMode => ToggleOverrideField(
           (config) => config.findProcessMode == FindProcessMode.always,
           (config, value) => config.copyWith(
-            findProcessMode: value ? FindProcessMode.always : FindProcessMode.off,
+            findProcessMode: value ? FindProcessMode.always : FindProcessMode.strict,
           ),
         ),
         GeneralOverrideKey.disableKeepAlive => ToggleOverrideField(
@@ -634,21 +687,31 @@ def patch_task_dart(src_dir: str):
     content = apply_snippet_replacement(content, old_ext, new_ext, "Preserve external-controller & decoupled secret")
 
     # 3. Ports, keep-alive, find-process-mode, and allow-lan:
-    old_ports = """  rawConfig['port'] = 0;
-  rawConfig['socks-port'] = 0;
-  rawConfig['keep-alive-interval'] = realPatchConfig.keepAliveInterval;
+    # v0.9.5 groups inbound fields with authentication. Keep the auth fields.
+    content = apply_snippet_replacement(
+        content,
+        """  'mixed-port': config.mixedPort,
+  'port': config.port,
+  'socks-port': config.socksPort,
+  'redir-port': config.redirPort,
+  'tproxy-port': config.tproxyPort,
+  'allow-lan': config.allowLan,""",
+        "",
+        "Handle inbound overrides separately from authentication"
+    )
+    old_ports = """  rawConfig['keep-alive-interval'] = realPatchConfig.keepAliveInterval;
   rawConfig['keep-alive-idle'] = realPatchConfig.keepAliveIdle;
   rawConfig['disable-keep-alive'] = realPatchConfig.disableKeepAlive;
   rawConfig['routing-mark'] = realPatchConfig.routingMark;
-  rawConfig['mixed-port'] = realPatchConfig.mixedPort;
-  rawConfig['port'] = realPatchConfig.port;
-  rawConfig['socks-port'] = realPatchConfig.socksPort;
-  rawConfig['redir-port'] = realPatchConfig.redirPort;
-  rawConfig['tproxy-port'] = realPatchConfig.tproxyPort;
-  rawConfig['find-process-mode'] = realPatchConfig.findProcessMode.name;
-  rawConfig['allow-lan'] = realPatchConfig.allowLan;"""
+  rawConfig.addAll(
+    inboundConfigOf(realPatchConfig, authentication: data.authentication),
+  );
+  rawConfig['find-process-mode'] = realPatchConfig.findProcessMode.name;"""
 
-    new_ports = """  // [FlClash-Smart] Preserve profile ports; only override if explicitly set (> 0)
+    new_ports = """  rawConfig.addAll(
+    inboundConfigOf(realPatchConfig, authentication: data.authentication),
+  );
+  // [FlClash-Smart] Preserve profile ports; only override if explicitly set (> 0)
   if (realPatchConfig.port > 0) rawConfig['port'] = realPatchConfig.port;
   if (realPatchConfig.socksPort > 0) rawConfig['socks-port'] = realPatchConfig.socksPort;
   if (realPatchConfig.redirPort > 0) rawConfig['redir-port'] = realPatchConfig.redirPort;
@@ -773,58 +836,6 @@ def patch_widgets_config_item(src_dir: str):
     with open(path, "r", encoding="utf-8", newline="") as f:
         content = f.read()
 
-    # 1. Add super.subtitle to ConfigToggleItem constructor and buildItem
-    old_toggle = """class ConfigToggleItem extends _ConfigItem<bool> {
-  const ConfigToggleItem({
-    super.key,
-    required super.selector,
-    required super.title,
-    required super.onChanged,
-    super.leading,
-  });
-
-  @override
-  Widget buildItem(
-    BuildContext context,
-    WidgetRef ref,
-    AppLocalizations appLocalizations,
-    bool value,
-  ) {
-    return ListItem.toggle(
-      leading: leading,
-      title: Text(title(appLocalizations)),
-      value: value,
-      onChanged: (value) => onChanged(ref, value),
-    );
-  }"""
-
-    new_toggle = """class ConfigToggleItem extends _ConfigItem<bool> {
-  const ConfigToggleItem({
-    super.key,
-    required super.selector,
-    required super.title,
-    required super.onChanged,
-    super.subtitle,
-    super.leading,
-  });
-
-  @override
-  Widget buildItem(
-    BuildContext context,
-    WidgetRef ref,
-    AppLocalizations appLocalizations,
-    bool value,
-  ) {
-    return ListItem.toggle(
-      leading: leading,
-      title: Text(title(appLocalizations)),
-      subtitle: buildSubtitle(appLocalizations),
-      value: value,
-      onChanged: (value) => onChanged(ref, value),
-    );
-  }"""
-    content = apply_snippet_replacement(content, old_toggle, new_toggle, "ConfigToggleItem subtitle support")
-
     # 2. Add super.subtitle to ConfigTextItem constructor and buildItem
     old_text_ctor = """class ConfigTextItem extends _ConfigItem<String> {
   const ConfigTextItem({
@@ -918,25 +929,8 @@ def patch_proxy_helpers(src_dir: str):
     if os.path.exists(proxies_path):
         with open(proxies_path, "r", encoding="utf-8", newline="") as f:
             content = f.read()
-        old_prox = """  final mixedPort = ref.watch(
-    patchClashConfigProvider.select((state) => state.mixedPort),
-  );
-  return ProxyState(
-    isStart: suspend ? false : isStart,
-    systemProxy: systemProxySelector.systemProxy,
-    bassDomain: systemProxySelector.bypassDomain,
-    port: mixedPort,
-  );"""
-        new_prox = """  final mixedPort = ref.watch(
-    patchClashConfigProvider.select((state) => state.mixedPort),
-  );
-  final effectivePort = mixedPort != 0 ? mixedPort : (globalState.runningMixedPort.value ?? 7890);
-  return ProxyState(
-    isStart: suspend ? false : isStart,
-    systemProxy: systemProxySelector.systemProxy,
-    bassDomain: systemProxySelector.bypassDomain,
-    port: effectivePort,
-  );"""
+        old_prox = "    port: mixedPort,"
+        new_prox = "    port: mixedPort != 0 ? mixedPort : (globalState.runningMixedPort.value ?? 7890),"
         content = apply_snippet_replacement(content, old_prox, new_prox, "proxies.dart ProxyState effective port")
         with open(proxies_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
@@ -1230,12 +1224,12 @@ class FindProcessModeItem extends ConsumerWidget {
   @override
   Widget build(BuildContext context, ref) {
     return ConfigOptionsItem<TriOption>(
-      title: (l) => l.findProcessMode,
+      title: (l) => l.alwaysFindProcess,
       options: TriOption.values,
       textBuilder: (option) => switch (option) {
         TriOption.keep => '不修改',
         TriOption.enable => '开启 (always)',
-        TriOption.disable => '关闭 (off)',
+        TriOption.disable => '关闭 (strict)',
       },
       selector: patchClashConfigProvider.select((state) {
         if (!state.generalOverrideKeys.contains(GeneralOverrideKey.findProcessMode)) {
@@ -1258,7 +1252,7 @@ class FindProcessModeItem extends ConsumerWidget {
                 generalOverrideKeys: keys,
                 findProcessMode: value == TriOption.enable
                     ? FindProcessMode.always
-                    : FindProcessMode.off,
+                    : FindProcessMode.strict,
               );
             }
           }),
@@ -1358,10 +1352,10 @@ class FindProcessModeItem extends ConsumerWidget {
     return [
       const DelayTestTimeoutItem(),
       _clashToggle(
-        title: (l) => l.findProcessMode,
+        title: (l) => l.alwaysFindProcess,
         select: (state) => state.findProcessMode == FindProcessMode.always,
         update: (state, value) => state.copyWith(
-          findProcessMode: value ? FindProcessMode.always : FindProcessMode.off,
+          findProcessMode: value ? FindProcessMode.always : FindProcessMode.strict,
         ),
       ),
       _appSettingToggle("""
@@ -1373,6 +1367,9 @@ class FindProcessModeItem extends ConsumerWidget {
       _appSettingToggle("""
         content = apply_snippet_replacement(content, old_conn, new_conn, "Update _connectionItems with FindProcessModeItem")
 
+        if content.count("_clashToggle(") == 1:
+            content = re.sub(r"(?ms)^ConfigToggleItem _clashToggle\(.*?^}\n\n", "", content)
+
         with open(general_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
 
@@ -1383,13 +1380,12 @@ def patch_dashboard_intranet_ip(src_dir: str):
     with open(path, "r", encoding="utf-8", newline="") as f:
         content = f.read()
 
-    # Import url_launcher, state, and material_new_shapes if not present
-    if "package:url_launcher/url_launcher.dart" not in content:
-        content = "import 'package:url_launcher/url_launcher.dart';\n" + content
     if "package:fl_clash/state.dart" not in content:
         content = "import 'package:fl_clash/state.dart';\n" + content
-    if "package:material_new_shapes/material_new_shapes.dart" not in content:
-        content = "import 'package:material_new_shapes/material_new_shapes.dart';\n" + content
+    if "package:fl_clash/enum/enum.dart" not in content:
+        content = "import 'package:fl_clash/enum/enum.dart';\n" + content
+    if "package:prism_ui/shapes/shapes.dart" not in content:
+        content = "import 'package:prism_ui/shapes/shapes.dart';\n" + content
 
     old_body = """    final localIp = ref.watch(localIpProvider);
     final allowLan = ref.watch(
@@ -1548,24 +1544,24 @@ def patch_dashboard_intranet_ip(src_dir: str):
 
     Future<void> showAllowLanMenu() async {
       final selected = await dialogs.showCommonDialog<TriOption>(
-        child: CommonDialog(
+        child: AlertDialog(
           title: appLocalizations.allowLan,
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 16),
           child: Wrap(
             children: [
               ListItem(
                 title: const Text('开启'),
-                trailing: allowLanMode == TriOption.enable ? GlyphIcon(AppGlyphs.check, size: 20) : null,
+                trailing: allowLanMode == TriOption.enable ? const GlyphIcon(AppGlyphs.check, size: 20) : null,
                 onTap: () => Navigator.of(context).pop(TriOption.enable),
               ),
               ListItem(
                 title: const Text('关闭'),
-                trailing: allowLanMode == TriOption.disable ? GlyphIcon(AppGlyphs.check, size: 20) : null,
+                trailing: allowLanMode == TriOption.disable ? const GlyphIcon(AppGlyphs.check, size: 20) : null,
                 onTap: () => Navigator.of(context).pop(TriOption.disable),
               ),
               ListItem(
                 title: const Text('不修改'),
-                trailing: allowLanMode == TriOption.keep ? GlyphIcon(AppGlyphs.check, size: 20) : null,
+                trailing: allowLanMode == TriOption.keep ? const GlyphIcon(AppGlyphs.check, size: 20) : null,
                 onTap: () => Navigator.of(context).pop(TriOption.keep),
               ),
             ],
@@ -1707,15 +1703,12 @@ def patch_resources_view(src_dir: str):
         with open(res_path, "r", encoding="utf-8", newline="") as f:
             content = f.read()
 
-        # Update _load to preload smart_model
-        content = apply_snippet_replacement(
-            content,
-            """      for (final type in GeoResource.values)
-        type.updatingKey: _geoFileInfo(type),""",
-            """      for (final type in GeoResource.values)
-        type.updatingKey: _geoFileInfo(type),
-      'smart_model': _smartModelFileInfo(),""",
-            "Preload smart_model in ResourcesView._load"
+        content = content.replace(
+            "    for (final type in GeoResource.values) type.updatingKey,",
+            "    for (final type in GeoResource.values) type.updatingKey,\n    'smart_model',",
+        ).replace(
+            "      read(join(query.homeDir, _geoFileName(type))),",
+            "      read(join(query.homeDir, _geoFileName(type))),\n    read(join(query.homeDir, 'Model.bin')),",
         )
 
         # Update resourceKeys in build
@@ -1730,43 +1723,7 @@ def patch_resources_view(src_dir: str):
         )
 
         # Add "覆写资源链接" switch and "Smart" section
-        old_sections = """            generateSection(
-              items: [
-                ListItem.toggle(
-                  title: Text(appLocalizations.autoUpdate),
-                  value: autoUpdate,
-                  onChanged: _updateAutoUpdate,
-                ),
-                if (autoUpdate)
-                  ListItem(
-                    title: Text(appLocalizations.resourceUpdateInterval),
-                    subtitle: Text('$updateInterval ${appLocalizations.hours}'),
-                    onTap: _updateInterval,
-                  ),
-              ],
-            ),
-            generateSection(
-              title: appLocalizations.geoResources,
-              items: [
-                for (final geoResource in GeoResource.values)
-                  _GeoResourceItem(geoResource, preloaded: _fileInfos),
-              ],
-            ),"""
-
-        new_sections = """            generateSection(
-              items: [
-                ListItem.toggle(
-                  title: Text(appLocalizations.autoUpdate),
-                  value: autoUpdate,
-                  onChanged: _updateAutoUpdate,
-                ),
-                if (autoUpdate)
-                  ListItem(
-                    title: Text(appLocalizations.resourceUpdateInterval),
-                    subtitle: Text('$updateInterval ${appLocalizations.hours}'),
-                    onTap: _updateInterval,
-                  ),
-                ListItem.toggle(
+        toggle = """                ListItem.toggle(
                   title: const Text('覆写资源链接'),
                   subtitle: const Text('开启后方可在此处自定义配置资源链接；关闭时优先使用配置文件中的链接'),
                   value: ref.watch(
@@ -1786,22 +1743,20 @@ def patch_resources_view(src_dir: str):
                     });
                   },
                 ),
-              ],
-            ),
-            generateSection(
-              title: appLocalizations.geoResources,
-              items: [
-                for (final geoResource in GeoResource.values)
-                  _GeoResourceItem(geoResource, preloaded: _fileInfos),
-              ],
-            ),
-            generateSection(
-              title: 'Smart',
-              items: [
-                _SmartModelResourceItem(preloaded: _fileInfos),
-              ],
-            ),"""
-        content = apply_snippet_replacement(content, old_sections, new_sections, "ResourcesView override switch and Smart section")
+"""
+        content = content.replace("                        if (autoUpdate)", toggle + "                        if (autoUpdate)")
+        anchor = "                  generateSliverSection(\n                    title: appLocalizations.iconSets,"
+        content = apply_snippet_replacement(
+            content, anchor,
+            """                  SliverToBoxAdapter(
+                    child: generateSection(
+                      title: 'Smart',
+                      items: [_SmartModelResourceItem(preloaded: _fileInfos)],
+                    ),
+                  ),
+""" + anchor,
+            "ResourcesView Smart section"
+        )
 
         # Replace _GeoResourceItem with adaptive read-only/edit behavior
         old_geo_item = """class _GeoResourceItem extends ConsumerWidget {
@@ -1898,7 +1853,7 @@ def patch_resources_view(src_dir: str):
     );
     if (!isOverridden) {
       await dialogs.showCommonDialog<void>(
-        child: CommonDialog(
+        child: AlertDialog(
           title: type.name,
           padding: const EdgeInsets.all(16),
           child: Column(
@@ -1923,7 +1878,7 @@ def patch_resources_view(src_dir: str):
                       await Clipboard.setData(ClipboardData(text: effectiveUrl));
                       if (context.mounted) {
                         Navigator.of(context).pop();
-                        context.showNotifier('已复制链接到剪贴板');
+                        dialogs.showBanner('已复制链接到剪贴板');
                       }
                     },
                     child: const Text('复制链接'),
@@ -2018,7 +1973,7 @@ class _SmartModelResourceItem extends ConsumerWidget {
     );
     if (!isOverridden) {
       await dialogs.showCommonDialog<void>(
-        child: CommonDialog(
+        child: AlertDialog(
           title: 'MODEL (LightGBM)',
           padding: const EdgeInsets.all(16),
           child: Column(
@@ -2043,7 +1998,7 @@ class _SmartModelResourceItem extends ConsumerWidget {
                       await Clipboard.setData(ClipboardData(text: effectiveUrl));
                       if (context.mounted) {
                         Navigator.of(context).pop();
-                        context.showNotifier('已复制链接到剪贴板');
+                        dialogs.showBanner('已复制链接到剪贴板');
                       }
                     },
                     child: const Text('复制链接'),
@@ -2143,9 +2098,9 @@ class _SmartModelResourceItem extends ConsumerWidget {
         await targetFile.delete();
       }
       await tmpFile.rename(targetFile.path);
-      dialogs.showNotifier('MODEL 更新成功');
+      dialogs.showBanner('MODEL 更新成功');
     } catch (e) {
-      dialogs.showNotifier('MODEL 更新失败: $e', level: MessageLevel.error);
+      dialogs.showBanner('MODEL 更新失败: $e', level: BannerLevel.error);
       rethrow;
     } finally {
       updatingKeys.stop('smart_model', op);
@@ -2442,11 +2397,13 @@ def patch_dashboard_current_outbound(src_dir: str):
                         trailing: [
                           Tooltip(
                             message: 'Web 控制面板',
-                            child: Material(
-                              color: colorScheme.primary,
-                              shape: const StadiumBorder(),
-                              clipBehavior: Clip.antiAlias,
-                              child: InkWell(
+                            child: DecoratedBox(
+                              decoration: ShapeDecoration(
+                                color: colorScheme.primary,
+                                shape: const StadiumBorder(),
+                              ),
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
                                 onTap: () {
                                   final clashConfig = ref.read(patchClashConfigProvider);
                                   final ext = clashConfig.externalController.value;
@@ -2605,10 +2562,12 @@ def update_bundled_assets(src_dir: str):
 
 def main():
     src_dir = sys.argv[1] if len(sys.argv) > 1 else "."
-    target_repo = sys.argv[2] if len(sys.argv) > 2 else "refined-fish/FlClash-Smart"
+    target_repo = sys.argv[2] if len(sys.argv) > 2 else os.getenv("GITHUB_REPOSITORY", "iCyrene093/FlClash-Smart")
 
     print(f"[+] Patching FlClash sources in: {src_dir} (target repo: {target_repo})")
     patch_constant_dart(src_dir, target_repo)
+    if len(sys.argv) > 3:
+        patch_version(src_dir, sys.argv[3])
     patch_make_config_yaml(src_dir, target_repo)
     patch_defaults(src_dir)
     patch_enum_dart(src_dir)
