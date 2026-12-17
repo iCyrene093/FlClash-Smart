@@ -51,6 +51,7 @@ jobs:
       matrix: ${{ steps.check.outputs.matrix }}
       downloads: ${{ steps.check.outputs.downloads }}
       need_build: ${{ steps.check.outputs.need_build }}
+      build_jobs: ${{ steps.check.outputs.build_jobs }}
       target_tag: ${{ steps.check.outputs.target_tag }}
       upstream_tag: ${{ steps.check.outputs.upstream_tag }}
       marker: ${{ steps.check.outputs.marker }}
@@ -72,7 +73,7 @@ jobs:
 
   build:
     needs: check
-    if: needs.check.outputs.need_build == 'true'
+    if: needs.check.outputs.need_build == 'true' && needs.check.outputs.build_jobs == 'true'
     name: Build ${{ matrix.platform }} ${{ matrix.arch }}
     strategy:
       fail-fast: false
@@ -203,6 +204,9 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [check, build]
+    if: >-
+      !cancelled() && needs.check.result == 'success' && needs.check.outputs.need_build == 'true' &&
+      (needs.build.result == 'success' || needs.check.outputs.build_jobs == 'false')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -227,6 +231,7 @@ jobs:
           fi
 
       - uses: actions/download-artifact@v4
+        if: needs.check.outputs.build_jobs == 'true'
         with:
           path: artifacts/
           pattern: artifact-*

@@ -113,6 +113,7 @@ if __name__ == "__main__":
     for run_id in resume.split(","):
         reusable_artifacts(run_id.strip(), upstream, commit, outputs["target_tag"], downloads)
     jobs = matrix(target, downloads)
+    outputs["build_jobs"] = bool(jobs["include"])
     outputs["matrix"] = json.dumps(jobs)
     outputs["downloads"] = json.dumps(list(downloads.values()))
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:

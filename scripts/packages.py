@@ -19,7 +19,7 @@ TARGETS = [
 def matrix(target, reuse=()):
     jobs = [dict(platform=p, arch=a, runner=r)
             for p, a, r in TARGETS if target in ("all", p) and f"artifact-{p}-{a}" not in reuse]
-    if not jobs:
+    if not jobs and target != "all":
         raise ValueError(f"No builds to schedule for target {target}")
     return {"include": jobs}
 
