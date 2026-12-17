@@ -1,0 +1,30 @@
+name: Notify Smart Changes Requiring Review
+
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: smart-review-notifications
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Notify maintainer of Smart source changes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SMART_NOTIFY_USER: ${{ vars.SMART_NOTIFY_USER || github.repository_owner }}
+          PYTHONUTF8: '1'
+        run: python scripts/notify_smart_changes.py

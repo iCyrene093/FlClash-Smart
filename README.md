@@ -70,3 +70,11 @@ proxy-groups:
 4. 手动运行工作流可选择平台或强制重建。补建时选择 `all`，在 `resume_run` 中填入运行 ID（多个 ID 用逗号分隔），即可复用同一分支、同一版本和相同源码的有效产物。
 
 感谢 [FlClash](https://github.com/concord-net/FlClash)、[Concord](https://github.com/concord-net/concord)、[vernesong/mihomo](https://github.com/vernesong/mihomo) 和 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)。
+
+## Smart 上游变更提醒
+
+每天北京时间 08:00，独立工作流会检查 vernesong/mihomo 的 `Prerelease-Alpha` 发布源码。Smart 推理、评分、统计、采集实现或其他文件中的 Smart 配置相关代码发生变化时，会创建 GitHub Issue 并 @仓库所有者，提示人工评估及适配 Concord。提醒附带比较范围、目标提交和文件列表，同一目标提交仅提醒一次，关闭 Issue 后也不会重复提醒。
+
+首次比较以当前 Rust 适配所参考的 `1348c4d2dee81f6941443b3d8b8a78a602b3d89c` 为基准，后续从最近一次提醒的提交继续比较。分类表、注释或重构也可能触发提醒，需要人工判断是否影响算法。模型文件单独更新不在本提醒范围内。
+
+默认通知 `@iCyrene093`。Fork 后默认通知 Fork 所有者，也可通过仓库 Actions 变量 `SMART_NOTIFY_USER` 指定接收提醒的 GitHub 用户。邮件或推送的送达方式取决于接收者的 GitHub 通知设置。
