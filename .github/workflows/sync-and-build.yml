@@ -10,12 +10,14 @@ on:
         type: boolean
         default: true
       build_target:
-        description: '构建目标平台 (all, android, windows)'
+        description: '构建目标平台'
         type: choice
         options:
           - all
           - android
           - windows
+          - linux
+          - macos
         default: all
 
 concurrency:
@@ -26,8 +28,10 @@ permissions:
   contents: read
 
 env:
-  FLUTTER_VERSION: '3.50.1'
-  GO_VERSION: '1.27.1'
+  FLUTTER_VERSION: '3.50.2'
+  GO_VERSION: '1.27.3'
+  LLVM_MINGW_VERSION: '20261104'
+  LLVM_MINGW_SHA256: 7d7f8387a8706639b0b47a629d6e23f8b3ef9acce67e9832b8cd4c5bb2816eab
   NDK_VERSION: r28c
 
 jobs:
@@ -38,6 +42,7 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     outputs:
+      matrix: ${{ steps.check.outputs.matrix }}
       need_build: ${{ steps.check.outputs.need_build }}
       target_tag: ${{ steps.check.outputs.target_tag }}
       upstream_tag: ${{ steps.check.outputs.upstream_tag }}
@@ -53,135 +58,103 @@ jobs:
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET: ${{ inputs.build_target || 'all' }}
           FORCE_BUILD: ${{ inputs.force_build || false }}
         run: python3 scripts/check_upstream.py
 
-  build-windows:
-    name: Build Windows (Setup & Portable)
+  build:
     needs: check
-    if: needs.check.outputs.need_build == 'true' && (github.event.inputs.build_target == 'all' || github.event.inputs.build_target == 'windows' || !github.event.inputs.build_target)
-    runs-on: windows-2022
+    if: needs.check.outputs.need_build == 'true'
+    name: Build ${{ matrix.platform }} ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.check.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+      SMART_COMMIT: ${{ needs.check.outputs.smart_commit }}
+      TARGET_TAG: ${{ needs.check.outputs.target_tag }}
     steps:
-      - name: Enable git long paths and LF line endings
+      - name: Configure Windows checkout
+        if: runner.os == 'Windows'
         run: |
           git config --global core.longpaths true
           git config --global core.autocrlf false
+          echo "C:/Program Files (x86)/Inno Setup 6" >> "$GITHUB_PATH"
+          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
 
-      - name: Checkout Current Repo
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Add Inno Setup to PATH
-        shell: bash
-        run: echo "C:/Program Files (x86)/Inno Setup 6" >> $GITHUB_PATH
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.x'
-
-      - name: Prepare FlClash and Smart Core
-        shell: bash
-        env:
-          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
-          SMART_COMMIT: ${{ needs.check.outputs.smart_commit }}
-          TARGET_TAG: ${{ needs.check.outputs.target_tag }}
-        run: bash scripts/prepare_source.sh
-
-      - name: Get Flutter Dependencies and Verify Update Versions
-        shell: bash
+      - name: Install Rust for Windows ARM64
+        if: matrix.runner == 'windows-11-arm'
+        shell: pwsh
         run: |
-          cd flclash
-          flutter pub get
-          dart --packages=.dart_tool/package_config.json ../tests/check_versions.dart
+          Invoke-WebRequest -Uri "https://win.rustup.rs/aarch64" -OutFile rustup-init.exe
+          .\rustup-init.exe -y --default-toolchain stable
+          Add-Content $env:GITHUB_PATH "$env:USERPROFILE\.cargo\bin"
 
-      - name: Build Windows Packages (Setup .exe & Portable .zip)
-        shell: bash
+      - name: Install NASM
+        if: matrix.runner == 'windows-2022'
         run: |
-          cd flclash
-          dart tool/package.dart windows --tag "${{ needs.check.outputs.target_tag }}" --env stable -v
+          choco install nasm --no-progress -y
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
 
-      - name: Collect Windows Artifacts
-        shell: bash
-        run: |
-          mkdir -p dist
-          cp flclash/dist/*.exe flclash/dist/*.zip dist/
-          # 提取单独的 FlClashCore.exe 方便已有用户直接替换
-          if [ -f flclash/libclash/windows/FlClashCore.exe ]; then
-            cp flclash/libclash/windows/FlClashCore.exe dist/FlClashCore-windows-amd64.exe
-          fi
-          ls -lh dist/
-
-      - name: Upload Windows Artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/setup-java@v4
+        if: matrix.platform == 'android'
         with:
-          name: windows-assets
-          path: dist/
-
-  build-android:
-    name: Build Android (APKs)
-    needs: check
-    if: needs.check.outputs.need_build == 'true' && (github.event.inputs.build_target == 'all' || github.event.inputs.build_target == 'android' || !github.event.inputs.build_target)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Current Repo
-        uses: actions/checkout@v4
-
-      - name: Setup Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '17'
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-
-      - name: Setup NDK
-        uses: nttld/setup-ndk@v1
-        id: build-ndk
+      - uses: nttld/setup-ndk@v1
+        if: matrix.platform == 'android'
+        id: ndk
         with:
           ndk-version: ${{ env.NDK_VERSION }}
           add-to-path: true
           link-to-sdk: true
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
+        if: matrix.platform == 'android'
 
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
+      - uses: actions/setup-go@v6
         with:
-          channel: stable
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Set up llvm-mingw for Windows ARM64
+        if: matrix.runner == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          $name = "llvm-mingw-$env:LLVM_MINGW_VERSION-ucrt-aarch64"
+          $zip = "$env:RUNNER_TEMP\$name.zip"
+          Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_VERSION/$name.zip" -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash -ne $env:LLVM_MINGW_SHA256) { throw "Invalid llvm-mingw archive" }
+          tar -xf $zip -C $env:RUNNER_TEMP
+          Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP\$name\bin"
+          Add-Content $env:GITHUB_PATH 'C:\Program Files\LLVM\bin'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ (runner.os == 'Windows' || matrix.runner == 'ubuntu-24.04-arm') && 'master' || 'stable' }}
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.x'
+      - name: Set up Xcode
+        if: matrix.platform == 'macos'
+        run: sudo xcode-select -s /Applications/Xcode_26.3.app || sudo xcode-select -s /Applications/Xcode_26.2.app
 
-      - name: Prepare FlClash and Smart Core
-        shell: bash
-        env:
-          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
-          SMART_COMMIT: ${{ needs.check.outputs.smart_commit }}
-          TARGET_TAG: ${{ needs.check.outputs.target_tag }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Prepare FlClash and Concord Smart
         run: bash scripts/prepare_source.sh
 
-      - name: Setup Android Signing
-        shell: bash
+      - name: Configure Android signing
+        if: matrix.platform == 'android'
         run: |
           cp scripts/release.jks flclash/android/app/keystore.jks
           cat <<EOF > flclash/android/local.properties
@@ -191,41 +164,35 @@ jobs:
           keyPassword=flclash123
           EOF
 
-      - name: Get Flutter Dependencies and Verify Update Versions
-        shell: bash
+      - name: Disable Impeller on Intel macOS
+        if: matrix.platform == 'macos' && matrix.arch == 'amd64'
+        run: plutil -replace FLTEnableImpeller -bool NO flclash/macos/Runner/Info.plist
+
+      - name: Check client and updater
         run: |
           cd flclash
           flutter pub get
+          dart analyze lib
           dart --packages=.dart_tool/package_config.json ../tests/check_versions.dart
 
-      - name: Build Android Packages
-        shell: bash
+      - name: Package release
         env:
-          ANDROID_NDK_HOME: ${{ steps.build-ndk.outputs.ndk-path }}
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: |
           cd flclash
-          dart tool/package.dart android --tag "${{ needs.check.outputs.target_tag }}" --env stable -v
+          dart tool/package.dart ${{ matrix.platform }} ${{ matrix.platform == 'macos' && format('--arch {0}', matrix.arch) || '' }} --tag "$TARGET_TAG" --env stable -v
 
-      - name: Collect Android Artifacts
-        shell: bash
-        run: |
-          mkdir -p dist
-          cp flclash/dist/*.apk dist/
-          ls -lh dist/
-
-      - name: Upload Android Artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: android-assets
-          path: dist/
+          name: artifact-${{ matrix.platform }}-${{ matrix.arch }}
+          path: flclash/dist/
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
 
   release:
     name: Publish GitHub Release
-    needs: [check, build-windows, build-android]
-    if: >-
-      always() && !cancelled() && needs.check.outputs.need_build == 'true' &&
-      (needs.build-windows.result == 'success' || inputs.build_target == 'android') &&
-      (needs.build-android.result == 'success' || inputs.build_target == 'windows')
+    needs: [check, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -233,47 +200,47 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.check.outputs.target_tag }}
+      TARGET: ${{ inputs.build_target || 'all' }}
       EXISTING: ${{ needs.check.outputs.existing }}
     steps:
-      - name: Preserve the other platform on a manual rebuild
-        if: needs.check.outputs.existing == 'true' && (inputs.build_target == 'windows' || inputs.build_target == 'android')
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Preserve other platforms during a partial rebuild
+        if: needs.check.outputs.existing == 'true' && env.TARGET != 'all'
         run: |
-          count=$(gh release view "$TAG" --json assets --jq '.assets | length')
-          if [[ "$count" != 0 ]]; then
-            gh release download "$TAG" -D dist/
+          if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx manifest.json; then
+            gh release download "$TAG" -D artifacts/previous
           fi
 
-      - name: Download Artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: dist/
-          pattern: '*-assets'
-          merge-multiple: true
+          path: artifacts/
+          pattern: artifact-*
 
-      - name: Generate checksums and publish complete releases
+      - name: Merge manifests and verify packages
+        id: merge
+        run: python scripts/packages.py
+
+      - name: Publish complete releases
         run: |
-          version="${TAG#v}"
-          cd dist
-          rm -f SHA256SUMS.txt "FlClash-$version-SHA256SUMS"
-          sha256sum -- * > SHA256SUMS.txt
-          cp SHA256SUMS.txt "FlClash-$version-SHA256SUMS"
           if [[ "$EXISTING" != true ]]; then
-            cat > ../release.md <<'EOF'
+            cat > release.md <<'EOF'
           ${{ needs.check.outputs.marker }}
           ## FlClash Smart ${{ needs.check.outputs.target_tag }}
 
-          - 客户端基于 [FlClash ${{ needs.check.outputs.upstream_tag }}](https://github.com/concord-net/FlClash/releases/tag/${{ needs.check.outputs.upstream_tag }})
-          - 内核基于 [vernesong/mihomo Smart](https://github.com/vernesong/mihomo/commit/${{ needs.check.outputs.smart_commit }}) `${{ needs.check.outputs.smart_commit }}`
-          - 应用内更新和下载来自 [${{ github.repository }}](https://github.com/${{ github.repository }}/releases)
-          - Windows 可选 setup.exe 安装包或 portable.zip 便携版，Android 按架构选择 APK。文件校验见 SHA256SUMS.txt。
+          - 客户端基于 [FlClash ${{ needs.check.outputs.upstream_tag }}](https://github.com/concord-net/FlClash/releases/tag/${{ needs.check.outputs.upstream_tag }}) 锁定的 Concord 内核。
+          - Smart 策略组支持 LightGBM、按 ASN 选路、训练样本采集及模型更新，特征表来自 [vernesong/mihomo](https://github.com/vernesong/mihomo/commit/${{ needs.check.outputs.smart_commit }})。
+          - Android 提供三种架构的 APK。Windows、macOS、Linux 均提供 AMD64 和 ARM64 安装包。
+          - 应用内更新来自 [${{ github.repository }}](https://github.com/${{ github.repository }}/releases)。文件校验见 SHA256SUMS.txt。
           EOF
-            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "FlClash Smart $TAG" --notes-file ../release.md
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "FlClash Smart $TAG" --notes-file release.md
           fi
-          gh release upload "$TAG" --clobber ./*
-          for asset in windows-amd64-{setup.exe,portable.zip} android-{arm64,armv7,amd64}.apk; do
-            if [[ ! -s "FlClash-$version-$asset" ]]; then
-              echo "::notice::Missing $asset. Keeping release as draft until both platforms are built."
-              exit 0
-            fi
-          done
-          gh release edit "$TAG" --draft=false --latest
+          gh release upload "$TAG" --clobber dist/*
+          if [[ "${{ steps.merge.outputs.complete }}" == true ]]; then
+            gh release edit "$TAG" --draft=false --latest
+          else
+            echo "::notice::Incomplete platform set. Keeping release as draft."
+          fi

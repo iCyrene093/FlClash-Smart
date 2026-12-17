@@ -1,4 +1,4 @@
-"""Select a compatible FlClash release and pin the exact Smart source for both builds."""
+"""Select a compatible FlClash release and pin the exact Smart source for all builds."""
 import json
 import os
 import re
@@ -12,7 +12,7 @@ def api(path):
 
 
 def client_release():
-    # FlClash v0.9.6 moved to Concord. Only the Go line can embed mihomo.
+    # Always use the exact Concord revision pinned by the client release.
     page = 1
     while releases := api(f"{CLIENT}/releases?per_page=100&page={page}"):
         for release in releases:
@@ -20,11 +20,11 @@ def client_release():
             if release["draft"] or release["prerelease"] or not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
                 continue
             tree = api(f"{CLIENT}/git/trees/{tag}")
-            if any(item["path"] == "core" and item["type"] == "tree" for item in tree["tree"]):
+            if any(item["path"] == "concord" and item["type"] == "commit" for item in tree["tree"]):
                 return tag
-            print(f"::warning::Skipping FlClash {tag}: no Go core for Smart integration")
+            print(f"::warning::Skipping FlClash {tag}: no Concord submodule")
         page += 1
-    raise RuntimeError("No stable FlClash release with a Go core found")
+    raise RuntimeError("No stable FlClash release with Concord found")
 
 
 def smart_commit():
@@ -61,10 +61,13 @@ def plan(releases, upstream, commit, force):
 
 
 if __name__ == "__main__":
+    from packages import matrix
+
     upstream = client_release()
     commit = smart_commit()
     releases = api(f"{os.environ['GITHUB_REPOSITORY']}/releases?per_page=100")
     outputs = plan(releases, upstream, commit, os.getenv("FORCE_BUILD") == "true")
+    outputs["matrix"] = json.dumps(matrix(os.getenv("TARGET", "all")))
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         for key, value in outputs.items():
             line = f"{key}={str(value).lower() if isinstance(value, bool) else value}"

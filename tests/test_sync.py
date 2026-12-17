@@ -15,9 +15,9 @@ class SyncTests(unittest.TestCase):
             dict(tag_name="v0.9.5", draft=False, prerelease=False),
         ]
         with patch.object(sync, "api", side_effect=[
-            releases, {"tree": [{"path": "concord"}]}, {"tree": [{"path": "core", "type": "tree"}]},
+            releases, {"tree": [{"path": "concord", "type": "commit"}]}, {"tree": [{"path": "core", "type": "tree"}]},
         ]):
-            self.assertEqual(sync.client_release(), "v0.9.5")
+            self.assertEqual(sync.client_release(), "v0.9.6")
 
     def test_smart_release_tag(self):
         sha = "a" * 40

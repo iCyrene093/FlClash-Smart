@@ -1,0 +1,751 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 5dba21ba..3f74c86d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1209,11 +1209,13 @@ dependencies = [
+  "indexmap",
+  "md-5",
+  "psl",
++ "rand 0.10.3",
+  "serde_json",
+  "sha2",
+  "smallvec",
+  "tempfile",
+  "thiserror 2.0.21",
++ "time",
+  "tokio",
+  "tokio-util",
+  "tracing",
+diff --git a/crates/config/src/general.rs b/crates/config/src/general.rs
+index f658e572..0203c34c 100644
+--- a/crates/config/src/general.rs
++++ b/crates/config/src/general.rs
+@@ -70,6 +70,9 @@ pub struct General {
+     pub keep_alive_interval: u32,
+     pub disable_keep_alive: bool,
+     pub global_ua: String,
++    pub lgbm_auto_update: bool,
++    pub lgbm_update_interval: u32,
++    pub lgbm_url: String,
+     pub geo_auto_update: bool,
+     pub geo_update_interval: u32,
+     pub external_controller: String,
+@@ -107,6 +110,9 @@ impl Default for General {
+             keep_alive_interval: 0,
+             disable_keep_alive: false,
+             global_ua: DEFAULT_GLOBAL_UA.to_string(),
++            lgbm_auto_update: false,
++            lgbm_update_interval: 72,
++            lgbm_url: String::new(),
+             geo_auto_update: false,
+             geo_update_interval: 24,
+             external_controller: String::new(),
+@@ -202,6 +208,9 @@ impl General {
+         if let Some(ua) = f.opt_string("global-ua")? {
+             general.global_ua = ua;
+         }
++        general.lgbm_auto_update = f.boolean("lgbm-auto-update")?;
++        general.lgbm_update_interval = f.loose("lgbm-update-interval", 72)?;
++        general.lgbm_url = f.string("lgbm-url")?;
+         general.geo_auto_update = f.boolean("geo-auto-update")?;
+         general.geo_update_interval =
+             f.loose("geo-update-interval", general.geo_update_interval)?;
+diff --git a/crates/config/src/group.rs b/crates/config/src/group.rs
+index 83f05326..0edba229 100644
+--- a/crates/config/src/group.rs
++++ b/crates/config/src/group.rs
+@@ -93,6 +93,10 @@ pub struct GroupDef {
+     pub hidden: bool,
+     pub icon: String,
+     pub tolerance: u16,
++    pub use_lightgbm: bool,
++    pub prefer_asn: bool,
++    pub collect_data: bool,
++    pub sample_ppm: u32,
+     pub policy_priority: Vec<PriorityRule>,
+     pub default_selected: String,
+     pub strategy: LbStrategy,
+@@ -172,14 +176,15 @@ fn parse_policy_priority(text: &str, f: &mut Fields<'_>) -> Vec<PriorityRule> {
+ fn read_smart(def: &mut GroupDef, f: &mut Fields<'_>) -> Result<()> {
+     def.tolerance = u16::try_from(f.u32("tolerance")?).unwrap_or(u16::MAX);
+     def.policy_priority = parse_policy_priority(&f.string("policy-priority")?, f);
+-    for (key, why) in [
+-        ("uselightgbm", "this core does not use a LightGBM model"),
+-        ("collectdata", "this core does not collect training data"),
+-        ("sample-rate", "this core does not collect training data"),
+-        ("prefer-asn", "this core does not key nodes by ASN"),
+-    ] {
+-        f.ignore_switch(key, why);
+-    }
++    def.use_lightgbm = f.boolean("uselightgbm")?;
++    def.prefer_asn = f.boolean("prefer-asn")?;
++    def.collect_data = f.boolean("collectdata")?;
++    let rate = f.string("sample-rate")?.parse::<f64>().unwrap_or(1.);
++    def.sample_ppm = if rate > 0. && rate <= 1. {
++        (rate * 1_000_000.).ceil() as u32
++    } else {
++        1_000_000
++    };
+     Ok(())
+ }
+ 
+@@ -539,25 +544,10 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn smart_model_keys_warn_only_when_they_ask_for_something() {
+-        let warned = |options: serde_json::Value| {
+-            let mut value = json!({"name": "s", "type": "smart", "proxies": ["a"]});
+-            value
+-                .as_object_mut()
+-                .unwrap()
+-                .extend(options.as_object().unwrap().clone());
+-            group(value)
+-                .unwrap()
+-                .ignored
+-                .iter()
+-                .map(|w| w.key.clone())
+-                .collect::<Vec<_>>()
+-        };
+-        assert!(warned(json!({"uselightgbm": false, "collectdata": false})).is_empty());
+-        assert_eq!(warned(json!({"uselightgbm": true})), ["uselightgbm"]);
+-        assert_eq!(
+-            warned(json!({"collectdata": true, "sample-rate": 0.5, "prefer-asn": true})),
+-            ["collectdata", "sample-rate", "prefer-asn"]
+-        );
++    fn smart_options_are_applied() {
++        let def=group(json!({"name":"s","type":"smart","proxies":["a"],"uselightgbm":true,"prefer-asn":true,"collectdata":true,"sample-rate":0.25})).unwrap();
++        assert!(def.ignored.is_empty());
++        assert!(def.use_lightgbm && def.prefer_asn && def.collect_data);
++        assert_eq!(def.sample_ppm, 250_000);
+     }
+ }
+diff --git a/crates/config/src/keys.rs b/crates/config/src/keys.rs
+index d0dde85a..d72bb597 100644
+--- a/crates/config/src/keys.rs
++++ b/crates/config/src/keys.rs
+@@ -74,27 +74,23 @@ pub const MESH: Tiers = tiers(&[], &["tailscale"], &[], &[]);
+ pub const MESH_TAILSCALE: Tiers = tiers(&[], MESH_TAILSCALE_KEYS, &[], &[]);
+ pub const GEOX: Tiers = tiers(GEOX_KEYS, &[], &[], GEOX_INERT);
+ pub const PROFILE: Tiers = tiers(
+-    &["store-fake-ip", "store-selected"],
++    &["store-fake-ip", "store-selected", "smart-collector-size"],
++    &[],
+     &[],
+-    &["smart-collector-size"],
+     &[],
+ );
+ pub const GROUP: Tiers = tiers(
+     GROUP_T0,
+     &[],
+-    &[
+-        "routing-mark",
+-        "interface-name",
+-        "dialer-proxy",
+-        "uselightgbm",
+-        "collectdata",
+-        "sample-rate",
+-        "prefer-asn",
+-    ],
++    &["routing-mark", "interface-name", "dialer-proxy"],
+     &[],
+ );
+ 
+ pub const GROUP_T0: &[&str] = &[
++    "uselightgbm",
++    "collectdata",
++    "sample-rate",
++    "prefer-asn",
+     "name",
+     "type",
+     "proxies",
+@@ -165,6 +161,9 @@ pub const TOP_T0: &[&str] = &[
+     "sniffer",
+     "hosts",
+     "geox-url",
++    "lgbm-auto-update",
++    "lgbm-update-interval",
++    "lgbm-url",
+     "geo-auto-update",
+     "geo-update-interval",
+     "profile",
+@@ -210,9 +209,6 @@ pub const TOP_T2: &[&str] = &[
+     "external-ui-name",
+     "external-doh-server",
+     "global-client-fingerprint",
+-    "lgbm-auto-update",
+-    "lgbm-update-interval",
+-    "lgbm-url",
+ ];
+ 
+ pub const DNS_T0: &[&str] = &[
+diff --git a/crates/config/src/profile.rs b/crates/config/src/profile.rs
+index 22f381dc..6a4568fa 100644
+--- a/crates/config/src/profile.rs
++++ b/crates/config/src/profile.rs
+@@ -64,6 +64,7 @@ pub struct Profile {
+     /// of them at once cost several times the text.
+     pub rules: RuleLines,
+     pub sub_rules: IndexMap<String, Vec<RuleDef>>,
++    pub smart_collector_bytes: u64,
+     pub store_selected: bool,
+     pub store_fake_ip: bool,
+     pub dialer_ip4p_convert: bool,
+@@ -117,6 +118,7 @@ impl Profile {
+             rule_providers: Vec::new(),
+             rules: RuleLines::default(),
+             sub_rules: IndexMap::new(),
++            smart_collector_bytes: 100 << 20,
+             store_selected: false,
+             store_fake_ip: false,
+             dialer_ip4p_convert: false,
+@@ -661,6 +663,13 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
+         proxy_providers,
+         rule_providers,
+         sub_rules,
++        smart_collector_bytes: (crate::lenient::Fields::new(&raw.profile, "profile", false)
++            .string("smart-collector-size")?
++            .parse::<f64>()
++            .ok()
++            .filter(|v| v.is_finite() && *v > 0.)
++            .unwrap_or(100.)
++            * 1048576.) as u64,
+         store_selected: flag(&raw.profile, "store-selected"),
+         store_fake_ip: flag(&raw.profile, "store-fake-ip"),
+         dialer_ip4p_convert: flag(&raw.experimental, "dialer-ip4p-convert"),
+diff --git a/crates/config/tests/report_levels.rs b/crates/config/tests/report_levels.rs
+index 7c5cdf9f..693b52d6 100644
+--- a/crates/config/tests/report_levels.rs
++++ b/crates/config/tests/report_levels.rs
+@@ -213,12 +213,6 @@ fn a_key_the_core_reads_past_is_info() {
+         "proxy_option",
+         "proxies[0]",
+     );
+-    assert_reported(
+-        "proxy-groups:\n  - {name: s, type: smart, proxies: [DIRECT], uselightgbm: true}\n",
+-        Level::Info,
+-        "not_applied",
+-        "proxy-groups.s.uselightgbm",
+-    );
+ }
+ 
+ #[test]
+diff --git a/crates/config/tests/tiers.rs b/crates/config/tests/tiers.rs
+index d1f463e0..b0fdcd1a 100644
+--- a/crates/config/tests/tiers.rs
++++ b/crates/config/tests/tiers.rs
+@@ -48,6 +48,9 @@ const SAMPLES: &[(&str, &str)] = &[
+     ("keep-alive-interval", "keep-alive-interval: 10"),
+     ("disable-keep-alive", "disable-keep-alive: true"),
+     ("global-ua", "global-ua: sample/1.0"),
++    ("lgbm-auto-update", "lgbm-auto-update: true"),
++    ("lgbm-update-interval", "lgbm-update-interval: 48"),
++    ("lgbm-url", "lgbm-url: https://a.test/Model.bin"),
+     ("geo-auto-update", "geo-auto-update: true"),
+     ("geo-update-interval", "geo-update-interval: 48"),
+     ("memory-watchdog", "memory-watchdog: true"),
+@@ -308,6 +311,10 @@ const SAMPLES: &[(&str, &str)] = &[
+         "mesh.tailscale.routing-mark",
+         "mesh: {tailscale: {enable: true, routing-mark: 6666}}",
+     ),
++    (
++        "profile.smart-collector-size",
++        "profile: {smart-collector-size: 50}",
++    ),
+     ("profile.store-selected", "profile: {store-selected: false}"),
+     ("profile.store-fake-ip", "profile: {store-fake-ip: true}"),
+ ];
+@@ -499,7 +506,7 @@ fn group_health_keys_have_applied_tiers_and_change_typed_definitions() {
+ }
+ 
+ #[test]
+-fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
++fn smart_group_keys_are_applied() {
+     let text = |options: &str| {
+         format!("proxy-groups: [{{name: g, type: smart, proxies: [DIRECT], {options}}}]")
+     };
+@@ -511,32 +518,21 @@ fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
+     let changed = load_str(&text("policy-priority: 'hk:1.5'"), &LoadOptions::default()).unwrap();
+     assert_ne!(changed.groups[0], base.groups[0]);
+     assert!(changed.warnings().is_empty());
+-    for key in ["uselightgbm", "collectdata", "sample-rate", "prefer-asn"] {
+-        assert_eq!(concord_config::keys::GROUP.of(key), Some(Tier::T2), "{key}");
+-        let warned = load_str(&text(&format!("{key}: true")), &LoadOptions::default()).unwrap();
+-        assert!(
+-            warned
+-                .warnings()
+-                .iter()
+-                .any(|w| w.path() == format!("proxy-groups.g.{key}") && w.code() == "not_applied"),
+-            "{key}"
+-        );
+-    }
++    let enabled = load_str(
++        &text("uselightgbm: true, collectdata: true, sample-rate: 0.5, prefer-asn: true"),
++        &LoadOptions::default(),
++    )
++    .unwrap();
++    assert!(enabled.warnings().is_empty());
++    assert_eq!(enabled.groups[0].sample_ppm, 500_000);
+ }
+ 
+ #[test]
+-fn smart_collector_and_lgbm_keys_are_warned_as_unsupported() {
+-    for (text, path) in [
+-        ("lgbm-url: https://x", "lgbm-url"),
+-        (
+-            "profile: {smart-collector-size: 50}",
+-            "profile.smart-collector-size",
+-        ),
+-    ] {
+-        let (_, warnings) = loaded(text).unwrap();
+-        assert!(
+-            warnings.contains(&(path.to_string(), "unsupported_key")),
+-            "{path}"
+-        );
+-    }
++fn smart_resources_are_applied() {
++    let cfg=load_str("lgbm-url: https://x\nlgbm-auto-update: true\nlgbm-update-interval: 36\nprofile: {smart-collector-size: 0.5}",&LoadOptions::default()).unwrap();
++    assert!(cfg.warnings().is_empty());
++    assert_eq!(cfg.general.lgbm_url, "https://x");
++    assert!(cfg.general.lgbm_auto_update);
++    assert_eq!(cfg.general.lgbm_update_interval, 36);
++    assert_eq!(cfg.smart_collector_bytes, 524288);
+ }
+diff --git a/crates/engine/src/apply.rs b/crates/engine/src/apply.rs
+index 4e071e05..fe96f394 100644
+--- a/crates/engine/src/apply.rs
++++ b/crates/engine/src/apply.rs
+@@ -678,8 +678,25 @@ async fn build_outbounds(
+         factory: Arc::new(ProxyFactory::new(ctx, capabilities())),
+         extra_builtins,
+     };
++    let smart_geo = shared.geo.store.clone();
+     tokio::task::spawn_blocking(move || {
+         let outbounds = Outbounds::build(&mut profile, deps)?;
++        if outbounds.smart_learning() {
++            let _ = smart_geo.ensure(GeoFile::Asn);
++            let _ = smart_geo.ensure(GeoFile::Mmdb);
++            outbounds.set_smart_geo(Arc::new(move |ip| {
++                let asn = smart_geo
++                    .asn(ip)
++                    .map(|v| format!("{} {}", v.asn, v.org))
++                    .unwrap_or_default();
++                let country = smart_geo
++                    .country_codes(ip)
++                    .into_iter()
++                    .next()
++                    .unwrap_or_default();
++                (asn, country)
++            }));
++        }
+         Ok((profile, outbounds))
+     })
+     .await
+diff --git a/crates/group/Cargo.toml b/crates/group/Cargo.toml
+index 03a0b058..f358fdef 100644
+--- a/crates/group/Cargo.toml
++++ b/crates/group/Cargo.toml
+@@ -26,6 +26,8 @@ arc-swap = { workspace = true }
+ bytes = { workspace = true }
+ http = { workspace = true }
+ indexmap = { workspace = true }
++time = { workspace = true }
++rand = { workspace = true }
+ md-5 = { workspace = true }
+ sha2 = { workspace = true }
+ serde_json = { workspace = true }
+diff --git a/crates/group/src/outbounds.rs b/crates/group/src/outbounds.rs
+index 19a88afb..d125f2cd 100644
+--- a/crates/group/src/outbounds.rs
++++ b/crates/group/src/outbounds.rs
+@@ -535,6 +535,9 @@ impl Outbounds {
+             return;
+         }
+         let weak = Arc::downgrade(self);
++        if let Some(learning) = self.shared.learning.get() {
++            learning.start(&self.shared, stop.child_token());
++        }
+         let refresher_stop = stop.child_token();
+         let refresher_owner = weak.clone();
+         let mut due = self.smart_due();
+diff --git a/crates/group/src/outbounds/build.rs b/crates/group/src/outbounds/build.rs
+index 90278d2e..230f6ad9 100644
+--- a/crates/group/src/outbounds/build.rs
++++ b/crates/group/src/outbounds/build.rs
+@@ -273,6 +273,9 @@ impl Outbounds {
+     /// Takes the proxy definitions out of `profile`, freeing each as its node is built.
+     pub fn build(profile: &mut Profile, deps: GroupDeps) -> Result<Arc<Outbounds>, GroupError> {
+         let shared = Shared::new(&deps, profile.platform);
++        if let Some(learning) = crate::smart::learning::Learning::new(profile) {
++            let _ = shared.learning.set(learning);
++        }
+         let factory = deps.factory.clone();
+         let mut table: HashMap<Arc<str>, Entry> = HashMap::new();
+         let mut node_order: Vec<Arc<str>> = Vec::new();
+diff --git a/crates/group/src/outbounds/smart.rs b/crates/group/src/outbounds/smart.rs
+index 5123c810..e4d03f5e 100644
+--- a/crates/group/src/outbounds/smart.rs
++++ b/crates/group/src/outbounds/smart.rs
+@@ -56,6 +56,27 @@ fn pinned(group: &Group, members: &Members) -> bool {
+ }
+ 
+ impl Outbounds {
++    pub fn set_smart_geo(
++        &self,
++        geo: Arc<dyn Fn(std::net::IpAddr) -> (String, String) + Send + Sync>,
++    ) {
++        if let Some(l) = self.shared.learning.get() {
++            l.set_geo(geo);
++        }
++    }
++    pub fn smart_learning(&self) -> bool {
++        self.shared.learning.get().is_some()
++    }
++    pub fn smart_opened(&self, record: &Arc<concord_common::ConnRecord>) {
++        if let Some(l) = self.shared.learning.get() {
++            l.opened(record);
++        }
++    }
++    pub fn smart_closed(&self, record: &Arc<concord_common::ConnRecord>) {
++        if let Some(l) = self.shared.learning.get() {
++            l.closed(record);
++        }
++    }
+     /// Smart groups on `chain`, innermost first.
+     fn smart_on<'a>(&'a self, chain: &'a [Arc<str>]) -> impl Iterator<Item = OnChain<'a>> {
+         chain
+@@ -100,6 +121,9 @@ impl Outbounds {
+         };
+         let now = Stamp::now();
+         for on in self.smart_on(chain) {
++            if let Some(l) = self.shared.learning.get() {
++                l.failed(on.group.name(), on.member, site, elapsed);
++            }
+             let actions =
+                 on.owner
+                     .state()
+@@ -224,7 +248,7 @@ impl Outbounds {
+         if pinned(on.group, &members) {
+             return None;
+         }
+-        let candidates = on.owner.candidates(on.group, &members);
++        let candidates = on.owner.ranked(on.group, &members, meta, host);
+         let order = on
+             .owner
+             .state()
+diff --git a/crates/group/src/shared.rs b/crates/group/src/shared.rs
+index 5b760923..b789c59b 100644
+--- a/crates/group/src/shared.rs
++++ b/crates/group/src/shared.rs
+@@ -17,6 +17,7 @@ use crate::selection::SelectionStore;
+ const LOOP_REPORT_INTERVAL: Duration = Duration::from_secs(3);
+ 
+ pub(crate) struct Shared {
++    pub learning: std::sync::OnceLock<Arc<crate::smart::learning::Learning>>,
+     pub events: Arc<dyn EventSink>,
+     pub route: Arc<dyn RouteMoved>,
+     pub defaults: Arc<dyn TestDefaults>,
+@@ -36,6 +37,7 @@ pub(crate) struct Shared {
+ impl Shared {
+     pub fn new(deps: &GroupDeps, platform: concord_config::Platform) -> Arc<Shared> {
+         Arc::new(Shared {
++            learning: Default::default(),
+             events: deps.events.clone(),
+             route: deps.route.clone(),
+             defaults: deps.options.clone(),
+diff --git a/crates/group/src/smart/mod.rs b/crates/group/src/smart/mod.rs
+index 82c5b5c1..cb480e7b 100644
+--- a/crates/group/src/smart/mod.rs
++++ b/crates/group/src/smart/mod.rs
+@@ -6,7 +6,10 @@ mod arbitration_tests;
+ mod book;
+ #[cfg(test)]
+ mod diff_tests;
++mod features;
+ mod flow;
++pub(crate) mod learning;
++mod model;
+ mod node;
+ mod owner;
+ mod select;
+@@ -14,6 +17,7 @@ mod site;
+ #[cfg(test)]
+ mod site_tests;
+ mod stamp;
++mod tables;
+ #[cfg(test)]
+ mod tests;
+ #[cfg(test)]
+diff --git a/crates/group/src/smart/owner.rs b/crates/group/src/smart/owner.rs
+index 91eba00d..4cc1f911 100644
+--- a/crates/group/src/smart/owner.rs
++++ b/crates/group/src/smart/owner.rs
+@@ -62,6 +62,17 @@ impl<'a> CandidateView<'a> {
+         }
+     }
+ 
++    pub(super) fn reweight(&mut self, scores: &std::collections::HashMap<Arc<str>, f64>) {
++        let costs = Arc::make_mut(&mut self.base_scores);
++        for (i, cost) in costs.iter_mut().enumerate() {
++            if let Some(member) = self.members.nodes().get(i)
++                && let Some(weight) = scores.get(member.name())
++            {
++                *cost =
++                    Some(cost.unwrap_or(1000. / self.members.factor(i)) / weight.clamp(0.01, 100.));
++            }
++        }
++    }
+     pub fn len(&self) -> usize {
+         self.members.nodes().len()
+     }
+@@ -146,7 +157,7 @@ impl Owner {
+         host: Option<&str>,
+         touch: Touch,
+     ) -> usize {
+-        let candidates = self.candidates(group, members);
++        let candidates = self.ranked(group, members, flow, host);
+         let site = Outbounds::smart_site(flow, host);
+         let pin = group.shared().selections.get(group.name());
+         let touch = touch == Touch::Yes;
+@@ -163,6 +174,20 @@ impl Owner {
+         index
+     }
+ 
++    pub fn ranked<'a>(
++        &self,
++        group: &Group,
++        members: &'a Arc<Members>,
++        flow: &FlowMeta,
++        host: Option<&str>,
++    ) -> CandidateView<'a> {
++        let mut candidates = self.candidates(group, members);
++        if let Some(learning) = group.shared().learning.get() {
++            learning.adjust(group.name(), flow, host, &mut candidates);
++        }
++        candidates
++    }
++
+     /// See `SmartState::next_change`; for the member `Group::now` shows.
+     pub fn next_change(&self, group: &Group) -> Option<Duration> {
+         let members = group.members();
+diff --git a/crates/tunnel/src/table.rs b/crates/tunnel/src/table.rs
+index 1c311045..6a0bc5bf 100644
+--- a/crates/tunnel/src/table.rs
++++ b/crates/tunnel/src/table.rs
+@@ -155,10 +155,18 @@ impl Drop for Tracked {
+ /// Removes the connection from the table when the task that owns it ends, whichever
+ /// way it ends, so a connection cannot leak out of `connection.list`.
+ pub struct Registration {
++    smart: Option<std::sync::Weak<concord_group::Outbounds>>,
+     tracked: Arc<Tracked>,
+ }
+ 
+ impl Registration {
++    pub(crate) fn observe(mut self, outbounds: &Arc<concord_group::Outbounds>) -> Self {
++        if outbounds.smart_learning() && outbounds.has_smart(&self.tracked.record.chains) {
++            outbounds.smart_opened(&self.tracked.record);
++            self.smart = Some(Arc::downgrade(outbounds));
++        }
++        self
++    }
+     pub fn tracked(&self) -> &Arc<Tracked> {
+         &self.tracked
+     }
+@@ -169,6 +177,9 @@ impl Drop for Registration {
+         let table = &self.tracked.table;
+         table.usage.leave(&self.tracked.record);
+         self.tracked.record.settle_end();
++        if let Some(outbounds) = self.smart.as_ref().and_then(std::sync::Weak::upgrade) {
++            outbounds.smart_closed(&self.tracked.record);
++        }
+         self.tracked.record.close();
+         table.retire(&self.tracked);
+         // A destructor may deliver events while its caller's panic is still unwinding.
+@@ -278,6 +289,7 @@ impl ConnTable {
+         }
+         self.usage.enter(&record);
+         Registration {
++            smart: None,
+             tracked: Arc::new(Tracked {
+                 record,
+                 listed: AtomicBool::new(false),
+diff --git a/crates/tunnel/src/tcp.rs b/crates/tunnel/src/tcp.rs
+index 76e2a2ed..8395a4c8 100644
+--- a/crates/tunnel/src/tcp.rs
++++ b/crates/tunnel/src/tcp.rs
+@@ -77,6 +77,7 @@ pub(crate) async fn handle(inner: Arc<Inner>, meta: FlowMeta, stream: BoxStream)
+     else {
+         return;
+     };
++    let registration = registration.observe(&runtime.outbounds);
+     let tracked = registration.tracked();
+     let tap = smart::tap(&runtime, &flow, &decision, &head);
+     drop(runtime);
+@@ -521,7 +522,8 @@ pub(crate) async fn dial_inner(
+     tracing::info!("{}", decision.match_text(&flow, &own.live));
+     let registration = inner
+         .table
+-        .register(record_of(&flow, &decision, &remote), 0);
++        .register(record_of(&flow, &decision, &remote), 0)
++        .observe(&runtime.outbounds);
+     Ok((
+         Box::new(MeteredStream::new(remote, registration)),
+         decision.chain,
+@@ -555,7 +557,7 @@ pub(crate) async fn associate_inner(
+     flow.timing.mark(ConnStep::DialEnd);
+     let destination = server_host(&decision.leaf.info().addr);
+     let record = new_record(&flow, &decision, destination, sent.addr.ip());
+-    let registration = inner.table.register(record, 0);
++    let registration = inner.table.register(record, 0).observe(&runtime.outbounds);
+     Ok(Arc::new(MeteredSession {
+         inner: session,
+         registration,
+diff --git a/crates/tunnel/src/udp/session.rs b/crates/tunnel/src/udp/session.rs
+index 239ce724..14c16285 100644
+--- a/crates/tunnel/src/udp/session.rs
++++ b/crates/tunnel/src/udp/session.rs
+@@ -100,7 +100,7 @@ pub(super) async fn session_for(
+         }
+     };
+     let wire = PendingWire::new(associated);
+-    let session = create(inner, keyed, wire).ok_or_else(aborted)?;
++    let session = create(inner, runtime, keyed, wire).ok_or_else(aborted)?;
+     start_receiving(inner, &session);
+     #[cfg(test)]
+     if let Some(hook) = lock(&inner.nat.before_plain_publish).take() {
+@@ -162,7 +162,12 @@ impl Drop for PendingWire {
+     }
+ }
+ 
+-fn create(inner: &Arc<Inner>, keyed: Keyed<'_>, mut wire: PendingWire) -> Option<Arc<Session>> {
++fn create(
++    inner: &Arc<Inner>,
++    runtime: &Runtime,
++    keyed: Keyed<'_>,
++    mut wire: PendingWire,
++) -> Option<Arc<Session>> {
+     let Keyed { spec, key } = keyed;
+     let (state, decision, reply) = (spec.state, spec.decision, spec.reply);
+     let leaf = &decision.leaf;
+@@ -175,7 +180,10 @@ fn create(inner: &Arc<Inner>, keyed: Keyed<'_>, mut wire: PendingWire) -> Option
+         let record = Arc::get_mut(&mut record).expect("a new record has one owner");
+         record.cancel = scope.child_token();
+     }
+-    let registration = inner.table.register_since(record, spec.closes)?;
++    let registration = inner
++        .table
++        .register_since(record, spec.closes)?
++        .observe(&runtime.outbounds);
+     let reply = SessionReply::open(reply);
+     let now = inner.nat.now();
+     Some(Arc::new(Session {
+diff --git a/crates/tunnel/src/upstream.rs b/crates/tunnel/src/upstream.rs
+index 68419eca..e318b42e 100644
+--- a/crates/tunnel/src/upstream.rs
++++ b/crates/tunnel/src/upstream.rs
+@@ -133,7 +133,7 @@ impl RoutePlan for Plan {
+                 return Err(all_closed());
+             }
+             let conn = ConnTag::of(&record);
+-            let registration = inner.table.prepare(record, 0);
++            let registration = inner.table.prepare(record, 0).observe(&runtime.outbounds);
+             let held = Held {
+                 table: inner.table.clone(),
+                 tracked: registration.tracked().clone(),
+@@ -152,6 +152,7 @@ impl RoutePlan for Plan {
+         let Some(registration) = inner.table.register_since(record, closes) else {
+             return Err(all_closed());
+         };
++        let registration = registration.observe(&runtime.outbounds);
+         Ok(Upstream {
+             stream: Box::new(MeteredStream::new(remote, registration)),
+             conn: Some(conn),
+diff --git a/docs/compatibility.md b/docs/compatibility.md
+index ca927608..6a884cab 100644
+--- a/docs/compatibility.md
++++ b/docs/compatibility.md
+@@ -126,7 +126,7 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
+ | Picking a dead `fallback` member | Stores the pick, then tests the member; a connection during the test drops the pick (`adapter/outboundgroup/fallback.go:105-145`) | Stores the pick, then tests the member; a connection during the test uses another member, and the pick stays until the test decides |
+ | Hysteria2 port hopping | Changes only the destination port on the same local UDP socket (`metacubex/sing-quic` `hysteria2/client.go`) | Opens a new local UDP socket on each hop and keeps the previous socket readable until the next hop, matching the official Hysteria2 client and sing-box (and mihomo's Hysteria v1); if an idle connection stays silent across more than one hop before the 10 s keepalive fires, server packets sent to an already-closed port wait for the next client packet |
+ | Hysteria v1 port hopping over `dialer-proxy` | Opens a new UDP association through `dialer-proxy` on each hop (`adapter/outbound/hysteria.go:73-79`, `:261`, `transport/hysteria/conns/udp/hop.go:144-181`) | Keeps the existing `dialer-proxy` UDP session and hops only the destination port; direct connections rotate the local UDP socket as mihomo does |
+-| `type: smart` | Not a group type | Reads vernesong/mihomo's `smart` group without its model: a node's score is its probe delay plus the failures real flows met through it, decayed over the group's `interval`; `max-failed-times` failures in a row eject it for a while; each site (its registrable domain) keeps the node that served it for an hour and leaves it only when that node fails it. `policy-priority` (`pattern:factor` pairs separated by `;`, the first matching pair wins) divides a node's delay by its factor, so a factor above 1 prefers the node, the opposite direction to Surge's `policy-priority` |
++| `type: smart` | Not a group type | Reads vernesong/mihomo's `smart` group with optional LightGBM v4 regression, per-ASN ranking and training sample collection. A node's base score is its probe delay plus the failures real flows met through it, decayed over the group's `interval`; `max-failed-times` failures in a row eject it for a while; each site (its registrable domain) keeps the node that served it for an hour and leaves it only when that node fails it. `policy-priority` (`pattern:factor` pairs separated by `;`, the first matching pair wins) divides a node's delay by its factor, so a factor above 1 prefers the node, the opposite direction to Surge's `policy-priority` |
+ | Inbound TLS `ech-key` `retry_configs` | Leaves `SendAsRetry` false (`component/ech/key.go:91-108`) and sends no `retry_configs` on ECH rejection | Sends all configured ECH keys as `retry_configs` per RFC 9849 so clients that consume `retry_configs` (such as Concord and sing-box; mihomo does not) recover automatically from a stale ECH config |
+ | Inbound TLS `ech-key` HPKE KEM | Accepts any HPKE KEM supported by `metacubex/hpke` (`GenECHConfig` generates X25519 `0x0020`) | Supports DHKEM(X25519, HKDF-SHA256) (`0x0020`) only; keys using other KEMs (such as P-256 `0x0010`) fail explicitly when loaded |
+ | Listener `ech-key` without `certificate` and `private-key` | Silently ignores `ech-key` when no certificate is configured | Skips the listener with a `listener_skipped` warning (`ech-key requires certificate`), matching `client-auth` |
+@@ -301,9 +301,6 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
+ - A rule provider's `path-in-bundle`: `BundleMRS.7z` is not read, so a provider whose local file is missing loads
+   from its `url` or fails to load, as in mihomo when the home directory has no `BundleMRS.7z`. The key is ignored,
+   noted at `info`.
+-- `uselightgbm`, `collectdata`, `sample-rate` and `prefer-asn` on a `smart` group, the top-level `lgbm-auto-update`,
+-  `lgbm-update-interval` and `lgbm-url`, and `profile.smart-collector-size`: ignored, noted at `info` when one asks
+-  for something, because Concord trains no model, collects no data and does not key nodes by ASN.
+ - The `relay` group type, which mihomo also removed; use `dialer-proxy`.
+ - Shadowsocks ciphers that only `sing-shadowsocks2` has: `aes-192-gcm`, `aes-192-ccm`, `chacha8-ietf-poly1305`,
+   `xchacha8-ietf-poly1305`, `rabbit128-poly1305`, `aegis-128l`, `aegis-256`, `aez-384`, `deoxys-ii-256-128`,
+diff --git a/schema/config-schema.json b/schema/config-schema.json
+index 7590318a..3981295c 100644
+--- a/schema/config-schema.json
++++ b/schema/config-schema.json
+@@ -30,6 +30,9 @@
+       "sniffer",
+       "hosts",
+       "geox-url",
++      "lgbm-auto-update",
++      "lgbm-update-interval",
++      "lgbm-url",
+       "geo-auto-update",
+       "geo-update-interval",
+       "profile",
+@@ -72,10 +75,7 @@
+       "external-ui-url",
+       "external-ui-name",
+       "external-doh-server",
+-      "global-client-fingerprint",
+-      "lgbm-auto-update",
+-      "lgbm-update-interval",
+-      "lgbm-url"
++      "global-client-fingerprint"
+     ],
+     "inert": [
+       "geodata-mode",
+@@ -442,12 +442,11 @@
+   "profile": {
+     "t0": [
+       "store-fake-ip",
+-      "store-selected"
+-    ],
+-    "t1": [],
+-    "t2": [
++      "store-selected",
+       "smart-collector-size"
+     ],
++    "t1": [],
++    "t2": [],
+     "inert": [],
+     "defaults": {
+       "store-selected": true,
+@@ -554,6 +553,10 @@
+   ],
+   "proxy-groups": {
+     "t0": [
++      "uselightgbm",
++      "collectdata",
++      "sample-rate",
++      "prefer-asn",
+       "name",
+       "type",
+       "proxies",
+@@ -585,11 +588,7 @@
+     "t2": [
+       "routing-mark",
+       "interface-name",
+-      "dialer-proxy",
+-      "uselightgbm",
+-      "collectdata",
+-      "sample-rate",
+-      "prefer-asn"
++      "dialer-proxy"
+     ],
+     "inert": [],
+     "defaults": {}

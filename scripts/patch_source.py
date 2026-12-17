@@ -1,61 +1,5 @@
 #!/usr/bin/env python3
-"""
-Source patcher for FlClash-Smart.
-Customizes upstream concord-net/FlClash source code:
-1. Routes update checks and downloads to the repository running the build.
-2. Updates publisher URL and publisher name in Windows packaging config.
-3. Updates default configurations:
-   - System proxy defaults to false (VPN and Network).
-   - Android VpnProps: ipv6 defaults to true, dnsHijacking defaults to true.
-   - Only statistics proxy defaults to true.
-   - Open logs (log capture) defaults to true.
-   - Geo auto update defaults to true.
-   - Geo update interval defaults to 168 hours.
-   - Inbound mixedPort defaults to 0 (displays and acts as "不修改").
-   - Decoupled system proxy & HTTP overrides fallback to actual profile port when mixedPort == 0.
-   - Default GeoX URLs prepended with acceleration proxy (https://v6.gh-proxy.org/).
-   - Defines defaultSmartModelUrl with acceleration proxy.
-   - External controller secret defaults to empty (displays as "不修改"), never wiped or auto-generated.
-   - External controller secret is always injected if non-empty, decoupled from controller switch.
-4. Adds TriOption and generalOverrideKeys (allowLan, geoXUrl, externalController, findProcessMode) to enums.
-   - allowLan defaults to TriOption.disable (closed).
-   - externalController defaults to TriOption.keep (不修改).
-   - findProcessMode defaults to TriOption.keep (不修改).
-5. Adds smartModelUrl to Preferences and runningAllowLan, runningMixedPort, profileGeoXUrl, profileLgbmUrl to GlobalState.
-6. Decouples invasive configuration overrides in lib/common/task.dart:
-   - Preserves profile external-ui and external-ui-url.
-   - Preserves profile external-controller unless in generalOverrideKeys (Open/Close).
-   - Preserves profile secret unless user entered a non-empty secret.
-   - Preserves profile ports unless explicitly set (> 0).
-   - Preserves profile allow-lan unless in generalOverrideKeys.
-   - Preserves profile find-process-mode unless in generalOverrideKeys.
-   - Preserves profile geox-url and lgbm-url unless geoXUrl is in generalOverrideKeys.
-   - Returns actual running state (allowLan, mixedPort, geox-url, lgbm-url) back to main isolate.
-7. Supports "不修改" (Do not modify) in UI:
-   - Port settings UI displays "不修改" when 0.
-   - LAN proxy displays tri-state options ("不修改" / "开启" / "关闭") in General settings and Dashboard.
-   - Dashboard Intranet IP card removes switch slider, displays actual running status and dropdown selector.
-   - External controller and find-process-mode use tri-state option dropdowns.
-   - External controller secret item is always accessible and displays "不修改" when empty.
-8. Resources View enhancements:
-   - Adds "覆写资源链接" (Override Resource URLs) toggle, defaulting to OFF (不修改).
-   - When override is OFF: resources are read-only, displaying profile link or default link, with click showing copy dialog.
-   - When override is ON: clicking allows editing, persisting changes even if toggle is closed.
-   - Adds "Smart" section with "MODEL" resource (lgbm-url, Model.bin).
-   - Updates (auto & manual) use effective URLs (adaptive to profile, override switch, defaults).
-9. Outbound Network settings ("网络设置 - 出站") "不修改" style:
-   - disableKeepAlive converted to TriOption ("不修改" / "开启" / "关闭").
-   - keepAliveIdle, keepAliveInterval, routingMark default to 0 (displays and acts as "不修改").
-   - Preserves profile outbound configuration in lib/common/task.dart.
-10. Dashboard Status block WebUI entry:
-   - Moved external controller WebUI entry from Intranet IP card to CurrentOutboundCard (non-removable Status card).
-   - Displayed as an eye-catching themed pill button with AppGlyphs.openExternal.
-11. Pre-fetch latest GEO and Model assets:
-   - Downloads latest GEOIP.metadb, ASN.mmdb, GEOIP.dat, GEOSITE.dat, Model.bin before packaging.
-   - Adds Model.bin to initGeo in controller.dart so it is extracted to homePath on first run.
-12. Android TUN authorization error fix:
-   - Skips desktop admin authorization on Android in requestAdmin and sets tun.enable=false in effectivePatchConfig.
-"""
+"""Integrate Smart resources, profile settings and this repository's updater into FlClash."""
 
 import os
 import re
@@ -130,6 +74,11 @@ def patch_version(src_dir: str, tag: str):
     replace_once("tool/src/package/windows.dart", [
         ("'APP_VERSION': context.pubspecVersion,", "'APP_VERSION': context.version,"),
     ])
+    linux = root / "tool/src/package/linux.dart"
+    text = linux.read_text(encoding="utf-8")
+    if text.count("'Version': context.pubspecVersion,") != 2:
+        raise ValueError("Linux package version fields changed")
+    linux.write_text(text.replace("'Version': context.pubspecVersion,", "'Version': context.version,"), encoding="utf-8")
     replace_once("windows/runner/Runner.rc", [
         ("#define VERSION_AS_STRING FLUTTER_VERSION", f'#define VERSION_AS_STRING "{tag[1:]}"'),
     ])
@@ -250,8 +199,6 @@ def patch_defaults(src_dir: str):
       'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb',
   GeoResource.ASN:
       'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb',
-  GeoResource.GEOIP:
-      'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat',
   GeoResource.GEOSITE:
       'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat',
 };"""
@@ -261,14 +208,12 @@ def patch_defaults(src_dir: str):
       'https://v6.gh-proxy.org/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb',
   GeoResource.ASN:
       'https://v6.gh-proxy.org/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb',
-  GeoResource.GEOIP:
-      'https://v6.gh-proxy.org/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat',
   GeoResource.GEOSITE:
       'https://v6.gh-proxy.org/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat',
 };
 
 const defaultSmartModelUrl =
-    'https://v6.gh-proxy.org/https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin';"""
+    'https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin';"""
         content = apply_snippet_replacement(content, old_geo, new_geo, "defaultGeoXUrl with proxy & defaultSmartModelUrl")
 
         # defaultMixedPort = 0 (unmodified)
@@ -346,13 +291,6 @@ const defaultSmartModelUrl =
   }"""
         content = apply_snippet_replacement(content, old_secret_fn, new_secret_fn, "Never wipe or auto-generate secret")
 
-        # toUpdateParams: send geoXUrl if overridden, otherwise empty map (core uses profile/task config)
-        old_to_update = "geoXUrl: geoXUrl.raw,"
-        new_to_update = """geoXUrl: generalOverrideKeys.contains(GeneralOverrideKey.geoXUrl)
-          ? geoXUrl.raw
-          : const <String, String>{},"""
-        content = apply_snippet_replacement(content, old_to_update, new_to_update, "toUpdateParams geoXUrl conditional override")
-
         old_tun = """class Tun with _$Tun {
   const factory Tun({
     @Default(false) bool enable,"""
@@ -403,14 +341,12 @@ const defaultSmartModelUrl =
   GeneralOverrideKey.unifiedDelay: 'unified-delay',
   GeneralOverrideKey.tcpConcurrent: 'tcp-concurrent',
   GeneralOverrideKey.ipv6: 'ipv6',
-  GeneralOverrideKey.geodataLoader: 'geodata-loader',
 };"""
         new_enum_map = """const _$GeneralOverrideKeyEnumMap = {
   GeneralOverrideKey.testUrl: 'test-url',
   GeneralOverrideKey.unifiedDelay: 'unified-delay',
   GeneralOverrideKey.tcpConcurrent: 'tcp-concurrent',
   GeneralOverrideKey.ipv6: 'ipv6',
-  GeneralOverrideKey.geodataLoader: 'geodata-loader',
   GeneralOverrideKey.allowLan: 'allow-lan',
   GeneralOverrideKey.geoXUrl: 'geox-url',
   GeneralOverrideKey.externalController: 'external-controller',
@@ -460,8 +396,7 @@ def patch_enum_dart(src_dir: str):
   testUrl('test-url'),
   unifiedDelay('unified-delay'),
   tcpConcurrent('tcp-concurrent'),
-  ipv6('ipv6'),
-  geodataLoader('geodata-loader');
+  ipv6('ipv6');
 
   const GeneralOverrideKey(this.path);
 
@@ -474,7 +409,6 @@ def patch_enum_dart(src_dir: str):
   unifiedDelay('unified-delay'),
   tcpConcurrent('tcp-concurrent'),
   ipv6('ipv6'),
-  geodataLoader('geodata-loader'),
   allowLan('allow-lan'),
   geoXUrl('geox-url'),
   externalController('external-controller'),
@@ -510,7 +444,6 @@ enum TriOption {
     GeneralOverrideKey.unifiedDelay => l.unifiedDelay,
     GeneralOverrideKey.tcpConcurrent => l.tcpConcurrent,
     GeneralOverrideKey.ipv6 => 'IPv6',
-    GeneralOverrideKey.geodataLoader => l.geodataLoader,
   };
 }"""
         new_label = """extension on GeneralOverrideKey {
@@ -519,7 +452,6 @@ enum TriOption {
     GeneralOverrideKey.unifiedDelay => l.unifiedDelay,
     GeneralOverrideKey.tcpConcurrent => l.tcpConcurrent,
     GeneralOverrideKey.ipv6 => 'IPv6',
-    GeneralOverrideKey.geodataLoader => l.geodataLoader,
     GeneralOverrideKey.allowLan => l.allowLan,
     GeneralOverrideKey.geoXUrl => l.geoResources,
     GeneralOverrideKey.externalController => l.externalController,
@@ -536,28 +468,19 @@ enum TriOption {
     GeneralOverrideKey.unifiedDelay,
     GeneralOverrideKey.tcpConcurrent,
     GeneralOverrideKey.ipv6,
-    GeneralOverrideKey.geodataLoader,
   ];"""
         ov_content = apply_snippet_replacement(ov_content, old_values, new_values, "_GeneralOverrideSpec values list")
 
         # 3. fieldOf exhaustiveness in _GeneralOverrideSpec
-        old_field_tail = """        GeneralOverrideKey.geodataLoader => ToggleOverrideField(
-          (config) => config.geodataLoader == GeodataLoader.memconservative,
-          (config, value) => config.copyWith(
-            geodataLoader: value
-                ? GeodataLoader.memconservative
-                : GeodataLoader.standard,
-          ),
+        old_field_tail = """        GeneralOverrideKey.ipv6 => ToggleOverrideField(
+          (config) => config.ipv6,
+          (config, value) => config.copyWith(ipv6: value),
         ),
       };"""
 
-        new_field_tail = """        GeneralOverrideKey.geodataLoader => ToggleOverrideField(
-          (config) => config.geodataLoader == GeodataLoader.memconservative,
-          (config, value) => config.copyWith(
-            geodataLoader: value
-                ? GeodataLoader.memconservative
-                : GeodataLoader.standard,
-          ),
+        new_field_tail = """        GeneralOverrideKey.ipv6 => ToggleOverrideField(
+          (config) => config.ipv6,
+          (config, value) => config.copyWith(ipv6: value),
         ),
         GeneralOverrideKey.allowLan => ToggleOverrideField(
           (config) => config.allowLan,
@@ -647,79 +570,23 @@ def patch_task_dart(src_dir: str):
 
     print(f"[*] Patching non-intrusive config logic in {path}...")
 
-    # RealProfile record definition: add allowLan, mixedPort, geoXUrl, lgbmUrl
     content = apply_snippet_replacement(
-        content,
-        "typedef RealProfile = ({String yaml, String md5, ConfigCounts counts});",
-        "typedef RealProfile = ({String yaml, String md5, ConfigCounts counts, bool allowLan, int? mixedPort, Map<String, String>? geoXUrl, String? lgbmUrl});",
-        "RealProfile definition with state fields"
+        content, "typedef RealProfile = ({", """typedef RealProfile = ({
+  bool allowLan,
+  int? mixedPort,
+  Map<String, String>? geoXUrl,
+  String? lgbmUrl,""", "RealProfile definition with state fields"
     )
-
-    # 1. External UI: Preserve from profile rather than forcing empty string
-    content = apply_snippet_replacement(
-        content,
-        "rawConfig['external-ui'] = '';\n",
-        "// [FlClash-Smart] Preserve external-ui from profile\n",
-        "Preserve external-ui"
-    )
-    content = apply_snippet_replacement(
-        content,
-        "rawConfig['external-ui-url'] = '';\n",
-        "// [FlClash-Smart] Preserve external-ui-url from profile\n",
-        "Preserve external-ui-url"
-    )
-
-    # 2. External controller & secret: Decoupled and non-intrusive
-    old_ext = """  rawConfig['external-controller'] =
-      data.safeMode || realPatchConfig.secret.isEmpty
-      ? ''
-      : realPatchConfig.externalController.value;
-  rawConfig['secret'] = realPatchConfig.secret;"""
-
-    new_ext = """  // [FlClash-Smart] External-controller override (tri-state)
-  if (realPatchConfig.generalOverrideKeys.contains(GeneralOverrideKey.externalController)) {
-    rawConfig['external-controller'] = realPatchConfig.externalController.value;
-  }
-  // [FlClash-Smart] Secret override (decoupled from external controller)
-  if (realPatchConfig.secret.isNotEmpty) {
-    rawConfig['secret'] = realPatchConfig.secret;
-  }"""
-    content = apply_snippet_replacement(content, old_ext, new_ext, "Preserve external-controller & decoupled secret")
-
-    # 3. Ports, keep-alive, find-process-mode, and allow-lan:
-    # v0.9.5 groups inbound fields with authentication. Keep the auth fields.
-    content = apply_snippet_replacement(
-        content,
-        """  'mixed-port': config.mixedPort,
-  'port': config.port,
-  'socks-port': config.socksPort,
-  'redir-port': config.redirPort,
-  'tproxy-port': config.tproxyPort,
-  'allow-lan': config.allowLan,""",
-        "",
-        "Handle inbound overrides separately from authentication"
-    )
+    # Concord owns its hosted controller. Preserve subscription sanitization,
+    # platform restrictions and authentication on all inbound overrides.
+    content = content.replace("  'mixed-port': config.mixedPort,", "  if (config.mixedPort > 0) 'mixed-port': config.mixedPort,")
+    content = content.replace("  'port': config.port,", "  if (config.port > 0) 'port': config.port,")
+    content = content.replace("  'socks-port': config.socksPort,", "  if (config.socksPort > 0) 'socks-port': config.socksPort,")
+    content = content.replace("  'allow-lan': config.allowLan,", "  if (config.generalOverrideKeys.contains(GeneralOverrideKey.allowLan)) 'allow-lan': config.allowLan,")
     old_ports = """  rawConfig['keep-alive-interval'] = realPatchConfig.keepAliveInterval;
   rawConfig['keep-alive-idle'] = realPatchConfig.keepAliveIdle;
-  rawConfig['disable-keep-alive'] = realPatchConfig.disableKeepAlive;
-  rawConfig['routing-mark'] = realPatchConfig.routingMark;
-  rawConfig.addAll(
-    inboundConfigOf(realPatchConfig, authentication: data.authentication),
-  );
-  rawConfig['find-process-mode'] = realPatchConfig.findProcessMode.name;"""
-
-    new_ports = """  rawConfig.addAll(
-    inboundConfigOf(realPatchConfig, authentication: data.authentication),
-  );
-  // [FlClash-Smart] Preserve profile ports; only override if explicitly set (> 0)
-  if (realPatchConfig.port > 0) rawConfig['port'] = realPatchConfig.port;
-  if (realPatchConfig.socksPort > 0) rawConfig['socks-port'] = realPatchConfig.socksPort;
-  if (realPatchConfig.redirPort > 0) rawConfig['redir-port'] = realPatchConfig.redirPort;
-  if (realPatchConfig.tproxyPort > 0) rawConfig['tproxy-port'] = realPatchConfig.tproxyPort;
-  if (realPatchConfig.mixedPort > 0) {
-    rawConfig['mixed-port'] = realPatchConfig.mixedPort;
-  }
-  if (realPatchConfig.generalOverrideKeys.contains(GeneralOverrideKey.disableKeepAlive)) {
+  rawConfig['disable-keep-alive'] = realPatchConfig.disableKeepAlive;"""
+    new_ports = """  if (realPatchConfig.generalOverrideKeys.contains(GeneralOverrideKey.disableKeepAlive)) {
     rawConfig['disable-keep-alive'] = realPatchConfig.disableKeepAlive;
   }
   if (realPatchConfig.keepAliveInterval > 0) {
@@ -728,16 +595,7 @@ def patch_task_dart(src_dir: str):
   if (realPatchConfig.keepAliveIdle > 0) {
     rawConfig['keep-alive-idle'] = realPatchConfig.keepAliveIdle;
   }
-  if (realPatchConfig.routingMark > 0) {
-    rawConfig['routing-mark'] = realPatchConfig.routingMark;
-  }
-  if (realPatchConfig.generalOverrideKeys.contains(GeneralOverrideKey.findProcessMode)) {
-    rawConfig['find-process-mode'] = realPatchConfig.findProcessMode.name;
-  }
-  // [FlClash-Smart] Preserve allow-lan from profile unless explicitly overridden in FlClash
-  if (realPatchConfig.generalOverrideKeys.contains(GeneralOverrideKey.allowLan)) {
-    rawConfig['allow-lan'] = realPatchConfig.allowLan;
-  }"""
+"""
     content = apply_snippet_replacement(content, old_ports, new_ports, "Preserve profile ports and allow-lan")
 
     # 4. store-selected, geox-url and lgbm-url:
@@ -750,10 +608,6 @@ def patch_task_dart(src_dir: str):
   }
   if (realPatchConfig.generalOverrideKeys.contains(GeneralOverrideKey.geoXUrl)) {
     rawConfig['geox-url'] = realPatchConfig.geoXUrl.raw;
-    final smartModel = preferences.getSmartModelUrlSync();
-    if (smartModel.isNotEmpty) {
-      rawConfig['lgbm-url'] = smartModel;
-    }
   } else {
     if (rawConfig['geox-url'] == null ||
         (rawConfig['geox-url'] is Map && (rawConfig['geox-url'] as Map).isEmpty)) {
@@ -780,7 +634,11 @@ def patch_task_dart(src_dir: str):
 
     # 6. Return allowLan, mixedPort, geoXUrl, lgbmUrl in _makeRealProfileTask
     old_return = """  final yaml = await _encodeYaml(Map<String, dynamic>.from(rawConfig));
-  return (yaml: yaml, md5: yaml.toMd5(), counts: configCountsOf(rawConfig));"""
+  return (
+    yaml: yaml,
+    md5: yaml.toMd5(),
+    via: via,
+    counts: configCountsOf(rawConfig),"""
 
     new_return = """  final yaml = await _encodeYaml(Map<String, dynamic>.from(rawConfig));
   int? runningPort;
@@ -805,80 +663,31 @@ def patch_task_dart(src_dir: str):
     mixedPort: runningPort,
     geoXUrl: pGeoX,
     lgbmUrl: pLgbm,
-  );"""
+    via: via,"""
     content = apply_snippet_replacement(content, old_return, new_return, "Return state fields in RealProfile")
 
     with open(path, "w", encoding="utf-8", newline="") as f:
         f.write(content)
 
 def patch_setup_dart(src_dir: str):
-    path = os.path.join(src_dir, "lib", "providers", "actions", "setup.dart")
-    if not os.path.exists(path):
-        return
-    with open(path, "r", encoding="utf-8", newline="") as f:
+    path = os.path.join(src_dir, "lib", "providers", "actions", "setup_profile.dart")
+    with open(path, encoding="utf-8") as f:
         content = f.read()
-
-    old_snippet = "    if (profileBase == null) {"
+    # Get preferences on the UI isolate before handing the map to compute.
+    content = apply_snippet_replacement(content,
+        "    final res = await makeRealProfileTask(",
+        """    final modelUrl = await preferences.getSmartModelUrl();
+    if (inputs.patchConfig.generalOverrideKeys.contains(GeneralOverrideKey.geoXUrl)) {
+      rawConfig = {...rawConfig, 'lgbm-url': modelUrl};
+    }
+    final res = await makeRealProfileTask(""", "Pass model URL to profile worker")
+    old_snippet = "    final base = profileBase?.base;"
     new_snippet = """    globalState.runningAllowLan.value = res.allowLan;
     globalState.runningMixedPort.value = res.mixedPort;
     globalState.profileGeoXUrl.value = res.geoXUrl;
     globalState.profileLgbmUrl.value = res.lgbmUrl;
-    if (profileBase == null) {"""
+    final base = profileBase?.base;"""
     content = apply_snippet_replacement(content, old_snippet, new_snippet, "Update globalState notifiers in getProfile")
-
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write(content)
-
-def patch_widgets_config_item(src_dir: str):
-    path = os.path.join(src_dir, "lib", "widgets", "config_item.dart")
-    if not os.path.exists(path):
-        return
-    with open(path, "r", encoding="utf-8", newline="") as f:
-        content = f.read()
-
-    # 2. Add super.subtitle to ConfigTextItem constructor and buildItem
-    old_text_ctor = """class ConfigTextItem extends _ConfigItem<String> {
-  const ConfigTextItem({
-    super.key,
-    required super.selector,
-    required super.title,
-    required super.onChanged,
-    this.maxLength,
-    this.keyboardType,
-    this.validator,
-    this.normalize,
-    this.allowEmpty = false,
-    super.leading,
-  });"""
-
-    new_text_ctor = """class ConfigTextItem extends _ConfigItem<String> {
-  const ConfigTextItem({
-    super.key,
-    required super.selector,
-    required super.title,
-    required super.onChanged,
-    super.subtitle,
-    this.maxLength,
-    this.keyboardType,
-    this.validator,
-    this.normalize,
-    this.allowEmpty = false,
-    super.leading,
-  });"""
-    content = apply_snippet_replacement(content, old_text_ctor, new_text_ctor, "ConfigTextItem subtitle constructor")
-
-    old_text_build = """    return ListItem.input(
-      leading: leading,
-      title: Text(label),
-      subtitle: value.isEmpty ? null : Text(value),
-      dialogTitle: label,"""
-
-    new_text_build = """    return ListItem.input(
-      leading: leading,
-      title: Text(label),
-      subtitle: buildSubtitle(appLocalizations) ?? (value.isEmpty ? null : Text(value)),
-      dialogTitle: label,"""
-    content = apply_snippet_replacement(content, old_text_build, new_text_build, "ConfigTextItem subtitle rendering")
 
     with open(path, "w", encoding="utf-8", newline="") as f:
         f.write(content)
@@ -1267,47 +1076,6 @@ class FindProcessModeItem extends ConsumerWidget {
             "Add TriOption items classes in general.dart"
         )
 
-        # ExternalControllerSecretItem: show '不修改' when secret is empty, allow empty
-        old_secret_item = """class ExternalControllerSecretItem extends ConsumerWidget {
-  const ExternalControllerSecretItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return ConfigTextItem(
-      title: (l) => l.externalControllerSecret,
-      maxLength: TextInputLimits.password,
-      selector: patchClashConfigProvider.select((state) => state.secret),
-      normalize: (value) => value.trim(),
-      onChanged: (ref, value) => ref
-          .read(patchClashConfigProvider.notifier)
-          .update((state) => state.copyWith(secret: value)),
-    );
-  }
-}"""
-
-        new_secret_item = """class ExternalControllerSecretItem extends ConsumerWidget {
-  const ExternalControllerSecretItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    final secret = ref.watch(
-      patchClashConfigProvider.select((state) => state.secret),
-    );
-    return ConfigTextItem(
-      title: (l) => l.externalControllerSecret,
-      subtitle: (_) => secret.isEmpty ? '不修改' : secret,
-      maxLength: TextInputLimits.password,
-      selector: patchClashConfigProvider.select((state) => state.secret),
-      normalize: (value) => value.trim(),
-      allowEmpty: true,
-      onChanged: (ref, value) => ref
-          .read(patchClashConfigProvider.notifier)
-          .update((state) => state.copyWith(secret: value)),
-    );
-  }
-}"""
-        content = apply_snippet_replacement(content, old_secret_item, new_secret_item, "ExternalControllerSecretItem subtitle")
-
         # Update _inboundItems in general.dart
         old_inbound = """  List<Widget> _inboundItems({
     required bool authentication,
@@ -1332,8 +1100,8 @@ class FindProcessModeItem extends ConsumerWidget {
             )
             .ensureControllerSecret(),
       ),
-      if (externalController) const ExternalControllerSecretItem(),
-      const AuthenticationItem(),"""
+      if (externalController) ...[
+        const ExternalControllerSecretItem(),"""
 
         new_inbound = """  List<Widget> _inboundItems({
     required bool authentication,
@@ -1344,28 +1112,8 @@ class FindProcessModeItem extends ConsumerWidget {
       const AllowLanItem(),
       const ExternalControllerItem(),
       const ExternalControllerSecretItem(),
-      const AuthenticationItem(),"""
+      if (externalController) ...["""
         content = apply_snippet_replacement(content, old_inbound, new_inbound, "Update _inboundItems with TriOption items")
-
-        # Update _connectionItems in general.dart
-        old_conn = """  List<Widget> _connectionItems() {
-    return [
-      const DelayTestTimeoutItem(),
-      _clashToggle(
-        title: (l) => l.alwaysFindProcess,
-        select: (state) => state.findProcessMode == FindProcessMode.always,
-        update: (state, value) => state.copyWith(
-          findProcessMode: value ? FindProcessMode.always : FindProcessMode.strict,
-        ),
-      ),
-      _appSettingToggle("""
-
-        new_conn = """  List<Widget> _connectionItems() {
-    return [
-      const DelayTestTimeoutItem(),
-      const FindProcessModeItem(),
-      _appSettingToggle("""
-        content = apply_snippet_replacement(content, old_conn, new_conn, "Update _connectionItems with FindProcessModeItem")
 
         if content.count("_clashToggle(") == 1:
             content = re.sub(r"(?ms)^ConfigToggleItem _clashToggle\(.*?^}\n\n", "", content)
@@ -2069,6 +1817,9 @@ class _SmartModelResourceItem extends ConsumerWidget {
         with open(res_action_path, "r", encoding="utf-8", newline="") as f:
             content = f.read()
 
+        action = Path(src_dir, "lib/providers/action.dart")
+        if "import 'dart:typed_data';" not in action.read_text(encoding="utf-8"):
+            action.write_text("import 'dart:typed_data';\n" + action.read_text(encoding="utf-8"), encoding="utf-8")
         smart_download_fn = """  Future<void> updateSmartModel() async {
     final updatingKeys = ref.read(updatingKeysProvider.notifier);
     final op = updatingKeys.start('smart_model');
@@ -2085,19 +1836,32 @@ class _SmartModelResourceItem extends ConsumerWidget {
       final tmpFile = File(join(homePath, 'Model.bin.download'));
 
       final client = HttpClient();
-      final request = await client.getUrl(Uri.parse(url));
-      final response = await request.close();
-      if (response.statusCode != 200) {
-        throw Exception('HTTP ${response.statusCode}');
+      try {
+        final request = await client.getUrl(Uri.parse(url));
+        final response = await request.close();
+        if (response.statusCode != 200) {
+          throw Exception('HTTP ${response.statusCode}');
+        }
+        final bytes = BytesBuilder(copy: false);
+        await for (final chunk in response.timeout(const Duration(seconds: 60))) {
+          if (bytes.length + chunk.length > 64 * 1024 * 1024) {
+            throw const FormatException('MODEL 文件过大');
+          }
+          bytes.add(chunk);
+        }
+        final data = bytes.takeBytes();
+        final text = String.fromCharCodes(data);
+        if (!text.startsWith('tree') || !text.contains('version=v4') ||
+            !text.contains('feature_names=success failure connect_time') ||
+            !text.contains('end of trees')) {
+          throw const FormatException('无效的 LightGBM 模型');
+        }
+        await tmpFile.writeAsBytes(data, flush: true);
+        await tmpFile.rename(targetFile.path);
+      } finally {
+        client.close(force: true);
+        if (await tmpFile.exists()) await tmpFile.delete();
       }
-      final sink = tmpFile.openWrite();
-      await response.pipe(sink);
-      client.close();
-
-      if (await targetFile.exists()) {
-        await targetFile.delete();
-      }
-      await tmpFile.rename(targetFile.path);
       dialogs.showBanner('MODEL 更新成功');
     } catch (e) {
       dialogs.showBanner('MODEL 更新失败: $e', level: BannerLevel.error);
@@ -2360,136 +2124,6 @@ def patch_network_views(src_dir: str):
     with open(path, "w", encoding="utf-8", newline="") as f:
         f.write(content)
 
-def patch_dashboard_current_outbound(src_dir: str):
-    path = os.path.join(src_dir, "lib", "views", "dashboard", "widgets", "current_outbound.dart")
-    if not os.path.exists(path):
-        return
-    with open(path, "r", encoding="utf-8", newline="") as f:
-        content = f.read()
-
-    # 1. Add url_launcher import
-    if "import 'package:url_launcher/url_launcher.dart';" not in content:
-        content = "import 'package:url_launcher/url_launcher.dart';\n" + content
-
-    # 2. Add prominent WebUI entry button to DashboardCardHeader
-    old_header = """                      DashboardCardHeader(
-                        glyph: AppGlyphs.status,
-                        title: appLocalizations.status,
-                        leading: [
-                          DashboardChip(
-                            label: chipLabel,
-                            tone: chipTone,
-                            dot: isStart,
-                          ),
-                        ],
-                      ),"""
-
-    new_header = """                      DashboardCardHeader(
-                        glyph: AppGlyphs.status,
-                        title: appLocalizations.status,
-                        leading: [
-                          DashboardChip(
-                            label: chipLabel,
-                            tone: chipTone,
-                            dot: isStart,
-                          ),
-                        ],
-                        trailing: [
-                          Tooltip(
-                            message: 'Web 控制面板',
-                            child: DecoratedBox(
-                              decoration: ShapeDecoration(
-                                color: colorScheme.primary,
-                                shape: const StadiumBorder(),
-                              ),
-                              child: GestureDetector(
-                                behavior: HitTestBehavior.opaque,
-                                onTap: () {
-                                  final clashConfig = ref.read(patchClashConfigProvider);
-                                  final ext = clashConfig.externalController.value;
-                                  final hostPort = ext.isNotEmpty ? ext : '127.0.0.1:9090';
-                                  final secret = clashConfig.secret;
-                                  final query = secret.isNotEmpty ? '?secret=${Uri.encodeComponent(secret)}' : '';
-                                  launchUrl(
-                                    Uri.parse('http://$hostPort/ui$query'),
-                                    mode: LaunchMode.externalApplication,
-                                  );
-                                },
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    spacing: 4,
-                                    children: [
-                                      GlyphIcon(
-                                        AppGlyphs.openExternal,
-                                        size: 13,
-                                        color: colorScheme.onPrimary,
-                                      ),
-                                      Text(
-                                        'Web 控制台',
-                                        style: TextStyle(
-                                          color: colorScheme.onPrimary,
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w600,
-                                          height: 1.1,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),"""
-    content = apply_snippet_replacement(content, old_header, new_header, "CurrentOutboundCard WebUI header entry")
-
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write(content)
-
-def patch_setup_actions(src_dir: str):
-    path = os.path.join(src_dir, "lib", "providers", "actions", "setup.dart")
-    if not os.path.exists(path):
-        return
-    with open(path, "r", encoding="utf-8", newline="") as f:
-        content = f.read()
-
-    # 1. requestAdmin: skip on Android
-    old_req = """  @visibleForTesting
-  Future<bool> requestAdmin(bool enableTun) async {
-    if (!enableTun || ref.read(safeModeProvider)) {
-      return true;
-    }"""
-
-    new_req = """  @visibleForTesting
-  Future<bool> requestAdmin(bool enableTun) async {
-    if (system.isAndroid || !enableTun || ref.read(safeModeProvider)) {
-      return true;
-    }"""
-    content = apply_snippet_replacement(content, old_req, new_req, "Skip requestAdmin on Android")
-
-    # 2. _effectivePatchConfig: tun.enable false on Android
-    old_eff = """    final authorized =
-        ref.read(authorizedTunEnableProvider) ==
-        TunAuthorizationState.authorized;
-    return patchConfig.copyWith(
-      tun: patchConfig.tun.copyWith(
-        enable: patchConfig.tun.enable && authorized,
-      ),"""
-
-    new_eff = """    final authorized =
-        ref.read(authorizedTunEnableProvider) ==
-        TunAuthorizationState.authorized;
-    return patchConfig.copyWith(
-      tun: patchConfig.tun.copyWith(
-        enable: !system.isAndroid && patchConfig.tun.enable && authorized,
-      ),"""
-    content = apply_snippet_replacement(content, old_eff, new_eff, "effectivePatchConfig tun.enable=false on Android")
-
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write(content)
-
 def patch_controller_dart(src_dir: str):
     path = os.path.join(src_dir, "lib", "core", "controller.dart")
     if not os.path.exists(path):
@@ -2497,8 +2131,8 @@ def patch_controller_dart(src_dir: str):
     with open(path, "r", encoding="utf-8", newline="") as f:
         content = f.read()
 
-    old_geo_list = "    const geoFileNameList = [MMDB, GEOIP, GEOSITE, ASN];"
-    new_geo_list = "    const geoFileNameList = [MMDB, GEOIP, GEOSITE, ASN, 'Model.bin'];"
+    old_geo_list = "    const geoFileNameList = [MMDB, GEOSITE];"
+    new_geo_list = "    const geoFileNameList = [MMDB, GEOSITE, ASN, 'Model.bin'];"
     content = apply_snippet_replacement(content, old_geo_list, new_geo_list, "Add Model.bin to initGeo")
 
     with open(path, "w", encoding="utf-8", newline="") as f:
@@ -2518,10 +2152,6 @@ def update_bundled_assets(src_dir: str):
             "https://v6.gh-proxy.org/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb",
             "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb",
         ],
-        "GEOIP.dat": [
-            "https://v6.gh-proxy.org/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat",
-            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat",
-        ],
         "GEOIP.metadb": [
             "https://v6.gh-proxy.org/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
             "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
@@ -2531,7 +2161,6 @@ def update_bundled_assets(src_dir: str):
             "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
         ],
         "Model.bin": [
-            "https://v6.gh-proxy.org/https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin",
             "https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin",
         ],
     }
@@ -2546,6 +2175,13 @@ def update_bundled_assets(src_dir: str):
                 req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
                 with urllib.request.urlopen(req, timeout=60) as resp:
                     data = resp.read()
+                    if filename == "Model.bin" and not (
+                        data.startswith(b"tree") and b"feature_names=success failure connect_time" in data
+                        and b"end of trees" in data and len(data) <= 64 * 1024 * 1024
+                    ):
+                        raise ValueError("Invalid Smart model")
+                    if filename == "ASN.mmdb" and b"MaxMind.com" not in data[-131072:]:
+                        raise ValueError("Invalid ASN database")
                     if len(data) > 1024:
                         with open(out_path, "wb") as f:
                             f.write(data)
@@ -2555,6 +2191,8 @@ def update_bundled_assets(src_dir: str):
             except Exception as e:
                 print(f"  [!] Failed {url}: {e}", flush=True)
         if not success:
+            if filename in ("Model.bin", "ASN.mmdb"):
+                raise RuntimeError(f"Missing required Smart asset {filename}")
             if os.path.exists(out_path):
                 print(f"  [*] Retained existing {filename}", flush=True)
             else:
@@ -2574,14 +2212,11 @@ def main():
     patch_preferences_and_state(src_dir)
     patch_task_dart(src_dir)
     patch_setup_dart(src_dir)
-    patch_widgets_config_item(src_dir)
     patch_proxy_helpers(src_dir)
     patch_general_views(src_dir)
     patch_network_views(src_dir)
     patch_dashboard_intranet_ip(src_dir)
-    patch_dashboard_current_outbound(src_dir)
     patch_resources_view(src_dir)
-    patch_setup_actions(src_dir)
     patch_controller_dart(src_dir)
     update_bundled_assets(src_dir)
     print("[+] Source patching complete!")
