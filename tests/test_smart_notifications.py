@@ -10,6 +10,9 @@ class NotificationTests(unittest.TestCase):
     def test_source_scope(self):
         self.assertTrue(notify.watched('component/smart/lightgbm/lightgbm.go'))
         self.assertTrue(notify.watched('component/smart/stats.go'))
+        self.assertTrue(notify.watched('tunnel/statistic/tracker.go'))
+        self.assertTrue(notify.watched('component/slowdown/slowdown.go'))
+        self.assertFalse(notify.watched('tunnel/statistic/tracker_test.go'))
         self.assertTrue(notify.watched('adapter/outboundgroup/smart.go'))
         self.assertFalse(notify.watched('component/smart/stats_test.go'))
         self.assertFalse(notify.watched('component/smart/README.md'))

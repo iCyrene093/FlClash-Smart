@@ -8,12 +8,10 @@ import subprocess
 import tempfile
 
 if __package__:
-    from .check_upstream import smart_commit
+    from .check_upstream import SMART_BASELINE as BASELINE, smart_commit
 else:
-    from check_upstream import smart_commit
+    from check_upstream import SMART_BASELINE as BASELINE, smart_commit
 
-# Last mihomo revision used when the Concord Smart port was implemented.
-BASELINE = "1348c4d2dee81f6941443b3d8b8a78a602b3d89c"
 UPSTREAM = "https://github.com/vernesong/mihomo"
 MARKER = re.compile(r"<!-- concord-smart-review: ([0-9a-f]{40}) -->")
 CONFIG_KEY = re.compile(r"smart|lightgbm|lgbm|collectdata|sample.rate|prefer.asn", re.I)
@@ -27,6 +25,8 @@ def watched(path):
     return path.endswith(".go") and not path.endswith("_test.go") and (
         path.startswith("component/smart/")
         or path.startswith("adapter/outboundgroup/smart")
+        or path.startswith(("tunnel/statistic/", "component/slowdown/"))
+        or path in {"tunnel/tunnel.go", "tunnel/retry.go", "adapter/adapter.go"}
     )
 
 

@@ -7,19 +7,24 @@ pub const LIMIT: u64 = 64 << 20;
 pub const FEATURES: &str = "success failure connect_time latency upload_mb history_upload_mb maxuploadrate_kb history_maxuploadrate_kb download_mb history_download_mb maxdownloadrate_kb history_maxdownloadrate_kb duration_minutes history_duration_minutes last_used_seconds is_udp is_tcp loss_rate cumul_loss_rate asn_feature country_feature address_feature port_feature traffic_ratio traffic_density connection_type_feature asn_hash host_hash ip_hash geoip_hash exit_region exit_asn_hash";
 pub type Features = [f64; 32];
 
+// Keep the common numeric path compact. Category ranges live in a
+// side table, indexed only when the decision has its categorical flag set.
 struct Split {
-    feature: usize,
+    decision: u8,
+    feature: u16,
     threshold: f64,
     left: i32,
     right: i32,
-    categories: Option<std::ops::Range<usize>>,
+    category: u32,
 }
 struct Tree {
     splits: Vec<Split>,
+    categories: Vec<std::ops::Range<usize>>,
     bits: Vec<u32>,
     leaves: Vec<f64>,
 }
 pub struct Model {
+    coef: f64,
     trees: Vec<Tree>,
     scales: Vec<(usize, f64, f64)>,
 }
@@ -37,6 +42,10 @@ fn numbers<T: FromStr>(text: &str) -> Option<Vec<T>> {
 }
 
 impl Tree {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "parallel split arrays have exactly n elements, category bounds are checked before use"
+    )]
     fn parse(text: &str, width: usize) -> Option<Self> {
         let f = fields(text);
         let n = f.get("num_leaves")?.parse::<usize>().ok()?.checked_sub(1)?;
@@ -64,6 +73,7 @@ impl Tree {
             return None;
         }
         let mut splits = Vec::with_capacity(n);
+        let mut categories = Vec::new();
         for i in 0..n {
             // LightGBM assigns later node numbers to children; reject cycles at load time.
             for child in [left[i], right[i]] {
@@ -73,35 +83,47 @@ impl Tree {
                     return None;
                 }
             }
-            if feature[i] >= width || !threshold[i].is_finite() {
+            if kind[i] > 15
+                || kind[i] & 12 == 12
+                || feature[i] >= width
+                || !threshold[i].is_finite()
+            {
                 return None;
             }
-            let categories = if kind[i] & 1 != 0 {
+            let category = if kind[i] & 1 != 0 {
                 let k = threshold[i] as usize;
                 if k as f64 != threshold[i] || k >= boundaries.len() {
                     return None;
                 }
                 let range = boundaries[k]..*boundaries.get(k + 1)?;
                 bits.get(range.clone())?;
-                Some(range)
+                let id = categories.len() as u32;
+                categories.push(range);
+                id
             } else {
-                None
+                0
             };
             splits.push(Split {
-                feature: feature[i],
+                decision: kind[i],
+                feature: u16::try_from(feature[i]).ok()?,
                 threshold: threshold[i],
                 left: left[i],
                 right: right[i],
-                categories,
+                category,
             });
         }
         Some(Self {
             splits,
+            categories,
             bits,
             leaves,
         })
     }
 
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "parse validates all leaf indices, child indices and category ranges, then freezes the tree"
+    )]
     fn predict(&self, features: &Features) -> f64 {
         if self.splits.is_empty() {
             return self.leaves[0];
@@ -109,15 +131,32 @@ impl Tree {
         let mut idx = 0i32;
         while idx >= 0 {
             let split = &self.splits[idx as usize];
-            let value = features[split.feature];
-            let left = if let Some(range) = &split.categories {
+            // parse verifies every split references a supplied input.
+            let mut value = features[usize::from(split.feature)];
+            let missing = split.decision & 12;
+            let default_left = split.decision & 2 != 0;
+            let left = if split.decision & 1 != 0 {
+                let range = &self.categories[split.category as usize];
+                // Rust casts finite floats towards zero. Negative fractions
+                // greater than -1 truncate to bucket zero, NaN never matches.
                 let category = value as usize;
-                value >= 0.0
+                value > -1.0
                     && self.bits[range.clone()]
                         .get(category / 32)
                         .is_some_and(|word| word & (1 << (category % 32)) != 0)
-            } else {
+            } else if missing == 0 && !value.is_nan() {
                 value <= split.threshold
+            } else {
+                if value.is_nan() && missing != 8 {
+                    value = 0.;
+                }
+                if (missing == 4 && value > -1e-35 && value <= 1e-35)
+                    || (missing == 8 && value.is_nan())
+                {
+                    default_left
+                } else {
+                    value <= split.threshold
+                }
             };
             idx = if left { split.left } else { split.right };
         }
@@ -141,8 +180,15 @@ impl Model {
             || header.get("num_class") != Some(&"1")
             || header.get("objective")?.split_whitespace().next() != Some("regression")
             || !(1..=32).contains(&width)
+            || header
+                .get("num_tree_per_iteration")
+                .is_some_and(|v| *v != "1")
+            || header
+                .get("max_feature_idx")
+                .is_some_and(|x| x.parse::<usize>().ok() != Some(width - 1))
             || !names
                 .split_whitespace()
+                .take(32)
                 .eq(FEATURES.split_whitespace().take(width))
         {
             return None;
@@ -161,7 +207,17 @@ impl Model {
         let mut scales = Vec::new();
         if let Some((_, block)) = tail.split_once("[transforms]") {
             let f = fields(block.split_once("[/transforms]")?.0);
+            if !matches!(f.get("transform"), Some(&"true" | &"false")) {
+                return None;
+            }
             if f.get("transform") == Some(&"true") {
+                for (i, name) in FEATURES.split_whitespace().enumerate() {
+                    if let Some(ordered) = f.get(i.to_string().as_str())
+                        && *ordered != name
+                    {
+                        return None;
+                    }
+                }
                 let mut seen = [false; 32];
                 for (key, kind) in &f {
                     let Some(id) = key.strip_suffix("_type") else {
@@ -180,14 +236,14 @@ impl Model {
                     }
                     for ((slot, offset), divisor) in slots.into_iter().zip(centers).zip(scale) {
                         if slot >= width
-                            || seen[slot]
+                            || *seen.get(slot)?
                             || !offset.is_finite()
                             || !divisor.is_finite()
                             || divisor <= 0.0
                         {
                             return None;
                         }
-                        seen[slot] = true;
+                        *seen.get_mut(slot)? = true;
                         scales.push((slot, offset, divisor));
                     }
                 }
@@ -196,25 +252,48 @@ impl Model {
                 }
             }
         }
-        Some(Self { trees, scales })
+        let coef = if ensemble
+            .lines()
+            .take_while(|l| !l.starts_with("Tree="))
+            .any(|l| l.trim() == "average_output")
+        {
+            1. / trees.len() as f64
+        } else {
+            1.
+        };
+        Some(Self {
+            trees,
+            scales,
+            coef,
+        })
     }
-    pub fn predict(&self, mut features: Features) -> Option<f64> {
+    pub fn normalize(&self, mut features: Features) -> Features {
         for &(i, offset, divisor) in &self.scales {
-            features[i] = (features[i] - offset) / divisor;
+            if let Some(x) = features.get_mut(i) {
+                *x = (*x - offset) / divisor;
+            }
         }
-        let score = self
-            .trees
+        features
+    }
+    pub fn predict(&self, features: Features) -> Option<f64> {
+        let score = self.raw_predict(features);
+        (score.is_finite() && score > 0.).then_some(score)
+    }
+    pub fn raw_predict(&self, features: Features) -> f64 {
+        let features = self.normalize(features);
+        self.trees
             .iter()
-            .map(|tree| tree.predict(&features))
-            .sum::<f64>();
-        (score.is_finite() && score > 0.0).then_some(score)
+            .map(|tree| tree.predict(&features) * self.coef)
+            .sum::<f64>()
     }
 }
 
 #[cfg(test)]
+pub(super) const TEST_TREE: &str = "tree\nversion=v4\nnum_class=1\nobjective=regression\nfeature_names=success failure\ntree_sizes=1\nTree=0\nnum_leaves=3\nsplit_feature=0 1\nthreshold=1 0\ndecision_type=2 9\nleft_child=-1 -2\nright_child=1 -3\ncat_boundaries=0 1\ncat_threshold=4\nleaf_value=1 2 3\nend of trees\n[transforms]\nstd_type=StandardScaler\nstd_features=0\nstd_mean=3\nstd_scale=2\ntransform=true\n[/transforms]";
+#[cfg(test)]
 mod tests {
+    use super::TEST_TREE as TREE;
     use super::*;
-    const TREE: &str = "tree\nversion=v4\nnum_class=1\nobjective=regression\nfeature_names=success failure\ntree_sizes=1\nTree=0\nnum_leaves=3\nsplit_feature=0 1\nthreshold=1 0\ndecision_type=2 9\nleft_child=-1 -2\nright_child=1 -3\ncat_boundaries=0 1\ncat_threshold=4\nleaf_value=1 2 3\nend of trees\n[transforms]\nstd_type=StandardScaler\nstd_features=0\nstd_mean=3\nstd_scale=2\ntransform=true\n[/transforms]";
     #[test]
     fn evaluates_scaled_threshold_and_categorical_split() {
         let model = Model::parse(TREE.as_bytes()).unwrap();
@@ -233,6 +312,10 @@ mod tests {
             "html".to_string(),
             TREE.replace("-1 -2", "0 -2"),
             TREE.replace("std_scale=2", "std_scale=0"),
+            TREE.replace("success failure", &format!("{FEATURES} unsupported")),
+            TREE.replace("transform=true", "transform=invalid"),
+            TREE.replace("std_features=0", "std_features=2"),
+            TREE.replace("decision_type=2 9", "decision_type=16 9"),
             TREE.replace("0 1", "0 99"),
             TREE.replace("end of trees", ""),
         ] {

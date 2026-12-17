@@ -1,12 +1,18 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 5dba21ba..3f74c86d 100644
+index 5dba21ba..dc1bc44d 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1209,11 +1209,13 @@ dependencies = [
+@@ -1205,15 +1205,19 @@ dependencies = [
+  "concord-tls",
+  "futures-util",
+  "http",
++ "httpdate",
+  "idna",
   "indexmap",
   "md-5",
   "psl",
 + "rand 0.10.3",
++ "serde",
   "serde_json",
   "sha2",
   "smallvec",
@@ -16,6 +22,80 @@ index 5dba21ba..3f74c86d 100644
   "tokio",
   "tokio-util",
   "tracing",
+diff --git a/Cargo.toml b/Cargo.toml
+index 3b625f80..4030f80f 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -131,6 +131,7 @@ shake = "0.1"
+ hyper = { version = "1.12", features = ["client", "http1", "http2", "server"] }
+ hyper-util = { version = "0.1", features = ["tokio"] }
+ http = "1"
++httpdate = "1"
+ httparse = "1"
+ http-body-util = "0.1"
+ h2 = "0.4.20"
+diff --git a/crates/common/src/lib.rs b/crates/common/src/lib.rs
+index c08cdb96..e06c778e 100644
+--- a/crates/common/src/lib.rs
++++ b/crates/common/src/lib.rs
+@@ -77,7 +77,7 @@ pub use addr::{Address, Host, IpVersion, Network, ip4p_target};
+ pub use clock::ClockOffset;
+ pub use meta::{
+     DnsMode, FlowKey, FlowMeta, HttpFacts, InboundInfo, InboundKind, ProcessInfo, RouteState,
+-    Special, UdpFlow, next_conn,
++    SmartDestination, Special, UdpFlow, next_conn,
+ };
+ pub use options::{CoreOptions, DEFAULT_TEST_URL, FindProcessMode, LogLevel, TestUrl, TunnelMode};
+ #[cfg(any(test, feature = "testing"))]
+diff --git a/crates/common/src/meta.rs b/crates/common/src/meta.rs
+index f6bb4690..9342c9f5 100644
+--- a/crates/common/src/meta.rs
++++ b/crates/common/src/meta.rs
+@@ -113,6 +113,15 @@ pub struct Special {
+     pub rules: Option<Arc<str>>,
+ }
+ 
++#[derive(Clone, Debug, Default)]
++pub struct SmartDestination {
++    pub asn_ip: Option<IpAddr>,
++    pub rule_count: usize,
++    pub rule: Arc<str>,
++    pub payload: Arc<str>,
++    pub ip: Option<IpAddr>,
++    pub host: Arc<str>,
++}
+ #[derive(Clone, Debug)]
+ pub struct InboundInfo {
+     pub kind: InboundKind,
+@@ -126,6 +135,8 @@ pub struct InboundInfo {
+     pub special: Option<Arc<Special>>,
+     /// Whether this flow's datagrams arrive over a TCP stream (so `src` is a TCP peer port).
+     pub tcp_carried: bool,
++    /// Per-flow rule context, populated by the tunnel after fake-IP reversal.
++    pub smart_destination: Option<Arc<SmartDestination>>,
+ }
+ 
+ impl InboundInfo {
+@@ -139,6 +150,7 @@ impl InboundInfo {
+             user_agent: None,
+             special: None,
+             tcp_carried: false,
++            smart_destination: None,
+         }
+     }
+ 
+diff --git a/crates/common/src/serve.rs b/crates/common/src/serve.rs
+index 6d706105..34227bf8 100644
+--- a/crates/common/src/serve.rs
++++ b/crates/common/src/serve.rs
+@@ -76,6 +76,7 @@ impl InboundCx {
+             user_agent: None,
+             special: self.special.clone(),
+             tcp_carried: false,
++            smart_destination: None,
+         }
+     }
+ }
 diff --git a/crates/config/src/general.rs b/crates/config/src/general.rs
 index f658e572..0203c34c 100644
 --- a/crates/config/src/general.rs
@@ -51,7 +131,7 @@ index f658e572..0203c34c 100644
          general.geo_update_interval =
              f.loose("geo-update-interval", general.geo_update_interval)?;
 diff --git a/crates/config/src/group.rs b/crates/config/src/group.rs
-index 83f05326..0edba229 100644
+index 83f05326..4ced1318 100644
 --- a/crates/config/src/group.rs
 +++ b/crates/config/src/group.rs
 @@ -93,6 +93,10 @@ pub struct GroupDef {
@@ -61,11 +141,11 @@ index 83f05326..0edba229 100644
 +    pub use_lightgbm: bool,
 +    pub prefer_asn: bool,
 +    pub collect_data: bool,
-+    pub sample_ppm: u32,
++    pub sample_rate_bits: u64,
      pub policy_priority: Vec<PriorityRule>,
      pub default_selected: String,
      pub strategy: LbStrategy,
-@@ -172,14 +176,15 @@ fn parse_policy_priority(text: &str, f: &mut Fields<'_>) -> Vec<PriorityRule> {
+@@ -172,14 +176,11 @@ fn parse_policy_priority(text: &str, f: &mut Fields<'_>) -> Vec<PriorityRule> {
  fn read_smart(def: &mut GroupDef, f: &mut Fields<'_>) -> Result<()> {
      def.tolerance = u16::try_from(f.u32("tolerance")?).unwrap_or(u16::MAX);
      def.policy_priority = parse_policy_priority(&f.string("policy-priority")?, f);
@@ -81,15 +161,11 @@ index 83f05326..0edba229 100644
 +    def.prefer_asn = f.boolean("prefer-asn")?;
 +    def.collect_data = f.boolean("collectdata")?;
 +    let rate = f.string("sample-rate")?.parse::<f64>().unwrap_or(1.);
-+    def.sample_ppm = if rate > 0. && rate <= 1. {
-+        (rate * 1_000_000.).ceil() as u32
-+    } else {
-+        1_000_000
-+    };
++    def.sample_rate_bits = if rate > 0. && rate <= 1. { rate } else { 1.0 }.to_bits();
      Ok(())
  }
  
-@@ -539,25 +544,10 @@ mod tests {
+@@ -539,25 +540,10 @@ mod tests {
      }
  
      #[test]
@@ -117,7 +193,7 @@ index 83f05326..0edba229 100644
 +        let def=group(json!({"name":"s","type":"smart","proxies":["a"],"uselightgbm":true,"prefer-asn":true,"collectdata":true,"sample-rate":0.25})).unwrap();
 +        assert!(def.ignored.is_empty());
 +        assert!(def.use_lightgbm && def.prefer_asn && def.collect_data);
-+        assert_eq!(def.sample_ppm, 250_000);
++        assert_eq!(f64::from_bits(def.sample_rate_bits), 0.25);
      }
  }
 diff --git a/crates/config/src/keys.rs b/crates/config/src/keys.rs
@@ -231,7 +307,7 @@ index 7c5cdf9f..693b52d6 100644
  
  #[test]
 diff --git a/crates/config/tests/tiers.rs b/crates/config/tests/tiers.rs
-index d1f463e0..b0fdcd1a 100644
+index d1f463e0..5996463c 100644
 --- a/crates/config/tests/tiers.rs
 +++ b/crates/config/tests/tiers.rs
 @@ -48,6 +48,9 @@ const SAMPLES: &[(&str, &str)] = &[
@@ -285,7 +361,7 @@ index d1f463e0..b0fdcd1a 100644
 +    )
 +    .unwrap();
 +    assert!(enabled.warnings().is_empty());
-+    assert_eq!(enabled.groups[0].sample_ppm, 500_000);
++    assert_eq!(f64::from_bits(enabled.groups[0].sample_rate_bits), 0.5);
  }
  
  #[test]
@@ -311,6 +387,28 @@ index d1f463e0..b0fdcd1a 100644
 +    assert_eq!(cfg.general.lgbm_update_interval, 36);
 +    assert_eq!(cfg.smart_collector_bytes, 524288);
  }
+diff --git a/crates/download/src/fetch.rs b/crates/download/src/fetch.rs
+index a4aa5db1..5d90b8dd 100644
+--- a/crates/download/src/fetch.rs
++++ b/crates/download/src/fetch.rs
+@@ -44,6 +44,17 @@ impl FetchHead {
+ /// error, and [`download_spilled`] holds the decoded body to the same limit.
+ #[async_trait]
+ pub trait Fetcher: Send + Sync {
++    /// Smart probes only need a prefix, and an off-host redirect must remain visible.
++    async fn smart_probe(
++        &self,
++        request: FetchRequest,
++        _trace: bool,
++    ) -> Result<(FetchHead, Vec<u8>), FetchError> {
++        let mut bytes = Vec::new();
++        let head = self.get_into(request, &mut bytes).await?;
++        Ok((head, bytes))
++    }
++
+     /// Streams the decoded response body into `sink` as it arrives, whatever the status.
+     async fn get_into(
+         &self,
 diff --git a/crates/engine/src/apply.rs b/crates/engine/src/apply.rs
 index 4e071e05..fe96f394 100644
 --- a/crates/engine/src/apply.rs
@@ -341,55 +439,862 @@ index 4e071e05..fe96f394 100644
          Ok((profile, outbounds))
      })
      .await
+diff --git a/crates/engine/src/resources/fetch.rs b/crates/engine/src/resources/fetch.rs
+index 1f2005b7..1b6000cc 100644
+--- a/crates/engine/src/resources/fetch.rs
++++ b/crates/engine/src/resources/fetch.rs
+@@ -95,6 +95,14 @@ impl FetchHop {
+         Self::from_url(url)
+     }
+ 
++    fn allows_probe_redirect(&self, next: &Self) -> bool {
++        next.url.scheme() == "https"
++            && next.url.username().is_empty()
++            && next.url.password().is_none()
++            && next.url.host_str() == self.url.host_str()
++            && next.url.port_or_known_default() == self.url.port_or_known_default()
++    }
++
+     fn follow(&self, location: &str) -> Result<Self, FetchError> {
+         let url = self
+             .url
+@@ -166,6 +174,20 @@ async fn pump(
+ 
+ #[async_trait]
+ impl Fetcher for TunnelFetcher {
++    async fn smart_probe(
++        &self,
++        request: FetchRequest,
++        trace: bool,
++    ) -> Result<(FetchHead, Vec<u8>), FetchError> {
++        let identity = self.identity.load_full();
++        let mut body = Vec::new();
++        let head = self
++            .fetch_as_with_skip(&identity, false)
++            .exchange(request, &mut body, Some(trace))
++            .await?;
++        Ok((head, body))
++    }
++
+     async fn get_into(
+         &self,
+         request: FetchRequest,
+@@ -187,6 +209,16 @@ impl Fetcher for FetchAs<'_> {
+         &self,
+         request: FetchRequest,
+         sink: &mut (dyn AsyncWrite + Send + Unpin),
++    ) -> Result<FetchHead, FetchError> {
++        self.exchange(request, sink, None).await
++    }
++}
++impl FetchAs<'_> {
++    async fn exchange(
++        &self,
++        request: FetchRequest,
++        sink: &mut (dyn AsyncWrite + Send + Unpin),
++        probe: Option<bool>,
+     ) -> Result<FetchHead, FetchError> {
+         let deadline = Instant::now() + request.timeout;
+         let mut hop = FetchHop::parse(&request.url)?;
+@@ -209,7 +241,16 @@ impl Fetcher for FetchAs<'_> {
+                         .await
+                         .map_err(http_error)?;
+                 let mut response = connection
+-                    .open(http::Method::GET, &headers, Bytes::new(), request.limit)
++                    .open(
++                        http::Method::GET,
++                        &headers,
++                        Bytes::new(),
++                        if probe.is_some() {
++                            u64::MAX
++                        } else {
++                            request.limit
++                        },
++                    )
+                     .await
+                     .map_err(http_error)?;
+                 hops.push(format!("{} {}", response.status, hop.target.host));
+@@ -220,9 +261,17 @@ impl Fetcher for FetchAs<'_> {
+                         .and_then(|value| value.to_str().ok())
+                 {
+                     let next = hop.follow(location)?;
+-                    strip_cross_origin(&mut headers, &hop.target.origin(), &next.target.origin());
+-                    hop = next;
+-                    continue;
++                    // Smart probes originate from application traffic. Never let a
++                    // response redirect them to another authority or carry credentials.
++                    if probe.is_none() || (hops.len() < 3 && hop.allows_probe_redirect(&next)) {
++                        strip_cross_origin(
++                            &mut headers,
++                            &hop.target.origin(),
++                            &next.target.origin(),
++                        );
++                        hop = next;
++                        continue;
++                    }
+                 }
+                 let gunzip = encoding == ResponseEncoding::AutoGunzip
+                     && response
+@@ -244,6 +293,36 @@ impl Fetcher for FetchAs<'_> {
+                         })
+                         .collect(),
+                 };
++                if let Some(trace) = probe {
++                    let mut left = request.limit as usize;
++                    let mut snippet = Vec::new();
++                    let prefix = async {
++                        while left > 0 {
++                            let Ok(Some(chunk)) = response.chunk().await else {
++                                break;
++                            };
++                            let take = left.min(chunk.len());
++                            if let Some(piece) = chunk.get(..take) {
++                                snippet.extend_from_slice(piece);
++                            }
++                            left -= take;
++                        }
++                        Ok::<(), FetchError>(())
++                    };
++                    if trace {
++                        prefix.await?;
++                    } else if let Ok(res) =
++                        tokio::time::timeout(std::time::Duration::from_secs(1), prefix).await
++                    {
++                        res?;
++                    } else {
++                        snippet.clear();
++                    }
++                    sink.write_all(&snippet)
++                        .await
++                        .map_err(FetchError::from_io)?;
++                    return Ok(head);
++                }
+                 pump(&mut response, gunzip, sink).await?;
+                 if !head.is_success() {
+                     tracing::warn!("fetch answered {}", hops.join(" -> "));
+@@ -306,3 +385,18 @@ pub(crate) async fn download_spilled_ok(
+     }
+     Ok(spilled)
+ }
++
++#[cfg(test)]
++#[test]
++fn smart_probe_redirects_stay_on_the_original_https_authority() {
++    let hop = FetchHop::parse("https://example.org/robots.txt").unwrap();
++    assert!(hop.allows_probe_redirect(&hop.follow("/index").unwrap()));
++    for target in [
++        "//other.org/",
++        "https://127.0.0.1/",
++        "https://example.org:8443/",
++        "http://example.org/",
++    ] {
++        assert!(!hop.allows_probe_redirect(&hop.follow(target).unwrap()));
++    }
++}
+diff --git a/crates/engine/tests/e2e/smart.rs b/crates/engine/tests/e2e/smart.rs
+index 2e15c512..4c9ae963 100644
+--- a/crates/engine/tests/e2e/smart.rs
++++ b/crates/engine/tests/e2e/smart.rs
+@@ -117,9 +117,13 @@ async fn a_smart_group_redials_its_next_member_when_the_first_refuses() {
+ }
+ 
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+-async fn the_last_member_left_gets_the_whole_dial_time() {
++async fn a_warm_member_within_its_historical_budget_can_connect() {
+     let echo = tcp_echo().await;
+-    let (slow, seen) = slow_socks(echo, vec![Duration::ZERO, Duration::from_millis(1500)]).await;
++    let (slow, seen) = slow_socks(
++        echo,
++        vec![Duration::from_millis(400), Duration::from_millis(1500)],
++    )
++    .await;
+     let rig = Rig::new();
+     let config = format!("proxies:\n{}{}", socks("slow", slow), smart_group("slow"));
+     rig.apply(&config).await.unwrap();
+@@ -143,7 +147,10 @@ async fn a_member_slower_than_its_budget_gives_way_to_the_next() {
+     let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+     let (slow, slow_seen) = held_socks(
+         echo,
+-        vec![Hold::Delay(Duration::ZERO), Hold::Until(release_rx)],
++        vec![
++            Hold::Delay(Duration::from_millis(80)),
++            Hold::Until(release_rx),
++        ],
+     )
+     .await;
+     let (up, up_seen) = upstream_socks().await;
+@@ -187,6 +194,7 @@ async fn a_pinned_smart_group_does_not_redial_another_member() {
+     rig.engine.select("s", "dead").await.unwrap();
+     assert_eq!(rig.selected("s").as_deref(), Some("dead"));
+     assert!(refused(rig.mixed, echo).await);
++    assert_eq!(rig.selected("s").as_deref(), Some("dead"));
+     assert_eq!(carried(&seen, echo), 0, "the flow left the pinned member");
+     rig.engine.shutdown().await;
+ }
+@@ -214,7 +222,11 @@ async fn a_network_change_tests_every_member_of_a_smart_group() {
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+ async fn a_slow_member_is_not_cut_short_for_an_ejected_one() {
+     let echo = tcp_echo().await;
+-    let (slow, seen) = slow_socks(echo, vec![Duration::ZERO, Duration::from_millis(1500)]).await;
++    let (slow, seen) = slow_socks(
++        echo,
++        vec![Duration::from_millis(400), Duration::from_millis(1500)],
++    )
++    .await;
+     let rig = Rig::new();
+     let config = format!(
+         "proxies:\n{}{}proxy-groups:\n  - {{name: s, type: smart, proxies: [dead, slow], url: 'http://127.0.0.1:{}/', interval: 0, max-failed-times: 1}}\nrules:\n  - MATCH,s\n",
+@@ -239,7 +251,7 @@ async fn a_slow_member_is_not_cut_short_for_an_ejected_one() {
+ }
+ 
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+-async fn a_smart_group_redials_up_to_five_members() {
++async fn smart_reaches_the_sixth_member_in_the_parallel_batch() {
+     let echo = tcp_echo().await;
+     let (up, seen) = upstream_socks().await;
+     let dead = closed_port();
+@@ -274,8 +286,10 @@ async fn a_smart_group_redials_up_to_five_members() {
+     let rig = Rig::new();
+     rig.apply(&proxies).await.unwrap();
+     rig.engine.start_listeners().await;
+-    assert!(refused(rig.mixed, echo).await);
+-    assert_eq!(carried(&seen, echo), 1, "the sixth member is not tried");
++    let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
++    round_trip(&mut stream).await;
++    assert_eq!(carried(&seen, echo), 2);
++    assert_eq!(chain_of(&rig), vec!["up", "s"]);
+     rig.engine.shutdown().await;
+ }
+ 
+@@ -285,15 +299,24 @@ struct Switched {
+     port: u16,
+     echo: SocketAddr,
+     test_delay: Duration,
++    jitter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+     serving: Mutex<Option<tokio::task::JoinHandle<()>>>,
+ }
+ 
+ impl Switched {
+     async fn new(echo: SocketAddr, test_delay: Duration) -> Arc<Switched> {
++        Self::with_jitter(echo, test_delay, None).await
++    }
++    async fn with_jitter(
++        echo: SocketAddr,
++        test_delay: Duration,
++        jitter: Option<Arc<std::sync::atomic::AtomicUsize>>,
++    ) -> Arc<Switched> {
+         let node = Arc::new(Switched {
+             port: closed_port(),
+             echo,
+             test_delay,
++            jitter,
+             serving: Mutex::new(None),
+         });
+         node.open().await;
+@@ -305,8 +328,10 @@ impl Switched {
+             .await
+             .unwrap();
+         let (echo, test_delay) = (self.echo, self.test_delay);
++        let jitter = self.jitter.clone();
+         let task = tokio::spawn(async move {
+             while let Ok((mut client, _)) = listener.accept().await {
++                let jitter = jitter.clone();
+                 tokio::spawn(async move {
+                     let mut greeting = [0u8; 2];
+                     client.read_exact(&mut greeting).await.ok()?;
+@@ -319,7 +344,14 @@ impl Switched {
+                             tokio::time::sleep(test_delay).await;
+                             addr
+                         }
+-                        Err(_) => echo,
++                        Err(_) => {
++                            if let Some(counter) = jitter {
++                                let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
++                                let delay = if n.is_multiple_of(17) { 120 } else { 3 };
++                                tokio::time::sleep(Duration::from_millis(delay)).await;
++                            }
++                            echo
++                        }
+                     };
+                     let mut remote = TcpStream::connect(to).await.ok()?;
+                     client
+@@ -430,3 +462,373 @@ async fn now_is_the_member_a_new_site_dials_first_while_a_redial_takes_another()
+     );
+     rig.engine.shutdown().await;
+ }
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn parallel_batch_drops_the_stalled_dial() {
++    let echo = tcp_echo().await;
++    let (_tx, rx) = tokio::sync::watch::channel(false);
++    let (slow, _) = held_socks(echo, vec![Hold::Until(rx)]).await;
++    let dead = closed_port();
++    let (up, seen) = upstream_socks().await;
++    let rig = Rig::new();
++    let cfg = format!(
++        "proxies:\n{}{}{}{}{}{}",
++        socks("d1", dead),
++        socks("d2", dead),
++        socks("d3", dead),
++        socks("held", slow),
++        socks("up", up),
++        smart_group("d1,d2,d3,held,up")
++    );
++    rig.apply(&cfg).await.unwrap();
++    rig.engine.start_listeners().await;
++    let mut stream = timeout(Duration::from_secs(3), socks_connect(rig.mixed, echo))
++        .await
++        .unwrap()
++        .unwrap();
++    round_trip(&mut stream).await;
++    assert_eq!(carried(&seen, echo), 1);
++    assert_eq!(chain_of(&rig), vec!["up", "s"]);
++    rig.engine.shutdown().await;
++}
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn smart_udp_retries_before_publishing_the_nat_session() {
++    let echo = udp_echo().await;
++    let (up, relayed) = upstream_socks_udp().await;
++    let rig = Rig::new();
++    let cfg = format!(
++        "proxies:\n{}{}{}",
++        socks("dead", closed_port()),
++        socks("up", up),
++        smart_group("dead,up")
++    )
++    .replace("type: socks5,", "type: socks5, udp: true,");
++    rig.apply(&cfg).await.unwrap();
++    rig.engine.start_listeners().await;
++    let assoc = associate(rig.mixed).await;
++    for n in 1..=2 {
++        assert!(assoc.echoes(echo).await);
++        assert_eq!(relayed.load(Ordering::SeqCst), n);
++        assert_eq!(chain_of(&rig), vec!["up", "s"]);
++    }
++    rig.engine.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_cached_winner_refusal_redials_the_policy_on_the_same_stream() {
++    let echo = tcp_echo().await;
++    let (server, _) = http_server(HashMap::from([("/ok", "ok".to_string())])).await;
++    let primary = Switched::new(echo, Duration::ZERO).await;
++    let secondary = Switched::new(echo, Duration::from_millis(120)).await;
++    let rig = Rig::new();
++    let url = format!("http://{server}/ok");
++    let config = format!(
++        "proxies:\n{}{}proxy-groups:\n  - {{name: g, type: smart, proxies: [c1, c2], url: '{url}', interval: 0}}\nrules:\n  - MATCH,g\n",
++        socks("c1", primary.port),
++        socks("c2", secondary.port),
++    );
++    rig.apply(&config).await.unwrap();
++    rig.engine.start_listeners().await;
++    for name in ["c1", "c2"] {
++        assert!(rig.engine.test_delay(name, &url, 5000).await.value > 0);
++    }
++    let host = "pin.example.com";
++    assert_eq!(exit_and_now(&rig, host).await.0, "c1");
++    assert!(eventually(|| rig.engine.connection_count() == 0).await);
++    primary.close().await;
++    // The inner Smart dial drops the pin. The tunnel waits and resolves
++    // the policy again on the very same inbound TCP stream.
++    let started = std::time::Instant::now();
++    assert_eq!(exit_and_now(&rig, host).await.0, "c2");
++    assert!(started.elapsed() >= Duration::from_millis(10));
++    secondary.close().await;
++    rig.engine.shutdown().await;
++}
++
++/// Local only. Both SOCKS servers route domain requests to tcp_echo, including
++/// any background trace requests. The delay only applies to IP health checks.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++#[ignore = "manual Smart loopback benchmark, no performance threshold"]
++async fn smart_loopback_benchmark() {
++    use std::time::Instant;
++    async fn ping(port: u16) -> std::io::Result<Duration> {
++        let start = Instant::now();
++        let mut stream = socks_connect_name(port, "bench.example.test").await?;
++        stream.write_all(b"*").await?;
++        assert_eq!(stream.read_u8().await?, b'*');
++        Ok(start.elapsed())
++    }
++    let echo = tcp_echo().await;
++    let (server, _) = http_server(HashMap::from([("/ok", "ok".to_string())])).await;
++    let jitter = std::env::var_os("SMART_BENCH_JITTER")
++        .map(|_| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
++    let primary = Switched::with_jitter(echo, Duration::ZERO, jitter.clone()).await;
++    let secondary = Switched::with_jitter(echo, Duration::from_millis(120), jitter).await;
++    let rig = Rig::new();
++    let url = format!("http://{server}/ok");
++    let config = format!(
++        "proxies:\n{}{}proxy-groups:\n  - {{name: g, type: smart, proxies: [c1, c2], url: '{url}', interval: 0}}\nrules:\n  - MATCH,g\n",
++        socks("c1", primary.port),
++        socks("c2", secondary.port),
++    );
++    rig.apply(&config).await.unwrap();
++    rig.engine.start_listeners().await;
++    for name in ["c1", "c2"] {
++        assert!(rig.engine.test_delay(name, &url, 5000).await.value > 0);
++    }
++    assert_eq!(exit_and_now(&rig, "bench.example.test").await.0, "c1");
++    let port = rig.mixed;
++    let mut workers = tokio::task::JoinSet::new();
++    let start = Instant::now();
++    for _ in 0..16 {
++        workers.spawn(async move {
++            let mut samples = Vec::new();
++            for _ in 0..32 {
++                samples.push(match timeout(PATIENCE, ping(port)).await {
++                    Ok(result) => result.map_err(|e| e.kind()),
++                    Err(_) => Err(std::io::ErrorKind::TimedOut),
++                });
++            }
++            samples
++        });
++    }
++    let mut all = Vec::new();
++    let mut errors = BTreeMap::new();
++    while let Some(v) = workers.join_next().await {
++        for sample in v.unwrap() {
++            match sample {
++                Ok(t) => all.push(t),
++                Err(kind) => *errors.entry(format!("{kind:?}")).or_insert(0usize) += 1,
++            }
++        }
++    }
++    let elapsed = start.elapsed();
++    let mut failures = BTreeMap::new();
++    let mut exits = BTreeMap::new();
++    let mut stopped = 0;
++    for event in lock(&rig.events.seen).iter() {
++        if let CoreEvent::Request(record) = event {
++            if let Some(error) = record.failure.get() {
++                *failures.entry(error.message.clone()).or_insert(0usize) += 1;
++            }
++            if let Some(node) = record.chains.first() {
++                *exits.entry(node.clone()).or_insert(0usize) += 1;
++            }
++            if record
++                .end()
++                .is_some_and(|end| end.reason == concord_common::EndReason::Core)
++            {
++                stopped += 1;
++            }
++        }
++    }
++    println!(
++        "Smart client errors {errors:?}, recorded dial errors {failures:?}, exits {exits:?}, core stops {stopped}"
++    );
++    all.sort_unstable();
++    let quantile = |percent: usize| {
++        all.get((all.len() * percent).div_ceil(100).saturating_sub(1))
++            .copied()
++    };
++    println!(
++        "Smart loopback {}/512 in {elapsed:?}, p50 {:?}, p95 {:?}, p99 {:?}",
++        all.len(),
++        quantile(50),
++        quantile(95),
++        quantile(99)
++    );
++
++    let mut stream = socks_connect_name(port, "bench.example.test")
++        .await
++        .unwrap();
++    round_trip(&mut stream).await;
++    let data = vec![23u8; 8 * 1024 * 1024];
++    let mut received = vec![0u8; data.len()];
++    let (mut read, mut write) = stream.split();
++    let start = Instant::now();
++    timeout(PATIENCE, async {
++        tokio::try_join!(write.write_all(&data), read.read_exact(&mut received))
++    })
++    .await
++    .unwrap()
++    .unwrap();
++    let elapsed = start.elapsed();
++    assert!(data == received);
++    println!(
++        "Smart 8 MiB echo in {elapsed:?}, {:.2} MiB/s",
++        8.0 / elapsed.as_secs_f64()
++    );
++    drop(stream);
++    assert!(eventually(|| rig.engine.connection_count() == 0).await);
++    let before = exit_and_now(&rig, "bench.example.test").await.0;
++    assert!(eventually(|| rig.engine.connection_count() == 0).await);
++    let (active, other, expected) = if before == "c1" {
++        (&primary, &secondary, "c2")
++    } else {
++        assert_eq!(before, "c2");
++        (&secondary, &primary, "c1")
++    };
++    active.close().await;
++
++    let start = Instant::now();
++    let mut attempts = 0;
++    while attempts < 3 {
++        attempts += 1;
++        if timeout(PATIENCE, ping(port)).await.unwrap().is_ok() {
++            break;
++        }
++    }
++    println!(
++        "Smart recovery after {attempts} client attempts in {:?}",
++        start.elapsed()
++    );
++    assert_eq!(attempts, 1);
++    assert_eq!(exit_and_now(&rig, "bench.example.test").await.0, expected);
++    other.close().await;
++    rig.engine.shutdown().await;
++    assert_eq!(all.len(), 512);
++}
++
++/// Exercise the connection table, real I/O, async worker and disk boundary together.
++/// IP-based health checks and background trace requests do not share this named target.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn smart_real_traffic_survives_restart_and_influences_selection() {
++    let echo = tcp_echo().await;
++    // All-down recovery ignores learned weights. Use a working health endpoint
++    // and give the first member a measurable advantage on a cold target.
++    let (server, _) = http_server(HashMap::from([("/ok", "ok".to_owned())])).await;
++    let url = format!("http://{server}/ok");
++    let a = Switched::new(echo, Duration::ZERO).await;
++    let b = Switched::new(echo, Duration::from_millis(100)).await;
++    let config = format!(
++        "proxies:\n{}{}proxy-groups:\n  - {{name: s, type: smart, proxies: [a,b], url: '{url}', interval: 0, collectdata: true, sample-rate: 1}}\nrules:\n  - MATCH,s\n",
++        socks("a", a.port),
++        socks("b", b.port),
++    );
++    let rig = Rig::new();
++    // A tiny known model exercises the real loader and scoring path. Its second
++    // leaf can only win when two actual successful connections were recorded.
++    let model = "tree\nversion=v4\nnum_class=1\nobjective=regression\nfeature_names=success\ntree_sizes=1\nTree=0\nnum_leaves=2\nsplit_feature=0\nthreshold=1.5\ndecision_type=2\nleft_child=-1\nright_child=-2\nleaf_value=0.1 2.75\nend of trees\n";
++    std::fs::write(rig.home.path().join("Model.bin"), model).unwrap();
++    let with_model = config.replace("type: smart,", "type: smart, uselightgbm: true,");
++    rig.apply_with(&with_model, BTreeMap::from([("s".into(), "b".into())]))
++        .await
++        .unwrap();
++    rig.engine.start_listeners().await;
++    assert!(eventually(|| rig.home.path().join("Model.bin.last-good").exists()).await);
++    let host = "learn.example.com";
++    for _ in 0..2 {
++        let mut stream = socks_connect_name(rig.mixed, host).await.unwrap();
++        tokio::time::sleep(Duration::from_millis(25)).await;
++        let data = vec![42u8; 32768];
++        stream.write_all(&data).await.unwrap();
++        let mut received = vec![0u8; data.len()];
++        timeout(PATIENCE, stream.read_exact(&mut received))
++            .await
++            .unwrap()
++            .unwrap();
++        assert_eq!(data, received);
++        drop(stream);
++        assert!(eventually(|| rig.engine.connection_count() == 0).await);
++    }
++    rig.engine.shutdown().await;
++    let file = std::fs::read_dir(rig.home.path())
++        .unwrap()
++        .flatten()
++        .map(|e| e.path())
++        .find(|p| {
++            p.file_name()
++                .unwrap()
++                .to_string_lossy()
++                .starts_with("smart-")
++                && p.extension().is_some_and(|ext| ext == "json")
++        })
++        .expect("Smart checkpoint");
++    let snapshot: serde_json::Value =
++        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
++    let row = &snapshot["groups"]["s"]["targets"]["*.example.com"]["b"];
++    assert_eq!(row["success"], 2, "{snapshot}");
++    assert_eq!(row["failure"], 0);
++    assert_eq!(row["upload"], 0.0625);
++    assert_eq!(row["download"], 0.0625);
++    assert!(row["latency_ms"].as_u64().unwrap() >= 15);
++    assert!(row["down_max"].as_f64().unwrap() > 0.);
++    assert_eq!(row["weights"][0], 2.75);
++    assert_eq!(row["weights"][1], 0.);
++    let csv = std::fs::read_to_string(rig.home.path().join("smart_weight_data.csv")).unwrap();
++    assert!(csv.contains(",2.750000,LightGBM,"));
++    assert_eq!(
++        csv.lines()
++            .filter(|line| line.contains("example.com"))
++            .count(),
++        2
++    );
++
++    // Copy only the snapshot into a clean home. No manual selection or live pin survives.
++    let home = tempfile::tempdir().unwrap();
++    for entry in std::fs::read_dir(rig.home.path()).unwrap().flatten() {
++        if entry.file_name().to_string_lossy().starts_with("smart-") {
++            std::fs::copy(entry.path(), home.path().join(entry.file_name())).unwrap();
++        }
++    }
++    let restarted = Rig::at(home);
++    restarted.apply(&config).await.unwrap();
++    restarted.engine.start_listeners().await;
++    for name in ["a", "b"] {
++        assert!(restarted.engine.test_delay(name, &url, 5000).await.value > 0);
++    }
++    for (target, expected) in [("cold.example.net", "a"), (host, "b")] {
++        let mut stream = socks_connect_name(restarted.mixed, target).await.unwrap();
++        round_trip(&mut stream).await;
++        let winner = restarted
++            .engine
++            .connections()
++            .into_iter()
++            .find(|r| r.meta.host.as_str() == target)
++            .expect("restarted stream");
++        assert_eq!(winner.chains[0].as_ref(), expected, "{target}");
++    }
++    restarted.engine.shutdown().await;
++    a.close().await;
++    b.close().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn smart_failover_keeps_an_established_stream_alive() {
++    let echo = tcp_echo().await;
++    let first = Switched::new(echo, Duration::ZERO).await;
++    let second = Switched::new(echo, Duration::ZERO).await;
++    let config = format!(
++        "proxies:\n{}{}{}",
++        socks("a", first.port),
++        socks("b", second.port),
++        smart_group("a,b")
++    );
++    let rig = Rig::new();
++    rig.apply(&config).await.unwrap();
++    rig.engine.start_listeners().await;
++    let host = "live.example.org";
++    let mut active = socks_connect_name(rig.mixed, host).await.unwrap();
++    round_trip(&mut active).await;
++    // Stop accepting new dials, but leave the existing relay serving.
++    first.close().await;
++    let mut next = socks_connect_name(rig.mixed, host).await.unwrap();
++    round_trip(&mut next).await;
++    let exits = || {
++        let mut nodes: Vec<_> = rig
++            .engine
++            .connections()
++            .into_iter()
++            .filter(|r| r.meta.host.as_str() == host)
++            .map(|r| r.chains[0].to_string())
++            .collect();
++        nodes.sort();
++        nodes
++    };
++    assert!(eventually(|| exits() == ["a", "b"]).await);
++    tokio::time::sleep(Duration::from_millis(50)).await;
++    round_trip(&mut active).await;
++    round_trip(&mut next).await;
++    second.close().await;
++    rig.engine.shutdown().await;
++}
 diff --git a/crates/group/Cargo.toml b/crates/group/Cargo.toml
-index 03a0b058..f358fdef 100644
+index 03a0b058..45a7dca1 100644
 --- a/crates/group/Cargo.toml
 +++ b/crates/group/Cargo.toml
-@@ -26,6 +26,8 @@ arc-swap = { workspace = true }
+@@ -25,10 +25,14 @@ async-trait = { workspace = true }
+ arc-swap = { workspace = true }
  bytes = { workspace = true }
  http = { workspace = true }
++httpdate = { workspace = true }
  indexmap = { workspace = true }
 +time = { workspace = true }
 +rand = { workspace = true }
  md-5 = { workspace = true }
  sha2 = { workspace = true }
- serde_json = { workspace = true }
+-serde_json = { workspace = true }
++serde = { workspace = true }
++serde_json = { workspace = true, features = ["float_roundtrip"] }
+ smallvec = { workspace = true }
+ thiserror = { workspace = true }
+ tracing = { workspace = true }
+diff --git a/crates/group/src/health.rs b/crates/group/src/health.rs
+index 35b491d4..3dc89f8f 100644
+--- a/crates/group/src/health.rs
++++ b/crates/group/src/health.rs
+@@ -229,6 +229,24 @@ impl NodeHealth {
+     }
+ 
+     /// The global state and each tested URL's, URLs in sorted order.
++    pub(crate) fn smart_delays(&self, url: &TestUrl) -> Vec<f64> {
++        self.lock()
++            .extra
++            .get(url)
++            .map(|s| {
++                s.history
++                    .iter()
++                    .map(|h| {
++                        if h.delay == 0 {
++                            65535.
++                        } else {
++                            f64::from(h.delay)
++                        }
++                    })
++                    .collect()
++            })
++            .unwrap_or_default()
++    }
+     pub fn snapshot(&self) -> HealthSnapshot {
+         let inner = self.lock();
+         let mut extra: Vec<UrlHealth> = inner
+diff --git a/crates/group/src/lib.rs b/crates/group/src/lib.rs
+index 6dab05fe..cd5c42fc 100644
+--- a/crates/group/src/lib.rs
++++ b/crates/group/src/lib.rs
+@@ -38,12 +38,15 @@ pub use error::{GroupError, ProviderError};
+ pub use group::{Emptiness, Group, Members, Pick, Policy, Touch};
+ pub use health::{DelayRecord, HealthSnapshot, NodeHealth, Outcome, StatusRanges, UrlHealth};
+ pub use node::{Ghost, Item, Leaf, Node};
+-pub use outbounds::{Outbounds, Resolved, SelectError, Staged, load_balancer_exit, node_exit};
++pub use outbounds::{
++    Outbounds, Resolved, SelectError, SmartRetries, Staged, load_balancer_exit, node_exit,
++};
+ pub use provider::{
+     Claim, ProviderNodes, ProviderView, ProxyProvider, SubscriptionInfo, VehicleType,
+ };
+ pub use public_suffix::registrable_domain;
+ pub use selection::SelectionStore;
++pub use smart::metrics::{Measured as SmartMeasured, Metrics as SmartMetrics};
+ pub use smart::{FlowEnd, SmartFlow};
+ pub use strategy::Strategy;
+ pub use urltest::{DelayTarget, DelayTest};
 diff --git a/crates/group/src/outbounds.rs b/crates/group/src/outbounds.rs
-index 19a88afb..d125f2cd 100644
+index 19a88afb..f274eecb 100644
 --- a/crates/group/src/outbounds.rs
 +++ b/crates/group/src/outbounds.rs
-@@ -535,6 +535,9 @@ impl Outbounds {
+@@ -31,6 +31,7 @@ use crate::provider::{self, ProviderNodes, ProxyProvider};
+ use crate::shared::Shared;
+ 
+ pub use self::select::{SelectError, Staged};
++pub use self::smart::SmartRetries;
+ 
+ pub(crate) enum Entry {
+     Leaf(Arc<Leaf>),
+@@ -535,6 +536,9 @@ impl Outbounds {
              return;
          }
          let weak = Arc::downgrade(self);
 +        if let Some(learning) = self.shared.learning.get() {
-+            learning.start(&self.shared, stop.child_token());
++            learning.start(&self.shared, stop.child_token(), weak.clone());
 +        }
          let refresher_stop = stop.child_token();
          let refresher_owner = weak.clone();
          let mut due = self.smart_due();
 diff --git a/crates/group/src/outbounds/build.rs b/crates/group/src/outbounds/build.rs
-index 90278d2e..230f6ad9 100644
+index 90278d2e..7e374788 100644
 --- a/crates/group/src/outbounds/build.rs
 +++ b/crates/group/src/outbounds/build.rs
-@@ -273,6 +273,9 @@ impl Outbounds {
+@@ -187,6 +187,9 @@ impl Builder<'_> {
+             .or_else(|| uses.iter().find_map(|provider| provider.health_check_url()))
+             .unwrap_or(&shared.default_url)
+             .clone();
++        if let Some(learning) = shared.learning.get() {
++            learning.set_test_url(&def.name, &url);
++        }
+         let expected = StatusRanges::parse(&def.expected_status).unwrap_or_default();
+ 
+         let empty_fallback = self.empty_fallback(def)?;
+@@ -273,6 +276,9 @@ impl Outbounds {
      /// Takes the proxy definitions out of `profile`, freeing each as its node is built.
      pub fn build(profile: &mut Profile, deps: GroupDeps) -> Result<Arc<Outbounds>, GroupError> {
          let shared = Shared::new(&deps, profile.platform);
-+        if let Some(learning) = crate::smart::learning::Learning::new(profile) {
++        if let Some(learning) = crate::smart::learning::Learning::new(profile, &shared.home) {
 +            let _ = shared.learning.set(learning);
 +        }
          let factory = deps.factory.clone();
          let mut table: HashMap<Arc<str>, Entry> = HashMap::new();
          let mut node_order: Vec<Arc<str>> = Vec::new();
 diff --git a/crates/group/src/outbounds/smart.rs b/crates/group/src/outbounds/smart.rs
-index 5123c810..e4d03f5e 100644
+index 5123c810..1715c0bf 100644
 --- a/crates/group/src/outbounds/smart.rs
 +++ b/crates/group/src/outbounds/smart.rs
-@@ -56,6 +56,27 @@ fn pinned(group: &Group, members: &Members) -> bool {
+@@ -45,8 +45,7 @@ fn fail_kind(err: &io::Error) -> Option<FailKind> {
+     })
  }
  
+-/// A selection the user made holds the group on its member, as `Owner::pick` reads it: one naming a proxy no
+-/// longer a member is ignored there, and one on an ejected member was revoked by the pick that met it.
++/// A user selection pins the member until it leaves the group or the user clears it.
+ fn pinned(group: &Group, members: &Members) -> bool {
+     group
+         .shared()
+@@ -55,7 +54,119 @@ fn pinned(group: &Group, members: &Members) -> bool {
+         .is_some_and(|pin| members.find(&pin).is_some())
+ }
+ 
++/// A retry sequence belongs to one member snapshot. A provider replacement
++/// or a change of the innermost group invalidates its indices.
++pub struct SmartRetries {
++    pub pinned: bool,
++    group: Arc<str>,
++    members_id: u64,
++    order: Vec<usize>,
++}
++
++impl SmartRetries {
++    /// tunnel.retry and component/slowdown, independent from Smart group attempts.
++    pub const TUNNEL_CALLS: usize = 10;
++    pub fn tunnel_wait(iteration: usize, uniform: f64) -> Duration {
++        let min = 10_000_000u64;
++        let upper = min << iteration.min(Self::TUNNEL_CALLS - 1);
++        Duration::from_nanos(
++            ((uniform * (upper - min) as f64 + min as f64) as u64).clamp(min, 1_000_000_000),
++        )
++    }
++    /// For unpinned TCP, three sequential rounds followed by up to two five-node batches.
++    pub const MAX_ATTEMPTS: usize = 5;
++    pub fn total(&self) -> usize {
++        (self.order.len() + 1).min(10)
++    }
++    pub fn udp_attempts(total: usize) -> usize {
++        if total == 1 {
++            Self::MAX_ATTEMPTS
++        } else {
++            total.min(10)
++        }
++    }
++    pub fn tcp_batch(total: usize, iteration: usize, pinned: bool) -> std::ops::Range<usize> {
++        if total == 0 {
++            return 0..0;
++        }
++        if total == 1 && !pinned {
++            return 0..1;
++        }
++        let (begin, width) = if pinned || iteration < 3 {
++            (iteration, 1)
++        } else {
++            (3 + (iteration - 3) * 5, 5)
++        };
++        if begin >= total {
++            return 0..0;
++        }
++        begin..(begin + width).min(total)
++    }
++}
  impl Outbounds {
++    pub fn smart_timeout(
++        &self,
++        chain: &[Arc<str>],
++        meta: &FlowMeta,
++        host: Option<&str>,
++    ) -> Option<Duration> {
++        let on = self.smart_on(chain).next()?;
++        self.shared
++            .learning
++            .get()?
++            .route_info(on.group.name(), on.member, meta, host, false)?
++            .1
++    }
++    pub fn smart_unpin(&self, chain: &[Arc<str>], meta: &FlowMeta, host: Option<&str>) {
++        if let (Some(on), Some(l)) = (self.smart_on(chain).next(), self.shared.learning.get()) {
++            l.route_info(on.group.name(), on.member, meta, host, true);
++        }
++    }
++
 +    pub fn set_smart_geo(
 +        &self,
 +        geo: Arc<dyn Fn(std::net::IpAddr) -> (String, String) + Send + Sync>,
@@ -397,6 +1302,25 @@ index 5123c810..e4d03f5e 100644
 +        if let Some(l) = self.shared.learning.get() {
 +            l.set_geo(geo);
 +        }
++    }
++    pub fn smart_asn(&self, name: &str, meta: &FlowMeta, host: Option<&str>) -> bool {
++        let Some(l) = self.shared.learning.get() else {
++            return false;
++        };
++        // Do not resolve unrelated groups a second time when ASN grouping is disabled.
++        if !l.any_asn {
++            return false;
++        }
++        if l.prefer_asn(name) {
++            return true;
++        }
++        if self.group(name).is_none() {
++            return false;
++        }
++        if let Resolved::Route { chain, .. } = self.resolve(name, meta, host, Touch::No) {
++            return chain.iter().any(|n| l.prefer_asn(n));
++        }
++        false
 +    }
 +    pub fn smart_learning(&self) -> bool {
 +        self.shared.learning.get().is_some()
@@ -406,33 +1330,136 @@ index 5123c810..e4d03f5e 100644
 +            l.opened(record);
 +        }
 +    }
-+    pub fn smart_closed(&self, record: &Arc<concord_common::ConnRecord>) {
++    pub fn smart_closed(
++        &self,
++        record: &Arc<concord_common::ConnRecord>,
++        metrics: crate::SmartMeasured,
++    ) {
 +        if let Some(l) = self.shared.learning.get() {
-+            l.closed(record);
++            l.closed(record, metrics);
 +        }
 +    }
      /// Smart groups on `chain`, innermost first.
      fn smart_on<'a>(&'a self, chain: &'a [Arc<str>]) -> impl Iterator<Item = OnChain<'a>> {
          chain
-@@ -100,6 +121,9 @@ impl Outbounds {
-         };
-         let now = Stamp::now();
-         for on in self.smart_on(chain) {
-+            if let Some(l) = self.shared.learning.get() {
-+                l.failed(on.group.name(), on.member, site, elapsed);
+@@ -87,6 +198,21 @@ impl Outbounds {
+         self.smart_on(chain).next().is_some()
+     }
+ 
++    pub fn smart_attempt_failed(
++        &self,
++        chain: &[Arc<str>],
++        meta: &FlowMeta,
++        err: &io::Error,
++        elapsed: Duration,
++    ) {
++        if let Some(l) = self.shared.learning.get()
++            && fail_kind(err).is_some()
++        {
++            for on in self.smart_on(chain) {
++                l.failed(on.group.name(), on.member, meta, elapsed);
 +            }
-             let actions =
-                 on.owner
-                     .state()
-@@ -224,7 +248,7 @@ impl Outbounds {
++        }
++    }
+     pub fn smart_dial_failed(
+         &self,
+         chain: &[Arc<str>],
+@@ -174,9 +300,15 @@ impl Outbounds {
+     }
+ 
+     pub fn smart_retryable(err: &io::Error) -> bool {
++        if matches!(
++            CoreError::find(err),
++            Some(CoreError::IpNotFound(_) | CoreError::Ipv6Disabled)
++        ) {
++            return false;
++        }
+         matches!(
+             fail_kind(err),
+-            Some(FailKind::Timeout | FailKind::Refused | FailKind::Other)
++            Some(FailKind::Timeout | FailKind::Refused | FailKind::Other | FailKind::TargetRefused)
+         )
+     }
+ 
+@@ -212,19 +344,68 @@ impl Outbounds {
+         self.smart_on(chain).next().map(|on| on.member.clone())
+     }
+ 
++    pub fn smart_retries(
++        &self,
++        chain: &[Arc<str>],
++        meta: &FlowMeta,
++        host: Option<&str>,
++        tried: &[Arc<str>],
++    ) -> Option<SmartRetries> {
++        let on = self.smart_on(chain).next()?;
++        let members = on.group.members();
++        if pinned(on.group, &members) {
++            return None;
++        }
++        let candidates = on.owner.ranked(on.group, &members, meta, host);
++        Some(SmartRetries {
++            pinned: self
++                .shared
++                .learning
++                .get()
++                .and_then(|l| l.route_info(on.group.name(), on.member, meta, host, false))
++                .is_some_and(|v| v.0),
++            group: on.group.name().clone(),
++            members_id: members.id(),
++            order: on
++                .owner
++                .state()
++                .retry_order(Stamp::now(), &candidates, tried),
++        })
++    }
+     pub fn smart_retry(
+         &self,
+         chain: &[Arc<str>],
+         meta: &FlowMeta,
+         host: Option<&str>,
+         tried: &[Arc<str>],
++    ) -> Option<(Resolved, Arc<str>)> {
++        self.smart_retry_from(chain, meta, host, tried, None)
++    }
++    pub fn smart_retry_from(
++        &self,
++        chain: &[Arc<str>],
++        meta: &FlowMeta,
++        host: Option<&str>,
++        tried: &[Arc<str>],
++        snapshot: Option<&SmartRetries>,
+     ) -> Option<(Resolved, Arc<str>)> {
+         let on = self.smart_on(chain).next()?;
+         let members = on.group.members();
          if pinned(on.group, &members) {
              return None;
          }
 -        let candidates = on.owner.candidates(on.group, &members);
++        if let Some(plan) =
++            snapshot.filter(|p| p.group == *on.group.name() && p.members_id == members.id())
++        {
++            let order = plan.order.iter().copied().filter(|&i| {
++                members
++                    .nodes()
++                    .get(i)
++                    .is_some_and(|n| !tried.contains(n.name()))
++            });
++            return self.route_through(&on, &members, order, meta, host, Touch::Yes);
++        }
 +        let candidates = on.owner.ranked(on.group, &members, meta, host);
          let order = on
              .owner
              .state()
+@@ -254,7 +435,7 @@ impl Outbounds {
+         &self,
+         on: &OnChain<'_>,
+         members: &Members,
+-        order: Vec<usize>,
++        order: impl IntoIterator<Item = usize>,
+         meta: &FlowMeta,
+         host: Option<&str>,
+         touch: Touch,
 diff --git a/crates/group/src/shared.rs b/crates/group/src/shared.rs
 index 5b760923..b789c59b 100644
 --- a/crates/group/src/shared.rs
@@ -454,60 +1481,150 @@ index 5b760923..b789c59b 100644
              route: deps.route.clone(),
              defaults: deps.options.clone(),
 diff --git a/crates/group/src/smart/mod.rs b/crates/group/src/smart/mod.rs
-index 82c5b5c1..cb480e7b 100644
+index 82c5b5c1..e4a17ec8 100644
 --- a/crates/group/src/smart/mod.rs
 +++ b/crates/group/src/smart/mod.rs
-@@ -6,7 +6,10 @@ mod arbitration_tests;
+@@ -4,20 +4,35 @@
+ #[cfg(test)]
+ mod arbitration_tests;
  mod book;
++mod collector;
  #[cfg(test)]
  mod diff_tests;
++mod exits;
 +mod features;
  mod flow;
 +pub(crate) mod learning;
++pub(crate) mod metrics;
 +mod model;
  mod node;
  mod owner;
++#[cfg(test)]
++mod parity;
++mod ranking;
++mod response;
  mod select;
-@@ -14,6 +17,7 @@ mod site;
+ mod site;
  #[cfg(test)]
  mod site_tests;
++mod stable;
  mod stamp;
++mod store;
 +mod tables;
++mod target;
  #[cfg(test)]
  mod tests;
  #[cfg(test)]
+ mod timeline_tests;
++mod weight;
+ 
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicU64, Ordering};
+@@ -154,6 +169,41 @@ impl SmartState {
+         } else {
+             book.is_synced(candidates)
+         };
++        if let Some(order) = &candidates.order {
++            let live =
++                |i: usize| !select::is_ejected(&book.nodes, aligned, i, candidates.name(i), now);
++            if let Some(i) = pin
++                .and_then(|p| candidates.index_of(p))
++                .filter(|i| live(*i))
++            {
++                return (i, finish(&mut book, touch, actions));
++            }
++            actions.revoke_pin |= touch && pin.is_some_and(|p| candidates.index_of(p).is_some());
++            if let Some(i) = order.iter().copied().find(|i| live(*i)) {
++                if touch {
++                    if let Some(site) = site
++                        && let Some(node) = candidates.name(i)
++                    {
++                        if book.sites.live(site, now).is_some() {
++                            book.sites.renew(site, now);
++                            book.sites.set_node(site, node);
++                        } else {
++                            book.sites.insert(site, node, now);
++                        }
++                    }
++                    book.track_default_names(
++                        candidates.name(i),
++                        order
++                            .iter()
++                            .copied()
++                            .find(|j| *j != i)
++                            .and_then(|j| candidates.name(j)),
++                        &mut actions,
++                    );
++                }
++                return (i, finish(&mut book, touch, actions));
++            }
++        }
+         let tolerance = f64::from(settings.tolerance_ms);
+         let summarize = |book: &Book| {
+             select::summarize(
+@@ -443,6 +493,16 @@ impl SmartState {
+     ) -> Vec<usize> {
+         let book = lock(&self.book);
+         let rows = select::rows(&book.nodes, now, candidates, self.settings.half_life);
++        if let Some(order) = &candidates.order {
++            return order
++                .iter()
++                .copied()
++                .filter(|i| {
++                    rows.get(*i)
++                        .is_some_and(|r| !r.ejected && !exclude.contains(r.name))
++                })
++                .collect();
++        }
+         let open = |row: &Row<'_>| !exclude.contains(row.name);
+         let tolerance = f64::from(self.settings.tolerance_ms);
+         let first = select::default_of(&rows, book.default.as_deref(), tolerance, open);
 diff --git a/crates/group/src/smart/owner.rs b/crates/group/src/smart/owner.rs
-index 91eba00d..4cc1f911 100644
+index 91eba00d..8d294ff3 100644
 --- a/crates/group/src/smart/owner.rs
 +++ b/crates/group/src/smart/owner.rs
-@@ -62,6 +62,17 @@ impl<'a> CandidateView<'a> {
+@@ -45,6 +45,7 @@ fn divide_delay(delay: Option<u16>, factor: f64) -> Option<f64> {
+ /// Immutable, version-paired view of a smart group's members and pre-divided base scores.
+ pub(crate) struct CandidateView<'a> {
+     members: &'a Members,
++    pub(super) order: Option<Vec<usize>>,
+     base_scores: Arc<[Option<f64>]>,
+ }
+ 
+@@ -57,11 +58,15 @@ impl<'a> CandidateView<'a> {
+             .map(|(index, &delay)| divide_delay(delay, members.factor(index)))
+             .collect();
+         CandidateView {
++            order: None,
+             members,
+             base_scores,
          }
      }
  
-+    pub(super) fn reweight(&mut self, scores: &std::collections::HashMap<Arc<str>, f64>) {
-+        let costs = Arc::make_mut(&mut self.base_scores);
-+        for (i, cost) in costs.iter_mut().enumerate() {
-+            if let Some(member) = self.members.nodes().get(i)
-+                && let Some(weight) = scores.get(member.name())
-+            {
-+                *cost =
-+                    Some(cost.unwrap_or(1000. / self.members.factor(i)) / weight.clamp(0.01, 100.));
-+            }
-+        }
++    pub(super) fn members(&self) -> &Members {
++        self.members
 +    }
      pub fn len(&self) -> usize {
          self.members.nodes().len()
      }
-@@ -146,7 +157,7 @@ impl Owner {
+@@ -146,9 +151,14 @@ impl Owner {
          host: Option<&str>,
          touch: Touch,
      ) -> usize {
 -        let candidates = self.candidates(group, members);
-+        let candidates = self.ranked(group, members, flow, host);
-         let site = Outbounds::smart_site(flow, host);
+-        let site = Outbounds::smart_site(flow, host);
++        // Smart.selectProxies honors a manual choice before checking health
++        // and the per-site pin. An outer retry must not undo that choice.
          let pin = group.shared().selections.get(group.name());
++        if let Some(index) = pin.as_deref().and_then(|name| members.index_of(name)) {
++            return index;
++        }
++        let candidates = self.ranked(group, members, flow, host);
++        let site = Outbounds::smart_site(flow, host);
          let touch = touch == Touch::Yes;
-@@ -163,6 +174,20 @@ impl Owner {
+         let (index, actions) = self.state.pick(
+             Stamp::now(),
+@@ -163,6 +173,26 @@ impl Owner {
          index
      }
  
@@ -520,7 +1637,13 @@ index 91eba00d..4cc1f911 100644
 +    ) -> CandidateView<'a> {
 +        let mut candidates = self.candidates(group, members);
 +        if let Some(learning) = group.shared().learning.get() {
-+            learning.adjust(group.name(), flow, host, &mut candidates);
++            learning.adjust(
++                group,
++                flow,
++                host,
++                &mut candidates,
++                self.outbounds().as_deref(),
++            );
 +        }
 +        candidates
 +    }
@@ -528,21 +1651,951 @@ index 91eba00d..4cc1f911 100644
      /// See `SmartState::next_change`; for the member `Group::now` shows.
      pub fn next_change(&self, group: &Group) -> Option<Duration> {
          let members = group.members();
+@@ -185,6 +215,7 @@ impl Owner {
+             && table.members_id == members_id
+         {
+             return CandidateView {
++                order: None,
+                 members,
+                 base_scores: Arc::clone(&table.base_scores),
+             };
+@@ -218,6 +249,7 @@ impl Owner {
+             });
+         }
+         CandidateView {
++            order: None,
+             members,
+             base_scores,
+         }
+diff --git a/crates/group/src/tests/smart_wire.rs b/crates/group/src/tests/smart_wire.rs
+index e0ba677f..cce441df 100644
+--- a/crates/group/src/tests/smart_wire.rs
++++ b/crates/group/src/tests/smart_wire.rs
+@@ -349,7 +349,7 @@ async fn a_pinned_smart_group_does_not_redial() {
+ }
+ 
+ #[test]
+-fn only_node_level_failures_are_worth_a_redial() {
++fn retry_target_refusals_but_respect_policy_and_local_resource_errors() {
+     assert!(Outbounds::smart_retryable(&timed_out()));
+     assert!(Outbounds::smart_retryable(&io::Error::from(
+         io::ErrorKind::ConnectionRefused
+@@ -357,7 +357,7 @@ fn only_node_level_failures_are_worth_a_redial() {
+     assert!(Outbounds::smart_retryable(&io::Error::from(
+         io::ErrorKind::ConnectionReset
+     )));
+-    assert!(!Outbounds::smart_retryable(&target_refused()));
++    assert!(Outbounds::smart_retryable(&target_refused()));
+     assert!(!Outbounds::smart_retryable(&io::Error::from(
+         CoreError::UdpUnsupported("a".into())
+     )));
+diff --git a/crates/inbound/src/ctx.rs b/crates/inbound/src/ctx.rs
+index 5ddd5217..abcea372 100644
+--- a/crates/inbound/src/ctx.rs
++++ b/crates/inbound/src/ctx.rs
+@@ -227,6 +227,7 @@ impl ListenCtx {
+             user_agent: None,
+             special: self.special.clone(),
+             tcp_carried: false,
++            smart_destination: None,
+         }
+     }
+ 
+diff --git a/crates/platform/src/lib.rs b/crates/platform/src/lib.rs
+index 289774c2..0e95ac4e 100644
+--- a/crates/platform/src/lib.rs
++++ b/crates/platform/src/lib.rs
+@@ -29,6 +29,8 @@ mod process;
+ mod sigmask;
+ #[cfg(unix)]
+ mod sigpipe;
++mod smart_tcp;
++pub use smart_tcp::TcpCounters;
+ mod sockopt;
+ mod sparse;
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+@@ -65,7 +67,7 @@ pub use identity::{SocketIdentity, with_same_socket};
+ pub use limits::{FdPressure, fd_limit, fd_pressure_ceiling, open_fd_count, raise_fd_limit};
+ pub use mem::{
+     ProcessMemory, available_memory, disable_thp, process_memory, process_memory_footprint,
+-    release_free_memory, resident_memory,
++    release_free_memory, resident_memory, smart_memory_pressure,
+ };
+ pub use native::NativePlatform;
+ pub use netinfo::{default_interface, interface_addrs, interface_by_name, parse_resolv_conf};
+diff --git a/crates/platform/src/mem.rs b/crates/platform/src/mem.rs
+index dc483bce..682ffc54 100644
+--- a/crates/platform/src/mem.rs
++++ b/crates/platform/src/mem.rs
+@@ -356,7 +356,7 @@ pub fn available_memory() -> Option<u64> {
+     unsafe {
+         let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+         status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+-        if GlobalMemoryStatusEx(&mut status) != 0 {
++        if GlobalMemoryStatusEx(&mut status) != 0 && status.ullTotalPhys > 0 {
+             Some(status.ullAvailPhys)
+         } else {
+             None
+@@ -452,6 +452,30 @@ pub fn disable_thp() {
+     }
+ }
+ 
++/// Fraction used for Smart cache budgeting. Unknown capacity uses the upstream 50% fallback.
++pub fn smart_memory_pressure() -> f64 {
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    if let Ok(text) = std::fs::read_to_string("/proc/meminfo")
++        && let Some(total) = status_bytes(&text, "MemTotal:").filter(|&n| n > 0)
++        && let Some(free) = parse_meminfo_available(&text)
++    {
++        return total.saturating_sub(free) as f64 / total as f64;
++    }
++    #[cfg(windows)]
++    {
++        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
++        // SAFETY: zero-initialized output has the ABI size in dwLength.
++        unsafe {
++            let mut status: MEMORYSTATUSEX = std::mem::zeroed();
++            status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
++            if GlobalMemoryStatusEx(&mut status) != 0 && status.ullTotalPhys > 0 {
++                return status.ullTotalPhys.saturating_sub(status.ullAvailPhys) as f64
++                    / status.ullTotalPhys as f64;
++            }
++        }
++    }
++    0.5
++}
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/platform/src/smart_tcp.rs b/crates/platform/src/smart_tcp.rs
+new file mode 100644
+index 00000000..e5dc1992
+--- /dev/null
++++ b/crates/platform/src/smart_tcp.rs
+@@ -0,0 +1,128 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Native socket counters for a dedicated TCP relay. The duplicate is held
++//! only by its Registration, never by the asynchronous learning queue.
++use socket2::{SockRef, Socket};
++pub struct TcpCounters(Socket);
++
++impl TcpCounters {
++    pub fn capture(stream: &tokio::net::TcpStream) -> Option<Self> {
++        SockRef::from(stream).try_clone().ok().map(Self)
++    }
++    /// One read per dedicated socket. No shared tunnel can be attributed to a single stream.
++    pub fn window(self) -> Option<(u64, u64)> {
++        let (sent, retrans, threshold) = read(&self.0)?;
++        (sent >= threshold).then_some((sent, retrans))
++    }
++}
++
++#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
++fn read(socket: &Socket) -> Option<(u64, u64, u64)> {
++    use std::os::fd::AsRawFd;
++    #[cfg(target_os = "macos")]
++    let option = libc::TCP_CONNECTION_INFO;
++    #[cfg(not(target_os = "macos"))]
++    let option = libc::TCP_INFO;
++    let mut buffer = [0u8; 256];
++    let mut len = buffer.len() as libc::socklen_t;
++    // SAFETY: the descriptor stays owned for the call, and len names writable bytes.
++    let rc = unsafe {
++        libc::getsockopt(
++            socket.as_raw_fd(),
++            libc::IPPROTO_TCP,
++            option,
++            buffer.as_mut_ptr().cast(),
++            &mut len,
++        )
++    };
++    if rc != 0 {
++        return None;
++    }
++    let buf = buffer.get(..len as usize)?;
++    #[cfg(not(target_os = "macos"))]
++    {
++        // Linux UAPI struct tcp_info (also bionic). Older kernels end before segs_out.
++        let u32_at = |at: usize| {
++            Some(u64::from(u32::from_ne_bytes(
++                buf.get(at..at + 4)?.try_into().ok()?,
++            )))
++        };
++        Some((u32_at(136)?, u32_at(100)?, 64))
++    }
++    #[cfg(target_os = "macos")]
++    {
++        // XNU tcp_connection_info, LP64 layout.
++        let u64_at = |at: usize| Some(u64::from_ne_bytes(buf.get(at..at + 8)?.try_into().ok()?));
++        let packets = u64_at(56)?;
++        if packets > 0 {
++            Some((packets, u64_at(104)?, 64))
++        } else {
++            Some((u64_at(64)?, u64_at(72)?, 65536))
++        }
++    }
++}
++
++#[cfg(windows)]
++fn read(socket: &Socket) -> Option<(u64, u64, u64)> {
++    use std::os::windows::io::AsRawSocket;
++    use windows_sys::Win32::Networking::WinSock::WSAIoctl;
++    let version = 0u32;
++    let mut buf = [0u8; 88];
++    let mut len = 0;
++    // SAFETY: synchronous SIO_TCP_INFO with the input version and TCP_INFO_v0 buffers alive.
++    let rc = unsafe {
++        WSAIoctl(
++            socket.as_raw_socket() as usize,
++            0xd8000027,
++            std::ptr::from_ref(&version).cast(),
++            4,
++            buf.as_mut_ptr().cast(),
++            88,
++            &mut len,
++            std::ptr::null_mut(),
++            None,
++        )
++    };
++    if rc != 0 || len < 88 {
++        return None;
++    }
++    Some((
++        u64::from_ne_bytes(buf[48..56].try_into().ok()?),
++        u32::from_ne_bytes(buf[68..72].try_into().ok()?) as u64,
++        65536,
++    ))
++}
++#[cfg(not(any(
++    windows,
++    target_os = "linux",
++    target_os = "android",
++    target_os = "macos"
++)))]
++fn read(_: &Socket) -> Option<(u64, u64, u64)> {
++    None
++}
++
++#[cfg(all(test, target_os = "linux"))]
++mod tests {
++    use super::*;
++    use tokio::io::{AsyncReadExt, AsyncWriteExt};
++    #[tokio::test]
++    #[expect(
++        clippy::disallowed_methods,
++        reason = "real loopback socket to read kernel counters in this test"
++    )]
++    async fn dedicated_socket_reports_a_window_only_after_the_floor() {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let mut tx = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
++            .await
++            .unwrap();
++        let (mut rx, _) = listener.accept().await.unwrap();
++        assert!(TcpCounters::capture(&tx).unwrap().window().is_none());
++        tx.set_nodelay(true).unwrap();
++        let tap = TcpCounters::capture(&tx).unwrap();
++        for _ in 0..96 {
++            tx.write_all(&[1; 1024]).await.unwrap();
++            rx.read_exact(&mut [0; 1024]).await.unwrap();
++        }
++        assert!(tap.window().unwrap().0 >= 64);
++    }
++}
+diff --git a/crates/rules/src/geo/mod.rs b/crates/rules/src/geo/mod.rs
+index 57ab9622..7455aeb5 100644
+--- a/crates/rules/src/geo/mod.rs
++++ b/crates/rules/src/geo/mod.rs
+@@ -432,6 +432,12 @@ impl GeoStore {
+         self.asn.load().as_ref().and_then(|db| db.lookup(ip))
+     }
+ 
++    pub fn loaded_site_count(&self, code: &str) -> usize {
++        self.lock()
++            .get(&code.to_lowercase())
++            .and_then(Weak::upgrade)
++            .map_or(0, |s| s.count())
++    }
+     pub fn site_slot(&self, code: &str) -> Result<Arc<SiteSlot>, GeoError> {
+         let key = code.to_lowercase();
+         let mut sites = self.lock();
+diff --git a/crates/rules/src/program.rs b/crates/rules/src/program.rs
+index 893c810c..8d841037 100644
+--- a/crates/rules/src/program.rs
++++ b/crates/rules/src/program.rs
+@@ -410,6 +410,12 @@ impl RouteProgram {
+                 .map_or(0, RuleStats::heap_bytes)
+     }
+ 
++    pub fn provider_rule_count(&self, name: &str) -> usize {
++        self.providers
++            .upgrade()
++            .and_then(|p| p.get(name))
++            .map_or(0, |s| s.count())
++    }
+     pub fn provider_memory(&self) -> Option<(usize, u64)> {
+         self.providers.upgrade()?.memory_usage()
+     }
+diff --git a/crates/tunnel/src/dns_upstream.rs b/crates/tunnel/src/dns_upstream.rs
+index 44653bf9..1a498223 100644
+--- a/crates/tunnel/src/dns_upstream.rs
++++ b/crates/tunnel/src/dns_upstream.rs
+@@ -175,6 +175,7 @@ impl UpstreamDialer for Dialing {
+     }
+ }
+ 
++#[derive(Clone)]
+ pub(crate) struct Upstream<'a> {
+     pub lookup: &'a dyn UpstreamLookup,
+     pub selected: Option<Address>,
+diff --git a/crates/tunnel/src/flow.rs b/crates/tunnel/src/flow.rs
+index 65d303e5..0a59038f 100644
+--- a/crates/tunnel/src/flow.rs
++++ b/crates/tunnel/src/flow.rs
+@@ -49,6 +49,7 @@ pub(crate) struct FlowState {
+     pub resolved: Vec<IpAddr>,
+     pub mesh_use: MeshUse,
+     pub timing: ConnTiming,
++    pub smart_dial_ms: Option<u64>,
+     pub dns_queries: Vec<u64>,
+ }
+ 
+@@ -129,6 +130,7 @@ impl FlowState {
+             resolved: Vec::new(),
+             mesh_use: MeshUse::Allowed,
+             timing: ConnTiming::start(),
++            smart_dial_ms: None,
+             dns_queries: Vec::new(),
+         }
+     }
+diff --git a/crates/tunnel/src/route.rs b/crates/tunnel/src/route.rs
+index 10879808..b513c090 100644
+--- a/crates/tunnel/src/route.rs
++++ b/crates/tunnel/src/route.rs
+@@ -66,6 +66,7 @@ fn rule_request(flow: &FlowState, state: &RouteState) -> RuleScriptRequest {
+     }
+ }
+ 
++#[derive(Clone)]
+ pub(crate) struct MatchedRule {
+     pub type_name: Arc<str>,
+     pub payload: Arc<str>,
+@@ -73,6 +74,7 @@ pub(crate) struct MatchedRule {
+ }
+ 
+ /// What the joined network took the flow for.
++#[derive(Clone)]
+ pub(crate) enum MeshClaim {
+     /// The address dialed and reported.
+     Addr(IpAddr),
+@@ -80,6 +82,7 @@ pub(crate) enum MeshClaim {
+     Name(Arc<str>),
+ }
+ 
++#[derive(Clone)]
+ pub(crate) struct Decision {
+     pub target: String,
+     pub leaf: Arc<dyn Outbound>,
+@@ -277,9 +280,23 @@ async fn decide(
+     live: &LiveOptions,
+     touch: Touch,
+ ) -> io::Result<Decision> {
++    if runtime.outbounds.smart_learning() {
++        flow.meta.inbound.smart_destination = Some(Arc::new(concord_common::SmartDestination {
++            ip: flow.dst_ip,
++            host: flow
++                .sniff_host
++                .as_deref()
++                .filter(|s| !s.is_empty())
++                .or(flow.host.as_deref())
++                .unwrap_or("")
++                .into(),
++            ..Default::default()
++        }));
++    }
+     let host_key = flow.host.clone();
+     let host_key = host_key.as_deref();
+     if let Some(name) = flow.special_proxy.clone() {
++        smart_target(runtime, flow, &name).await;
+         return resolve_named(runtime, flow, host_key, touch, &name);
+     }
+ 
+@@ -311,7 +328,10 @@ async fn decide(
+ 
+     match live.mode {
+         TunnelMode::Direct => return resolve_named(runtime, flow, host_key, touch, "DIRECT"),
+-        TunnelMode::Global => return resolve_named(runtime, flow, host_key, touch, "GLOBAL"),
++        TunnelMode::Global => {
++            smart_target(runtime, flow, "GLOBAL").await;
++            return resolve_named(runtime, flow, host_key, touch, "GLOBAL");
++        }
+         TunnelMode::Rule => {}
+     }
+ 
+@@ -425,6 +445,17 @@ async fn walk_rules<'a>(
+     loop {
+         match run.step(&flow.meta, &state, &ctx) {
+             Step::Done => {
++                if let Some(ctx) = flow
++                    .meta
++                    .inbound
++                    .smart_destination
++                    .as_mut()
++                    .map(Arc::make_mut)
++                {
++                    ctx.rule = Arc::from("");
++                    ctx.payload = Arc::from("");
++                    ctx.ip = flow.dst_ip;
++                }
+                 return resolve_named(runtime, flow, host_key, touch, "DIRECT");
+             }
+             Step::NeedIp => {
+@@ -446,6 +477,18 @@ async fn walk_rules<'a>(
+                 state.scripts.push((id, matched));
+             }
+             Step::Candidate { target, rule } => {
++                if let Some(ctx) = flow
++                    .meta
++                    .inbound
++                    .smart_destination
++                    .as_mut()
++                    .map(Arc::make_mut)
++                {
++                    ctx.rule = runtime.program.shared_type_name(rule);
++                    ctx.payload = Arc::from(runtime.program.rule_at(rule).payload);
++                    ctx.ip = flow.dst_ip;
++                }
++                smart_target(runtime, flow, target).await;
+                 // A route that is taken is walked again below when the walk counts, so the
+                 // chains of this one would be dropped.
+                 let look = |name: &str| match touch {
+@@ -543,6 +586,49 @@ fn every(ips: &LookupIps) -> impl Iterator<Item = IpAddr> + '_ {
+     ips.v4.iter().chain(&ips.v6).copied()
+ }
+ 
++// Only enrich selection metadata. Do not replace the address actually dialed.
++async fn smart_target(runtime: &Runtime, flow: &mut FlowState, name: &str) {
++    if flow.meta.inbound.smart_destination.is_none()
++        || !runtime.geo.has_asn()
++        || !runtime
++            .outbounds
++            .smart_asn(name, &flow.meta, flow.host.as_deref())
++    {
++        return;
++    }
++    let Some(ctx) = flow
++        .meta
++        .inbound
++        .smart_destination
++        .as_mut()
++        .map(Arc::make_mut)
++    else {
++        return;
++    };
++    ctx.rule_count = match ctx.rule.as_ref() {
++        "RuleSet" => runtime.program.provider_rule_count(&ctx.payload),
++        "GeoSite" => runtime.geo.loaded_site_count(&ctx.payload),
++        _ => 0,
++    };
++    if ctx.ip.is_some()
++        || ctx.asn_ip.is_some()
++        || ctx.host.is_empty()
++        || flow.ip_resolved
++        || flow.meta.inbound.kind == concord_common::InboundKind::Inner
++    {
++        return;
++    }
++    let host = ctx.host.clone();
++    let lookup = runtime.dns_lookup(flow, &host, IpVersion::Dual, Initiator::Rule);
++    let (found, queries) = traced(timeout(DNS_TIMEOUT, lookup)).await;
++    flow.note_queries(queries);
++    if let Ok(Ok(ips)) = found
++        && let Some(ctx) = flow.meta.inbound.smart_destination.as_mut()
++    {
++        Arc::make_mut(ctx).asn_ip = pick_ip(&ips);
++    }
++}
++
+ async fn resolve_rule_ip(flow: &mut FlowState, runtime: &Runtime) {
+     flow.ip_resolved = true;
+     let Some(host) = flow.host.clone() else {
+diff --git a/crates/tunnel/src/smart.rs b/crates/tunnel/src/smart.rs
+index 2832ef68..225df9fb 100644
+--- a/crates/tunnel/src/smart.rs
++++ b/crates/tunnel/src/smart.rs
+@@ -5,7 +5,7 @@ use std::sync::Arc;
+ use std::time::Duration;
+ 
+ use concord_common::{Address, BoxStream, Network, OutboundKind};
+-use concord_group::{FlowEnd, Outbounds, Resolved, SmartFlow};
++use concord_group::{FlowEnd, Outbounds, Resolved, SmartFlow, SmartRetries};
+ use concord_net::{Direction, Meter, RelayEnd, RelayOutcome};
+ use tokio::time::{Instant, timeout_at};
+ 
+@@ -16,8 +16,6 @@ use crate::runtime::{Inner, Runtime};
+ use crate::table::Tracked;
+ use crate::tcp::{DIAL_TIMEOUT, FailedDial, dial_once};
+ 
+-/// The first attempt plus at most four more.
+-const MAX_ATTEMPTS: usize = 5;
+ const TLS_RECORD: u8 = 0x16;
+ 
+ pub(crate) struct SmartMeter<'a> {
+@@ -78,6 +76,7 @@ struct Attempt<'a> {
+     inner: &'a Inner,
+     runtime: &'a Runtime,
+     site: Option<&'a str>,
++    meta: concord_common::FlowMeta,
+ }
+ 
+ /// An attempt cut short by its own budget, held until the flow's later attempts say what it meant.
+@@ -115,6 +114,7 @@ impl Attempt<'_> {
+         corroborated: bool,
+     ) {
+         let outbounds = &self.runtime.outbounds;
++        outbounds.smart_attempt_failed(chain, &self.meta, err, elapsed);
+         outbounds.smart_dial_failed(chain, self.site, err, elapsed, corroborated);
+         outbounds.note_dial_failed(chain, kind, Network::Tcp, err);
+     }
+@@ -130,126 +130,277 @@ impl Attempt<'_> {
+     }
+ }
+ 
+-/// Dials a flow whose chain has a smart group, redialling the group's next member after a
+-/// node-level failure within the same overall time.
++pub(crate) fn next_route(
++    out: &Outbounds,
++    flow: &FlowState,
++    initial: &Decision,
++    plan: &concord_group::SmartRetries,
++    tried: &mut Vec<Arc<str>>,
++) -> Option<Decision> {
++    let (
++        Resolved::Route {
++            leaf,
++            chain,
++            provider_chain,
++            exit_group,
++            ..
++        },
++        member,
++    ) = out.smart_retry_from(
++        &initial.chain,
++        &flow.meta,
++        flow.host.as_deref(),
++        tried,
++        Some(plan),
++    )?
++    else {
++        return None;
++    };
++    tried.push(member);
++    Some(Decision {
++        leaf,
++        chain,
++        provider_chain,
++        exit_group,
++        ..initial.clone()
++    })
++}
++
++/// Outer retry of the selected policy, bounded by the original tunnel
++/// deadline. Never repeat a rule script, publish a second session or replay
++/// bytes once a connection has been handed to the client.
++pub(crate) struct TunnelRetry {
++    pub(crate) deadline: Instant,
++    round: usize,
++}
++impl TunnelRetry {
++    pub(crate) fn new(limit: Duration) -> Self {
++        Self {
++            deadline: Instant::now() + limit,
++            round: 0,
++        }
++    }
++    pub(crate) async fn next(
++        &mut self,
++        out: &Outbounds,
++        flow: &FlowState,
++        previous: &Decision,
++    ) -> Option<Decision> {
++        let now = Instant::now();
++        // DNSDialer and internal fetches call the group directly, without tunnel.retry.
++        if flow.meta.inbound.kind == concord_common::InboundKind::Inner || now >= self.deadline {
++            return None;
++        }
++        let wait = SmartRetries::tunnel_wait(self.round, rand::random());
++        self.round += 1;
++        tokio::time::sleep_until((now + wait).min(self.deadline)).await;
++        if self.round >= SmartRetries::TUNNEL_CALLS || Instant::now() >= self.deadline {
++            return None;
++        }
++        let Resolved::Route {
++            leaf,
++            chain,
++            provider_chain,
++            exit_group,
++            udp,
++            ..
++        } = out.resolve(
++            &previous.target,
++            &flow.meta,
++            flow.host.as_deref(),
++            concord_group::Touch::Yes,
++        )
++        else {
++            return None;
++        };
++        if !out.has_smart(&chain) || (flow.meta.network == Network::Udp && !udp) {
++            return None;
++        }
++        Some(Decision {
++            leaf,
++            chain,
++            provider_chain,
++            exit_group,
++            ..previous.clone()
++        })
++    }
++}
++
+ pub(crate) async fn dial(
+     inner: &Inner,
+     runtime: &Runtime,
+     flow: &mut FlowState,
+     mut decision: Decision,
+-    mut dst: Address,
+-    mut upstream: Option<Upstream<'_>>,
++    dst: Address,
++    upstream: Option<Upstream<'_>>,
+ ) -> Result<(BoxStream, Decision), FailedDial> {
+-    let outbounds = &runtime.outbounds;
++    let mut retry = TunnelRetry::new(DIAL_TIMEOUT);
++    loop {
++        match dial_group(
++            inner,
++            runtime,
++            flow,
++            decision.clone(),
++            dst.clone(),
++            upstream.clone(),
++            retry.deadline,
++        )
++        .await
++        {
++            Ok(result) => return Ok(result),
++            Err(failed) => {
++                if !Outbounds::smart_retryable(&failed.error) {
++                    return Err(failed);
++                }
++                let Some(next) = retry.next(&runtime.outbounds, flow, &decision).await else {
++                    return Err(failed);
++                };
++                decision = next;
++            }
++        }
++    }
++}
++/// Dial in the same batches as outboundgroup.Smart. Poll sibling dials in this
++/// task so dropping a batch cancels every unfinished dial, including on shutdown.
++async fn dial_group(
++    inner: &Inner,
++    runtime: &Runtime,
++    flow: &mut FlowState,
++    decision: Decision,
++    dst: Address,
++    upstream: Option<Upstream<'_>>,
++    overall: Instant,
++) -> Result<(BoxStream, Decision), FailedDial> {
++    let out = &runtime.outbounds;
+     let site = Outbounds::smart_site(&flow.meta, flow.host.as_deref());
++    let host = flow.host.clone();
+     let attempt = Attempt {
+         inner,
+         runtime,
+         site: site.as_deref(),
++        meta: flow.meta.clone(),
+     };
+-    let overall = Instant::now() + DIAL_TIMEOUT;
+-    let mut tried: Vec<Arc<str>> = outbounds
+-        .smart_member(&decision.chain)
+-        .into_iter()
+-        .collect();
+-    let mut attempts = 1;
++    let mut tried: Vec<_> = out.smart_member(&decision.chain).into_iter().collect();
++    let plan = out.smart_retries(&decision.chain, &flow.meta, host.as_deref(), &tried);
++    let total = plan.as_ref().map_or(1, SmartRetries::total);
++    let pinned = plan.as_ref().is_none_or(|p| p.pinned);
++    let mut last = None;
+     let mut slow = Vec::new();
+-    loop {
+-        let started = Instant::now();
+-        let budget = if attempts < MAX_ATTEMPTS {
+-            outbounds.smart_attempt_budget(
+-                &decision.chain,
+-                &flow.meta,
+-                flow.host.as_deref(),
+-                &tried,
+-            )
+-        } else {
+-            None
+-        };
+-        let deadline = attempt_deadline(started, overall, budget);
+-        let mut proxied_before = None;
+-        let outcome = async {
+-            if attempts > 1
+-                && let Some(dns) = &mut upstream
+-            {
+-                dst = match dns.aim(runtime, flow, &decision) {
+-                    Some(target) => target,
+-                    None => timeout_at(deadline, dns.lookup.lookup(&flow.meta.dst)).await??,
+-                };
+-            }
+-            proxied_before = Some(inner.table.total(true).1);
+-            dial_once(runtime, flow, &mut decision, &dst, deadline).await
++    for round in 0..SmartRetries::MAX_ATTEMPTS {
++        let bounds = SmartRetries::tcp_batch(total, round, pinned);
++        if bounds.is_empty() {
++            break;
+         }
+-        .await;
+-        let elapsed = started.elapsed();
+-        let err = match outcome {
+-            Ok(remote) => {
+-                attempt.settle(slow, true);
+-                outbounds.smart_dial_succeeded(&decision.chain, elapsed);
+-                let kind = decision.leaf.info().kind;
+-                let remote = outbounds.watch_first_write(&decision.chain, kind, remote);
+-                return Ok((remote, decision));
+-            }
+-            Err(err) => err,
+-        };
+-
+-        let now = Instant::now();
+-        let can_retry =
+-            attempts < MAX_ATTEMPTS && now < overall && Outbounds::smart_retryable(&err);
+-        let mut quiet = None;
+-        if let Some(before) = proxied_before {
+-            if can_retry && budget_ran_out(&err, deadline, overall, now) {
+-                quiet = Some(before);
++        let mut routes = Vec::with_capacity(bounds.len());
++        for index in bounds {
++            if index == 0 {
++                routes.push(decision.clone())
++            } else if let Some(d) = plan
++                .as_ref()
++                .and_then(|p| next_route(out, flow, &decision, p, &mut tried))
++            {
++                routes.push(d)
+             } else {
+-                attempt.report_failure(&decision, &err, elapsed, before);
++                break;
+             }
+         }
+-        let next = if can_retry {
+-            outbounds.smart_retry(&decision.chain, &flow.meta, flow.host.as_deref(), &tried)
+-        } else {
+-            None
+-        };
+-        let Some((
+-            Resolved::Route {
+-                leaf,
+-                chain,
+-                provider_chain,
+-                exit_group,
+-                ..
+-            },
+-            member,
+-        )) = next
+-        else {
+-            attempt.settle(slow, false);
+-            if let Some(proxied_before) = quiet {
+-                attempt.report_failure(&decision, &err, elapsed, proxied_before);
++        if routes.is_empty() {
++            break;
++        }
++        let start = Instant::now();
++        if start >= overall {
++            break;
++        }
++        let budget = routes
++            .iter()
++            .map(|d| {
++                out.smart_timeout(&d.chain, &flow.meta, host.as_deref())
++                    // Opening/closing samples are processed asynchronously. Until a
++                    // per-target sample exists, keep Concord's synchronous connect
++                    // budget when a live alternative can actually take over.
++                    .or_else(|| {
++                        out.smart_attempt_budget(&d.chain, &flow.meta, host.as_deref(), &tried)
++                    })
++                    .unwrap_or(DIAL_TIMEOUT)
++            })
++            .max();
++        let deadline = attempt_deadline(start, overall, budget);
++        let mut pending = Vec::with_capacity(routes.len());
++        for mut route in routes {
++            let mut state = flow.clone();
++            let mut dns = upstream.clone();
++            let mut dst = dst.clone();
++            let retry = round > 0;
++            pending.push(Box::pin(async move {
++                let mut before = None;
++                let result: io::Result<BoxStream> = async {
++                    if retry && let Some(dns) = dns.as_mut() {
++                        dst = match dns.aim(runtime, &mut state, &route) {
++                            Some(t) => t,
++                            None => {
++                                timeout_at(deadline, dns.lookup.lookup(&state.meta.dst)).await??
++                            }
++                        };
++                    }
++                    before = Some(inner.table.total(true).1);
++                    dial_once(runtime, &mut state, &mut route, &dst, deadline).await
++                }
++                .await;
++                (state, route, before, start.elapsed(), result)
++            }));
++        }
++        let mut stop = None;
++        while !pending.is_empty() {
++            let (i, (mut state, route, before, elapsed, result)) = std::future::poll_fn(|cx| {
++                for (i, dial) in pending.iter_mut().enumerate() {
++                    if let std::task::Poll::Ready(v) = dial.as_mut().poll(cx) {
++                        return std::task::Poll::Ready((i, v));
++                    }
++                }
++                std::task::Poll::Pending
++            })
++            .await;
++            drop(pending.swap_remove(i));
++            match result {
++                Ok(remote) => {
++                    drop(pending);
++                    state.smart_dial_ms = Some(elapsed.as_millis() as u64);
++                    *flow = state;
++                    attempt.settle(slow, true);
++                    out.smart_dial_succeeded(&route.chain, elapsed);
++                    let remote =
++                        out.watch_first_write(&route.chain, route.leaf.info().kind, remote);
++                    return Ok((remote, route));
++                }
++                Err(err) if !Outbounds::smart_retryable(&err) => stop = Some((route, err)),
++                Err(err) => {
++                    if let Some(before) = before {
++                        if budget_ran_out(&err, deadline, overall, Instant::now()) {
++                            if flow.meta.inbound.smart_destination.is_none() {
++                                slow.push(Slow {
++                                    chain: route.chain.clone(),
++                                    kind: route.leaf.info().kind,
++                                    elapsed,
++                                    proxied_before: before,
++                                });
++                            }
++                        } else if Instant::now() < deadline {
++                            attempt.report_failure(&route, &err, elapsed, before);
++                        }
++                    }
++                    last = Some((route, err));
++                }
+             }
+-            return Err(FailedDial::logged(flow, decision, err));
+-        };
+-        tracing::debug!(
+-            "[{}] dial {} --> {} error: {err}, retry through {member} (attempt {})",
+-            flow.network_name(),
+-            decision.chain_text(),
+-            flow.remote_text(),
+-            attempts + 1
+-        );
+-        if let Some(proxied_before) = quiet {
+-            slow.push(Slow {
+-                chain: decision.chain.clone(),
+-                kind: decision.leaf.info().kind,
+-                elapsed,
+-                proxied_before,
+-            });
+         }
+-        decision.leaf = leaf;
+-        decision.chain = chain;
+-        decision.provider_chain = provider_chain;
+-        decision.exit_group = exit_group;
+-        tried.push(member);
+-        attempts += 1;
++        if let Some((route, err)) = stop {
++            return Err(FailedDial::logged(flow, route, err));
++        }
+     }
++    out.smart_unpin(&decision.chain, &flow.meta, host.as_deref());
++    attempt.settle(slow, false);
++    let (route, err) = last.unwrap_or_else(|| (decision, io::ErrorKind::TimedOut.into()));
++    Err(FailedDial::logged(flow, route, err))
+ }
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
 diff --git a/crates/tunnel/src/table.rs b/crates/tunnel/src/table.rs
-index 1c311045..6a0bc5bf 100644
+index 1c311045..c82bfd99 100644
 --- a/crates/tunnel/src/table.rs
 +++ b/crates/tunnel/src/table.rs
-@@ -155,10 +155,18 @@ impl Drop for Tracked {
+@@ -113,6 +113,7 @@ use delivery::Delivery;
+ /// Reporting state of one connection, kept beside the record so the data path
+ /// touches two atomics and never a map.
+ pub struct Tracked {
++    metrics: std::sync::OnceLock<Box<concord_group::SmartMetrics>>,
+     pub record: Arc<ConnRecord>,
+     /// Set once the `Request` is queued; written only under `retired`.
+     listed: AtomicBool,
+@@ -123,6 +124,9 @@ pub struct Tracked {
+ 
+ impl Tracked {
+     pub fn uploaded(self: &Arc<Self>, bytes: u64) {
++        if let Some(m) = self.metrics.get() {
++            m.add(false, bytes);
++        }
+         self.record.upload.fetch_add(bytes, Ordering::Relaxed);
+         self.table
+             .push(Direction::Upload, self.record.direct, bytes);
+@@ -130,6 +134,9 @@ impl Tracked {
+     }
+ 
+     pub fn downloaded(self: &Arc<Self>, bytes: u64) {
++        if let Some(m) = self.metrics.get() {
++            m.add(true, bytes);
++        }
+         self.record.download.fetch_add(bytes, Ordering::Relaxed);
+         self.table
+             .push(Direction::Download, self.record.direct, bytes);
+@@ -155,10 +162,38 @@ impl Drop for Tracked {
  /// Removes the connection from the table when the task that owns it ends, whichever
  /// way it ends, so a connection cannot leak out of `connection.list`.
  pub struct Registration {
++    counters: Option<concord_platform::TcpCounters>,
++    dial_ms: Option<u64>,
 +    smart: Option<std::sync::Weak<concord_group::Outbounds>>,
      tracked: Arc<Tracked>,
  }
  
  impl Registration {
++    pub(crate) fn udp_timing(mut self, elapsed: std::time::Duration) -> Self {
++        self.dial_ms = Some(elapsed.as_millis() as u64);
++        self
++    }
++    pub(crate) fn tcp_counters(
++        mut self,
++        stream: &concord_common::BoxStream,
++        dial_ms: Option<u64>,
++    ) -> Self {
++        self.dial_ms = dial_ms;
++        if self.smart.is_some() {
++            self.counters = stream
++                .tcp()
++                .and_then(concord_platform::TcpCounters::capture);
++        }
++        self
++    }
 +    pub(crate) fn observe(mut self, outbounds: &Arc<concord_group::Outbounds>) -> Self {
 +        if outbounds.smart_learning() && outbounds.has_smart(&self.tracked.record.chains) {
++            let _ = self.tracked.metrics.set(Box::default());
 +            outbounds.smart_opened(&self.tracked.record);
 +            self.smart = Some(Arc::downgrade(outbounds));
 +        }
@@ -551,47 +2604,62 @@ index 1c311045..6a0bc5bf 100644
      pub fn tracked(&self) -> &Arc<Tracked> {
          &self.tracked
      }
-@@ -169,6 +177,9 @@ impl Drop for Registration {
+@@ -169,6 +204,17 @@ impl Drop for Registration {
          let table = &self.tracked.table;
          table.usage.leave(&self.tracked.record);
          self.tracked.record.settle_end();
-+        if let Some(outbounds) = self.smart.as_ref().and_then(std::sync::Weak::upgrade) {
-+            outbounds.smart_closed(&self.tracked.record);
++        if let Some(outbounds) = self.smart.as_ref().and_then(std::sync::Weak::upgrade)
++            && let Some(m) = self.tracked.metrics.get()
++        {
++            let window = self
++                .counters
++                .take()
++                .and_then(concord_platform::TcpCounters::window);
++            let mut measured = m.finish(window);
++            measured.dial_ms = self.dial_ms;
++            outbounds.smart_closed(&self.tracked.record, measured);
 +        }
          self.tracked.record.close();
          table.retire(&self.tracked);
          // A destructor may deliver events while its caller's panic is still unwinding.
-@@ -278,6 +289,7 @@ impl ConnTable {
+@@ -278,7 +324,11 @@ impl ConnTable {
          }
          self.usage.enter(&record);
          Registration {
++            counters: None,
++            dial_ms: None,
 +            smart: None,
              tracked: Arc::new(Tracked {
++                metrics: Default::default(),
                  record,
                  listed: AtomicBool::new(false),
+                 retired: Mutex::new(false),
 diff --git a/crates/tunnel/src/tcp.rs b/crates/tunnel/src/tcp.rs
-index 76e2a2ed..8395a4c8 100644
+index 76e2a2ed..814ecc1d 100644
 --- a/crates/tunnel/src/tcp.rs
 +++ b/crates/tunnel/src/tcp.rs
-@@ -77,6 +77,7 @@ pub(crate) async fn handle(inner: Arc<Inner>, meta: FlowMeta, stream: BoxStream)
+@@ -77,6 +77,9 @@ pub(crate) async fn handle(inner: Arc<Inner>, meta: FlowMeta, stream: BoxStream)
      else {
          return;
      };
-+    let registration = registration.observe(&runtime.outbounds);
++    let registration = registration
++        .observe(&runtime.outbounds)
++        .tcp_counters(&remote, flow.smart_dial_ms);
      let tracked = registration.tracked();
      let tap = smart::tap(&runtime, &flow, &decision, &head);
      drop(runtime);
-@@ -521,7 +522,8 @@ pub(crate) async fn dial_inner(
+@@ -521,7 +524,9 @@ pub(crate) async fn dial_inner(
      tracing::info!("{}", decision.match_text(&flow, &own.live));
      let registration = inner
          .table
 -        .register(record_of(&flow, &decision, &remote), 0);
 +        .register(record_of(&flow, &decision, &remote), 0)
-+        .observe(&runtime.outbounds);
++        .observe(&runtime.outbounds)
++        .tcp_counters(&remote, flow.smart_dial_ms);
      Ok((
          Box::new(MeteredStream::new(remote, registration)),
          decision.chain,
-@@ -555,7 +557,7 @@ pub(crate) async fn associate_inner(
+@@ -555,7 +560,7 @@ pub(crate) async fn associate_inner(
      flow.timing.mark(ConnStep::DialEnd);
      let destination = server_host(&decision.leaf.info().addr);
      let record = new_record(&flow, &decision, destination, sent.addr.ip());
@@ -600,20 +2668,184 @@ index 76e2a2ed..8395a4c8 100644
      Ok(Arc::new(MeteredSession {
          inner: session,
          registration,
+diff --git a/crates/tunnel/src/udp/nat.rs b/crates/tunnel/src/udp/nat.rs
+index 4053fd7c..5083e541 100644
+--- a/crates/tunnel/src/udp/nat.rs
++++ b/crates/tunnel/src/udp/nat.rs
+@@ -476,27 +476,112 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
+             tracing::warn!("[UDP] Parse metadata failed: {err}");
+         })?;
+ 
+-    let deadline = Instant::now() + ASSOCIATE_TIMEOUT;
+-    let preparing = datagram_target(&init.runtime, &init.state, &mut decision, deadline);
+-    let (target, queries) =
+-        concord_common::query_trail::traced(timeout_at(deadline, preparing)).await;
+-    init.state.note_queries(queries);
+-    let (target, via) = target??;
+-    let spec = session::SessionSpec {
+-        state: &init.state,
+-        conn: init.id.conn,
+-        decision: &decision,
+-        live: &live,
+-        reply: &init.reply,
+-        scope: init.scope.as_ref(),
+-        target,
+-        via,
+-        closes: init.epoch.closes,
+-        deadline,
+-    };
+-    connect_and_flush(inner, &init.runtime, &init.flow, &init.id, &spec).await
+-}
++    let out = &init.runtime.outbounds;
++    let mut retry_policy = crate::smart::TunnelRetry::new(ASSOCIATE_TIMEOUT);
++    'policy: loop {
++        let mut tried: Vec<_> = out.smart_member(&decision.chain).into_iter().collect();
++        let plan = if decision.smart {
++            out.smart_retries(
++                &decision.chain,
++                &init.state.meta,
++                init.state.host.as_deref(),
++                &tried,
++            )
++        } else {
++            None
++        };
++        let count = plan.as_ref().map_or(1, concord_group::SmartRetries::total);
++        let mut left = if decision.smart {
++            concord_group::SmartRetries::udp_attempts(count)
++        } else {
++            1
++        };
++        loop {
++            let timeout = if decision.smart {
++                out.smart_timeout(
++                    &decision.chain,
++                    &init.state.meta,
++                    init.state.host.as_deref(),
++                )
++                .unwrap_or(ASSOCIATE_TIMEOUT)
++                .min(ASSOCIATE_TIMEOUT)
++            } else {
++                ASSOCIATE_TIMEOUT
++            };
++            let deadline = Instant::now() + timeout;
++            let deadline = if decision.smart {
++                deadline.min(retry_policy.deadline)
++            } else {
++                deadline
++            };
++            let preparing = datagram_target(&init.runtime, &init.state, &mut decision, deadline);
++            let (target, queries) =
++                concord_common::query_trail::traced(timeout_at(deadline, preparing)).await;
++            init.state.note_queries(queries);
++            let (target, via) = target??;
++            let spec = session::SessionSpec {
++                state: &init.state,
++                conn: init.id.conn,
++                decision: &decision,
++                live: &live,
++                reply: &init.reply,
++                scope: init.scope.as_ref(),
++                target,
++                via,
++                closes: init.epoch.closes,
++                deadline,
++            };
+ 
++            if !decision.smart {
++                return connect_and_flush(inner, &init.runtime, &init.flow, &init.id, &spec).await;
++            }
++            let mut retry = false;
++            match session::session_attempt(inner, &init.runtime, &spec, &mut retry).await {
++                Ok((session, target)) => {
++                    let bound = bind_flow_to_session(
++                        init.flow.clone(),
++                        &init.id,
++                        session,
++                        target,
++                        spec.reply,
++                    )
++                    .ok_or_else(aborted)?;
++                    return flush_bound(inner, &bound)
++                        .await
++                        .then_some(())
++                        .ok_or_else(aborted);
++                }
++                Err(err) => {
++                    if !retry {
++                        return Err(err);
++                    }
++                    left -= 1;
++                    if left > 0 {
++                        if count == 1 {
++                            continue;
++                        }
++                        if let Some(next) = plan.as_ref().and_then(|p| {
++                            crate::smart::next_route(out, &init.state, &decision, p, &mut tried)
++                        }) {
++                            decision = next;
++                            continue;
++                        }
++                    }
++                    out.smart_unpin(
++                        &decision.chain,
++                        &init.state.meta,
++                        init.state.host.as_deref(),
++                    );
++                    if let Some(next) = retry_policy.next(out, &init.state, &decision).await {
++                        decision = next;
++                        continue 'policy;
++                    }
++                    return Err(err);
++                }
++            }
++        }
++    }
++}
+ pub(super) async fn connect_and_flush(
+     inner: &Arc<Inner>,
+     runtime: &Arc<Runtime>,
 diff --git a/crates/tunnel/src/udp/session.rs b/crates/tunnel/src/udp/session.rs
-index 239ce724..14c16285 100644
+index 239ce724..5b49c1ef 100644
 --- a/crates/tunnel/src/udp/session.rs
 +++ b/crates/tunnel/src/udp/session.rs
-@@ -100,7 +100,7 @@ pub(super) async fn session_for(
+@@ -67,6 +67,14 @@ pub(super) async fn session_for(
+     inner: &Arc<Inner>,
+     runtime: &Arc<Runtime>,
+     spec: &SessionSpec<'_>,
++) -> io::Result<(Arc<Session>, UdpTarget)> {
++    session_attempt(inner, runtime, spec, &mut false).await
++}
++pub(super) async fn session_attempt(
++    inner: &Arc<Inner>,
++    runtime: &Arc<Runtime>,
++    spec: &SessionSpec<'_>,
++    retry: &mut bool,
+ ) -> io::Result<(Arc<Session>, UdpTarget)> {
+     let keyed = Keyed::of(spec);
+     let key = keyed.key();
+@@ -91,16 +99,18 @@ pub(super) async fn session_for(
+             .await
+             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
+     };
++    let started = Instant::now();
+     let (associated, target) = match associate(inner, runtime, spec).await {
+         Ok(session) => session,
+         Err(AssociateError::PreDial(err)) => return Err(err),
+         Err(AssociateError::Dial(err)) => {
+-            report_dial_failed(inner, runtime, spec, &err);
++            *retry = concord_group::Outbounds::smart_retryable(&err);
++            report_dial_failed(inner, runtime, spec, &err, started.elapsed());
+             return Err(err);
          }
      };
      let wire = PendingWire::new(associated);
 -    let session = create(inner, keyed, wire).ok_or_else(aborted)?;
-+    let session = create(inner, runtime, keyed, wire).ok_or_else(aborted)?;
++    let session = create(inner, runtime, keyed, wire, started.elapsed()).ok_or_else(aborted)?;
      start_receiving(inner, &session);
      #[cfg(test)]
      if let Some(hook) = lock(&inner.nat.before_plain_publish).take() {
-@@ -162,7 +162,12 @@ impl Drop for PendingWire {
+@@ -162,7 +172,13 @@ impl Drop for PendingWire {
      }
  }
  
@@ -623,11 +2855,12 @@ index 239ce724..14c16285 100644
 +    runtime: &Runtime,
 +    keyed: Keyed<'_>,
 +    mut wire: PendingWire,
++    elapsed: std::time::Duration,
 +) -> Option<Arc<Session>> {
      let Keyed { spec, key } = keyed;
      let (state, decision, reply) = (spec.state, spec.decision, spec.reply);
      let leaf = &decision.leaf;
-@@ -175,7 +180,10 @@ fn create(inner: &Arc<Inner>, keyed: Keyed<'_>, mut wire: PendingWire) -> Option
+@@ -175,7 +191,11 @@ fn create(inner: &Arc<Inner>, keyed: Keyed<'_>, mut wire: PendingWire) -> Option
          let record = Arc::get_mut(&mut record).expect("a new record has one owner");
          record.cancel = scope.child_token();
      }
@@ -635,10 +2868,30 @@ index 239ce724..14c16285 100644
 +    let registration = inner
 +        .table
 +        .register_since(record, spec.closes)?
-+        .observe(&runtime.outbounds);
++        .observe(&runtime.outbounds)
++        .udp_timing(elapsed);
      let reply = SessionReply::open(reply);
      let now = inner.nat.now();
      Some(Arc::new(Session {
+@@ -249,8 +269,17 @@ pub(super) async fn associate(
+     Ok((session, UdpTarget { addr, exit }))
+ }
+ 
+-fn report_dial_failed(inner: &Inner, runtime: &Runtime, spec: &SessionSpec<'_>, err: &io::Error) {
++fn report_dial_failed(
++    inner: &Inner,
++    runtime: &Runtime,
++    spec: &SessionSpec<'_>,
++    err: &io::Error,
++    elapsed: std::time::Duration,
++) {
+     let (state, decision) = (spec.state, spec.decision);
++    runtime
++        .outbounds
++        .smart_attempt_failed(&decision.chain, &state.meta, err, elapsed);
+     runtime.outbounds.note_dial_failed(
+         &decision.chain,
+         decision.leaf.info().kind,
 diff --git a/crates/tunnel/src/upstream.rs b/crates/tunnel/src/upstream.rs
 index 68419eca..e318b42e 100644
 --- a/crates/tunnel/src/upstream.rs
@@ -661,15 +2914,24 @@ index 68419eca..e318b42e 100644
              stream: Box::new(MeteredStream::new(remote, registration)),
              conn: Some(conn),
 diff --git a/docs/compatibility.md b/docs/compatibility.md
-index ca927608..6a884cab 100644
+index ca927608..f86d9bfc 100644
 --- a/docs/compatibility.md
 +++ b/docs/compatibility.md
+@@ -71,7 +71,7 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
+ | `external-controller-tls`, `-unix`, `-pipe`, `external-ui` and `external-doh-server` | Opened | Never opened; the host opens listeners through the API |
+ | `external-controller`, `secret` and `external-controller-cors` | Read from the profile | Read from the profile when Concord runs on its own (`concord run`). An app that embeds Concord sets them itself, and the profile's values are ignored, noted at `info` |
+ | Dashboard changes in an app that embeds Concord | mihomo's embedded builds refuse `PUT`/`PATCH /configs`, `PATCH /rules/disable` and the geo update | Allowed, except `PUT /configs` and `tun` in `PATCH /configs`, which belong to the app; the app is told of every change so it stays in step |
+-| Dial retries | Up to 10 per connection within 5 s | None: one dial per connection, as sing-box does; a failed dial fails the connection. A smart group is the exception: after a node-level failure it redials up to two more of its members within the same 5 s, unless a selection holds it on one member |
++| Dial retries | Up to 10 per connection within 5 s | Ordinary routes dial once. Smart uses up to five TCP rounds. An unpinned group with multiple candidates can race batches after the first three rounds. UDP may retry before association. |
+ | Hysteria2 `open_bi` on a stale cached QUIC session | Returns the `OpenStream()` error without clearing the cached session or retrying (`metacubex/sing-quic` `hysteria2/client.go:581-594`, matching `sagernet/sing-quic` `hysteria2/client.go:627-643`) | Forgets only that closed session and retries once within the remaining dial deadline (matching mihomo's Hysteria v1 permanent-error retry); no request bytes were sent before `open_bi` failed, and if the retry fails or the deadline is already spent the underlying `open_bi` error is returned |
+ | UDP routing | The first packet from a source decides the route for all its destinations | Each destination is routed by the rules; flows that reach one outbound share its session, so the external mapping stays endpoint-independent. Single-destination protocols such as plain VMess are the exception |
+ | Streams a client holds open on a `tuic` or `hysteria2` listener | No limit | 1024 in each direction at once; only streams open at the same time count, so a client that closes its streams opens any number over time |
 @@ -126,7 +126,7 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
  | Picking a dead `fallback` member | Stores the pick, then tests the member; a connection during the test drops the pick (`adapter/outboundgroup/fallback.go:105-145`) | Stores the pick, then tests the member; a connection during the test uses another member, and the pick stays until the test decides |
  | Hysteria2 port hopping | Changes only the destination port on the same local UDP socket (`metacubex/sing-quic` `hysteria2/client.go`) | Opens a new local UDP socket on each hop and keeps the previous socket readable until the next hop, matching the official Hysteria2 client and sing-box (and mihomo's Hysteria v1); if an idle connection stays silent across more than one hop before the 10 s keepalive fires, server packets sent to an already-closed port wait for the next client packet |
  | Hysteria v1 port hopping over `dialer-proxy` | Opens a new UDP association through `dialer-proxy` on each hop (`adapter/outbound/hysteria.go:73-79`, `:261`, `transport/hysteria/conns/udp/hop.go:144-181`) | Keeps the existing `dialer-proxy` UDP session and hops only the destination port; direct connections rotate the local UDP socket as mihomo does |
 -| `type: smart` | Not a group type | Reads vernesong/mihomo's `smart` group without its model: a node's score is its probe delay plus the failures real flows met through it, decayed over the group's `interval`; `max-failed-times` failures in a row eject it for a while; each site (its registrable domain) keeps the node that served it for an hour and leaves it only when that node fails it. `policy-priority` (`pattern:factor` pairs separated by `;`, the first matching pair wins) divides a node's delay by its factor, so a factor above 1 prefers the node, the opposite direction to Surge's `policy-priority` |
-+| `type: smart` | Not a group type | Reads vernesong/mihomo's `smart` group with optional LightGBM v4 regression, per-ASN ranking and training sample collection. A node's base score is its probe delay plus the failures real flows met through it, decayed over the group's `interval`; `max-failed-times` failures in a row eject it for a while; each site (its registrable domain) keeps the node that served it for an hour and leaves it only when that node fails it. `policy-priority` (`pattern:factor` pairs separated by `;`, the first matching pair wins) divides a node's delay by its factor, so a factor above 1 prefers the node, the opposite direction to Surge's `policy-priority` |
++| `type: smart` | Not a group type | Uses scoped TCP/UDP history, optional LightGBM, ASN grouping and CSV collection. Winners refresh asynchronously after 10 minutes. Health checks, node ejections, explicit selections and provider updates use Concord facilities. Smart can make additional DNS queries, HTTPS status requests to the target and exit checks through the node. |
  | Inbound TLS `ech-key` `retry_configs` | Leaves `SendAsRetry` false (`component/ech/key.go:91-108`) and sends no `retry_configs` on ECH rejection | Sends all configured ECH keys as `retry_configs` per RFC 9849 so clients that consume `retry_configs` (such as Concord and sing-box; mihomo does not) recover automatically from a stale ECH config |
  | Inbound TLS `ech-key` HPKE KEM | Accepts any HPKE KEM supported by `metacubex/hpke` (`GenECHConfig` generates X25519 `0x0020`) | Supports DHKEM(X25519, HKDF-SHA256) (`0x0020`) only; keys using other KEMs (such as P-256 `0x0010`) fail explicitly when loaded |
  | Listener `ech-key` without `certificate` and `private-key` | Silently ignores `ech-key` when no certificate is configured | Skips the listener with a `listener_skipped` warning (`ech-key requires certificate`), matching `client-auth` |

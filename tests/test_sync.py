@@ -59,6 +59,18 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(retry["existing"])
         self.assertEqual(retry["target_tag"], "v0.9.5.11")
 
+    def test_rust_port_update_with_unchanged_go_and_client(self):
+        tag, sha = "v0.9.6", sync.SMART_BASELINE
+        releases = [dict(tag_name=tag, body=f"<!-- smart: {tag} {sha} -->", draft=False)]
+        change = sync.plan(releases, tag, sha, False)
+        self.assertEqual(change["target_tag"], "v0.9.6.1")
+        self.assertTrue(change["need_build"])
+        self.assertFalse(change["existing"])
+        releases.append(dict(tag_name="v0.9.6.1", body=change["marker"], draft=False))
+        self.assertFalse(sync.plan(releases, tag, sha, False)["need_build"])
+        with patch.object(sync, "PORT_REVISION", sync.PORT_REVISION + 1):
+            self.assertEqual(sync.plan(releases, tag, sha, False)["target_tag"], "v0.9.6.2")
+
     def test_source_patch(self):
         with tempfile.TemporaryDirectory() as root:
             constant = Path(root, "lib/common/constant.dart")

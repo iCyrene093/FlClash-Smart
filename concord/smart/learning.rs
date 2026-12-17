@@ -1,131 +1,199 @@
-//! Score closed flows off the relay path. One bounded queue, model and CSV
-//! writer per active configuration, shared by all its Smart groups.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Production Smart policy, limited queues and off-relay scoring.
 use super::{
-    features::{History, Sample},
-    model::{FEATURES, Features, LIMIT, Model},
-    tables,
+    collector::{self, Collector},
+    exits,
+    features::Sample,
+    metrics::Measured,
+    model::{LIMIT, Model},
+    ranking::{self, Entry},
+    store::State,
+    target,
 };
-use crate::{shared::Shared, strategy::destination_key};
-use concord_common::{Address, ConnRecord, ConnStep, EndReason, FlowMeta, Network, sync::lock};
+use crate::{Outbounds, priority::Priority, shared::Shared};
+use concord_common::{ConnRecord, ConnStep, EndReason, FlowMeta, Network, sync::lock};
 use concord_config::{Profile, group::GroupKind};
 use concord_download::FetchRequest;
 use concord_platform::HomeDir;
-use indexmap::IndexMap;
 use std::collections::HashMap;
-use std::io::{self, Write};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, OnceLock, atomic::Ordering};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const MODEL: &str = "Model.bin";
-const CSV: &str = "smart_weight_data.csv";
-const URL: &str = "https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin";
-const MAX_ENTRIES: usize = 4096;
-type Geo = Arc<dyn Fn(IpAddr) -> (String, String) + Send + Sync>;
-type Weights = IndexMap<String, HashMap<Arc<str>, f64>>;
+const LAST_GOOD: &str = "Model.bin.last-good";
 
+// The resource UI can replace Model.bin independently. Keep the most recent
+// fully parsed bytes across a restart, even if a manual update was malformed.
+fn remember_model(home: &HomeDir, bytes: &[u8]) {
+    use std::io::Read;
+    let same = home.open_read(LAST_GOOD).ok().is_some_and(|mut f| {
+        if !f.metadata().is_ok_and(|m| m.len() == bytes.len() as u64) {
+            return false;
+        }
+        let mut buf = [0u8; 8192];
+        bytes.chunks(8192).all(|part| {
+            buf.get_mut(..part.len())
+                .is_some_and(|out| f.read_exact(out).is_ok() && out == part)
+        })
+    });
+    if !same && let Err(error) = home.write_private(LAST_GOOD, bytes) {
+        tracing::warn!(%error,"Cannot save Smart model backup");
+    }
+}
+fn model_time(home: &HomeDir) -> Option<SystemTime> {
+    home.open_read(MODEL).ok()?.metadata().ok()?.modified().ok()
+}
+// Distinguish "never checked" from "the file was removed". A deletion
+// must reset the expected timestamp for a subsequent atomic install.
+struct LocalModel {
+    stamp: Option<SystemTime>,
+    loaded: Option<Model>,
+    valid: bool,
+}
+fn read_changed_model(home: &HomeDir, checked: Option<Option<SystemTime>>) -> Option<LocalModel> {
+    let stamp = model_time(home);
+    if checked == Some(stamp) {
+        return None;
+    }
+    if stamp.is_some()
+        && let Ok(data) = home.read_bounded(MODEL, LIMIT)
+        && let Some(loaded) = Model::parse(&data)
+    {
+        if model_time(home) != stamp {
+            return None;
+        }
+        remember_model(home, &data);
+        return Some(LocalModel {
+            stamp,
+            loaded: Some(loaded),
+            valid: true,
+        });
+    }
+    let loaded = if checked.is_none() {
+        home.read_bounded(LAST_GOOD, LIMIT)
+            .ok()
+            .and_then(|v| Model::parse(&v))
+    } else {
+        None
+    };
+    Some(LocalModel {
+        stamp,
+        loaded,
+        valid: false,
+    })
+}
+
+fn install_model(
+    home: &HomeDir,
+    bytes: &[u8],
+    expected: Option<SystemTime>,
+    stop: &CancellationToken,
+) -> Option<(Model, SystemTime)> {
+    let loaded = Model::parse(bytes)?;
+    if stop.is_cancelled() || model_time(home) != expected {
+        return None;
+    }
+    home.write_private(MODEL, bytes).ok()?;
+    remember_model(home, bytes);
+    Some((loaded, model_time(home)?))
+}
+
+const URL: &str = "https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin";
+pub(super) type Geo = Arc<dyn Fn(IpAddr) -> (String, String) + Send + Sync>;
+pub(super) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 struct Policy {
     model: bool,
-    prefer_asn: bool,
-    sample_rate: u32,
-    weights: Mutex<Weights>,
-    hosts: Mutex<IndexMap<String, String>>,
+    prefer: bool,
+    rate: f64,
+    max: u32,
+    tolerance: u16,
+    priority: Priority,
+    test_host: OnceLock<String>,
 }
-
-impl Policy {
-    fn target(&self, site: String, asn: &str, udp: bool, remember: bool) -> String {
-        let protocol = if udp { "udp" } else { "tcp" };
-        if self.prefer_asn {
-            let number = asn
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_start_matches("AS");
-            if number.parse::<u32>().is_ok() && !tables::SHARED_ASNS.contains(&number) {
-                if remember && !site.is_empty() {
-                    let mut hosts = lock(&self.hosts);
-                    if hosts.len() >= MAX_ENTRIES {
-                        hosts.shift_remove_index(0);
-                    }
-                    hosts.insert(site, number.to_owned());
-                }
-                return format!("{protocol}:asn:{number}");
-            }
-            if asn.is_empty()
-                && let Some(n) = lock(&self.hosts).get(&site)
-            {
-                return format!("{protocol}:asn:{n}");
-            }
-        }
-        format!("{protocol}:site:{site}")
-    }
-}
-// Sample the existing byte counters. No per-packet locks or timer per flow.
-struct Rates {
-    record: std::sync::Weak<ConnRecord>,
-    at: SystemTime,
-    counters: [u64; 2],
-    peak: [f64; 2],
-}
-impl Rates {
-    fn sample(&mut self, record: &ConnRecord, now: SystemTime) {
-        let dt = now
-            .duration_since(self.at)
-            .unwrap_or_default()
-            .as_secs_f64();
-        if dt < 0.1 {
-            return;
-        }
-        for (i, n) in [&record.upload, &record.download].iter().enumerate() {
-            let total = n.load(Ordering::Relaxed);
-            self.peak[i] =
-                self.peak[i].max(total.saturating_sub(self.counters[i]) as f64 / dt / 1024.);
-            self.counters[i] = total;
-        }
-        self.at = now;
-    }
-}
-
 enum Event {
-    Opened(std::sync::Weak<ConnRecord>),
-    Closed(Arc<ConnRecord>),
-    Failed {
-        group: Arc<str>,
-        node: Arc<str>,
-        site: String,
-        elapsed: Duration,
-    },
+    Probe(Box<ProbeResult>),
+    Refresh(Arc<str>, String, bool),
+    Backfill(Arc<str>, String),
+    Opened(Arc<ConnRecord>),
+    Closed(Arc<ConnRecord>, Measured),
+    Failed(Arc<str>, Arc<str>, Box<Sample>),
 }
-
 pub(crate) struct Learning {
     policies: HashMap<Arc<str>, Policy>,
+    state: Arc<State>,
     geo: OnceLock<Geo>,
     sender: mpsc::Sender<Event>,
     receiver: Mutex<Option<mpsc::Receiver<Event>>>,
+    #[cfg(test)]
+    fixed_time: OnceLock<u64>,
+    active: AtomicBool,
+    pub(crate) any_asn: bool,
+    dropped: AtomicU64,
     limit: u64,
     auto: bool,
     interval: Duration,
     url: String,
 }
+fn flow_target(flow: &FlowMeta, host: Option<&str>) -> Sample {
+    let context = flow.inbound.smart_destination.as_deref();
+    let ip = context.map_or_else(|| flow.dst.ip(), |c| c.ip);
+    let raw = context
+        .map(|c| c.host.as_ref())
+        .filter(|v| !v.is_empty())
+        .or(host)
+        .or_else(|| flow.dst.domain())
+        .unwrap_or("");
+    let ip = ip.map(|v| v.to_string()).unwrap_or_default();
+    Sample {
+        rule_count: context.map_or(0, |ctx| ctx.rule_count),
+        asn_ip: context.and_then(|ctx| ctx.asn_ip),
+        host: target::wildcard(raw, &ip),
+        raw_host: raw.into(),
+        ip,
+        udp: flow.network == Network::Udp,
+        port: flow.dst.port(),
+        rule: context
+            .map(|c| target::rule(&c.rule, &c.payload))
+            .unwrap_or_default(),
+        ..Default::default()
+    }
+}
 impl Learning {
-    pub fn new(profile: &Profile) -> Option<Arc<Self>> {
+    pub fn new(profile: &Profile, home: &HomeDir) -> Option<Arc<Self>> {
         let policies: HashMap<Arc<str>, Policy> = profile
             .groups
             .iter()
-            .filter(|g| {
-                g.kind == GroupKind::Smart && (g.use_lightgbm || g.collect_data || g.prefer_asn)
-            })
+            .filter(|g| g.kind == GroupKind::Smart)
             .map(|g| {
                 (
                     Arc::from(g.name.as_str()),
                     Policy {
                         model: g.use_lightgbm,
-                        prefer_asn: g.prefer_asn,
-                        sample_rate: if g.collect_data { g.sample_ppm } else { 0 },
-                        weights: Mutex::default(),
-                        hosts: Mutex::default(),
+                        prefer: g.prefer_asn,
+                        rate: if g.collect_data {
+                            f64::from_bits(g.sample_rate_bits)
+                        } else {
+                            0.
+                        },
+                        max: if g.max_failed_times == 0 {
+                            5
+                        } else {
+                            g.max_failed_times
+                        },
+                        tolerance: g.tolerance,
+                        priority: Priority::compile(&g.policy_priority),
+                        test_host: OnceLock::new(),
                     },
                 )
             })
@@ -136,10 +204,16 @@ impl Learning {
         let (sender, receiver) = mpsc::channel(1024);
         let url = profile.general.lgbm_url.trim();
         Some(Arc::new(Self {
+            state: State::open(profile, home, now()),
+            any_asn: policies.values().any(|p| p.prefer),
             policies,
             geo: OnceLock::new(),
             sender,
             receiver: Mutex::new(Some(receiver)),
+            #[cfg(test)]
+            fixed_time: OnceLock::new(),
+            active: AtomicBool::new(false),
+            dropped: AtomicU64::new(0),
             limit: profile.smart_collector_bytes,
             auto: profile.general.lgbm_auto_update,
             interval: Duration::from_secs(
@@ -152,6 +226,24 @@ impl Learning {
             },
         }))
     }
+    fn time(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(at) = self.fixed_time.get() {
+            return *at;
+        }
+        now()
+    }
+    pub fn set_test_url(&self, name: &str, url: &str) {
+        if let Some(p) = self.policies.get(name)
+            && let Ok(uri) = url.parse::<http::Uri>()
+            && let Some(host) = uri.host()
+        {
+            let _ = p.test_host.set(host.to_owned());
+        }
+    }
+    pub fn prefer_asn(&self, group: &str) -> bool {
+        self.geo.get().is_some() && self.policies.get(group).is_some_and(|p| p.prefer)
+    }
     pub fn set_geo(&self, geo: Geo) {
         let _ = self.geo.set(geo);
     }
@@ -160,62 +252,235 @@ impl Learning {
             .map(|(ip, g)| g(ip))
             .unwrap_or_default()
     }
+    fn enqueue(&self, event: Event) {
+        if self.sender.try_send(event).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     pub fn opened(&self, r: &Arc<ConnRecord>) {
-        let _ = self.sender.try_send(Event::Opened(Arc::downgrade(r)));
+        self.enqueue(Event::Opened(r.clone()));
     }
-    pub fn closed(&self, r: &Arc<ConnRecord>) {
-        if r.chains
-            .iter()
-            .skip(1)
-            .any(|name| self.policies.contains_key(name))
-        {
-            let _ = self.sender.try_send(Event::Closed(r.clone()));
-        }
+    pub fn closed(&self, r: &Arc<ConnRecord>, m: Measured) {
+        self.enqueue(Event::Closed(r.clone(), m));
     }
-    pub fn failed(&self, group: &Arc<str>, node: &Arc<str>, site: Option<&str>, elapsed: Duration) {
-        if self.policies.contains_key(group) {
-            let _ = self.sender.try_send(Event::Failed {
-                group: group.clone(),
-                node: node.clone(),
-                site: site.unwrap_or_default().into(),
-                elapsed,
-            });
-        }
+    pub fn failed(&self, group: &Arc<str>, node: &Arc<str>, flow: &FlowMeta, elapsed: Duration) {
+        let mut s = flow_target(flow, None);
+        s.failed = true;
+        s.connect_ms = elapsed.as_millis() as u64;
+        self.enqueue(Event::Failed(group.clone(), node.clone(), Box::new(s)));
     }
-    pub fn adjust(
+    pub fn route_info(
         &self,
-        name: &str,
+        group: &str,
+        member: &str,
         flow: &FlowMeta,
         host: Option<&str>,
-        view: &mut super::CandidateView<'_>,
-    ) {
-        let Some(policy) = self.policies.get(name) else {
-            return;
-        };
-        if !(policy.model || policy.prefer_asn) {
-            return;
-        }
-        let asn = if policy.prefer_asn {
-            self.lookup(flow.dst.ip()).0
+        forget: bool,
+    ) -> Option<(bool, Option<Duration>)> {
+        let policy = self.policies.get(group)?;
+        let s = flow_target(flow, host);
+        let asn = if policy.prefer {
+            self.lookup(s.asn_ip.or_else(|| s.ip.parse().ok())).0
         } else {
             String::new()
         };
-        let key = policy.target(
-            destination_key(&flow.dst, host),
-            &asn,
-            flow.network == Network::Udp,
-            false,
-        );
-        let weights = lock(&policy.weights);
-        let Some(scores) = weights.get(&key) else {
+        let mut r = lock(self.state.groups.get(group)?);
+        let key = r
+            .links
+            .resolve(policy.prefer, &asn, &s.rule, &s.host, &s, false);
+        let pin = r.lookup(&key, s.udp, self.time()).0;
+        if forget {
+            r.unpin(&key, s.udp);
+        }
+        let budget = r
+            .targets
+            .get(&key)
+            .and_then(|m| m.get(member))
+            .filter(|h| h.connect_ms > 0)
+            .map(|h| Duration::from_millis(ranking::timeout_ms(h.connect_ms)));
+        Some((pin.is_some(), budget))
+    }
+    pub fn adjust(
+        &self,
+        group: &crate::group::Group,
+        flow: &FlowMeta,
+        host: Option<&str>,
+        view: &mut super::CandidateView<'_>,
+        out: Option<&Outbounds>,
+    ) {
+        // Before background startup keep the synchronous group preview free of
+        // history, DNS lookups and extra health reads.
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let name = group.name();
+        let Some(p) = self.policies.get(name) else {
             return;
         };
-        view.reweight(scores);
+        let Some(data) = self.state.groups.get(name) else {
+            return;
+        };
+        let s = flow_target(flow, host);
+        if s.host.is_empty() && s.rule.is_empty() {
+            return;
+        }
+        let asn = if p.prefer {
+            self.lookup(s.asn_ip.or_else(|| s.ip.parse().ok())).0
+        } else {
+            String::new()
+        };
+        let at = self.time();
+        let mut entries: Vec<_> = view
+            .members()
+            .nodes()
+            .iter()
+            .enumerate()
+            .map(|(i, n)| Entry {
+                name: n.name().clone(),
+                weight: 0.,
+                last: 0,
+                factor: view.members().factor(i),
+                delay: n.health().last_delay_for(group.url()),
+                live: n.health().alive_for(group.url()),
+                udp: !s.udp || out.is_none_or(|o| o.udp_of(n)),
+                excluded: false,
+                deferred: false,
+                blocked: false,
+            })
+            .collect();
+        let mut records = lock(data);
+        let key = records
+            .links
+            .resolve(p.prefer, &asn, &s.rule, &s.host, &s, false);
+        let (mut pin, expired) = records.lookup(&key, s.udp, at);
+        if expired {
+            records.request_refresh(&key, s.udp, || {
+                self.sender
+                    .try_send(Event::Refresh(name.clone(), key.clone(), s.udp))
+                    .is_ok()
+            });
+        }
+        if s.udp
+            && pin
+                .as_deref()
+                .and_then(|n| n.first())
+                .is_some_and(|n| entries.iter().any(|e| e.name == *n && !e.udp))
+        {
+            pin = None;
+        }
+        let known = records.targets.contains_key(&key);
+        let limit = (entries.len() / 3).max(2);
+        let blocked = records.blocked(&s.host, s.udp, limit, at);
+        if let Some(w) = records.sites.get_mut(&s.host)
+            && !w.host.is_empty()
+            && at.saturating_sub(w.backfill) >= 2
+        {
+            w.backfill = at;
+            self.enqueue(Event::Backfill(name.clone(), s.host.clone()));
+        }
+        let scopes = [(&s.host, s.udp), (&key, false), (&key, s.udp)]
+            .map(|(k, u)| super::store::Records::scope(k, u));
+        for e in &mut entries {
+            e.blocked = records
+                .stability
+                .get(&e.name)
+                .is_some_and(|(_, until)| *until > at);
+            e.excluded = !blocked
+                && scopes.iter().any(|k| {
+                    records
+                        .hosts
+                        .get(k)
+                        .and_then(|m| m.get(&e.name))
+                        .is_some_and(|f| f.until > at)
+                });
+            let super::store::Records { sites, exits, .. } = &mut *records;
+            if let Some(w) = sites.get_mut(&s.host) {
+                e.deferred = w.defer(&e.name, exits.get(&e.name), p.prefer, at);
+            }
+        }
+        if let Some(nodes) = records.targets.get(&key) {
+            for e in &mut entries {
+                if let Some(h) = nodes
+                    .get(&e.name)
+                    .filter(|h| at.saturating_sub(h.last) <= super::store::WEEK)
+                {
+                    e.last = h.last;
+                    e.weight = h.protocol_weight(s.udp);
+                }
+            }
+        }
+        if let Some(pre) = records
+            .prefetch
+            .get(&super::store::Records::scope(&key, s.udp))
+        {
+            for e in &mut entries {
+                e.weight = pre.get(&e.name).copied().unwrap_or(0.);
+                e.last = at;
+            }
+        }
+        drop(records);
+        if !s.udp
+            && !known
+            && pin.is_none()
+            && p.priority.is_empty()
+            && entries
+                .iter()
+                .all(|e| e.weight == 0. && !e.excluded && !e.deferred && !e.blocked)
+            && (flow.inbound.smart_destination.is_none()
+                || entries
+                    .iter()
+                    .enumerate()
+                    .any(|(i, e)| !e.live && view.base_score(i).is_some()))
+        {
+            return;
+        }
+        let mut order = ranking::order(&entries, at, s.udp, p.tolerance, pin.as_deref());
+        if order.len() < 10 && pin.is_none() && entries.iter().any(|e| e.deferred) {
+            let mut candidates: Vec<_> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.deferred && e.live && e.udp)
+                .map(|(i, _)| i)
+                .collect();
+            super::stable::stable(&mut candidates, |i, j| {
+                let Some((a, b)) = entries.get(i).zip(entries.get(j)) else {
+                    return false;
+                };
+                if a.factor != b.factor {
+                    a.factor > b.factor
+                } else if a.delay.abs_diff(b.delay) <= p.tolerance {
+                    i < j
+                } else {
+                    a.delay < b.delay
+                }
+            });
+            let mut r = lock(data);
+            let super::store::Records { sites, exits, .. } = &mut *r;
+            if let Some(w) = sites.get_mut(&s.host) {
+                for i in candidates {
+                    if let Some(e) = entries.get(i)
+                        && w.fallback(&e.name, exits.get(&e.name), p.prefer, at)
+                    {
+                        order.push(i);
+                        break;
+                    }
+                }
+            }
+        }
+        if !order.is_empty() {
+            view.order = Some(order);
+        }
     }
-    pub fn start(self: &Arc<Self>, shared: &Shared, stop: CancellationToken) {
+    pub fn start(
+        self: &Arc<Self>,
+        shared: &Shared,
+        stop: CancellationToken,
+        out: std::sync::Weak<Outbounds>,
+    ) {
         let Some(rx) = lock(&self.receiver).take() else {
             return;
         };
+        self.active.store(true, Ordering::Release);
         let this = self.clone();
         let home = shared.home.clone();
         let model = Arc::new(arc_swap::ArcSwapOption::empty());
@@ -229,18 +494,19 @@ impl Learning {
                 .tasks
                 .spawn(task.watch_model(home, fetcher, slot, stop));
         }
+        let probes = Some(Jobs::new(shared, self, stop.clone()));
         let worker = Worker {
             learning: this,
+            csv: Collector::shared(&home),
             home,
-            history: IndexMap::new(),
-            rates: HashMap::new(),
-            csv: None,
-            bytes: 0,
             model,
+            probes,
+            out,
+            changes: 0,
+            selections: shared.selections.clone(),
         };
-        shared.tasks.spawn(worker.run(rx, stop));
+        shared.tasks.spawn_to_end(worker.run(rx, stop));
     }
-
     async fn watch_model(
         self: Arc<Self>,
         home: Arc<HomeDir>,
@@ -248,36 +514,28 @@ impl Learning {
         slot: Arc<arc_swap::ArcSwapOption<Model>>,
         stop: CancellationToken,
     ) {
+        static DOWNLOADING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let mut checked = None;
         let mut modified = None;
         let mut last_attempt = None;
         while !stop.is_cancelled() {
             let file = home.clone();
-            if let Ok(Some((time, loaded))) = tokio::task::spawn_blocking(move || {
-                let time = file
-                    .open_read(MODEL)
-                    .ok()?
-                    .metadata()
-                    .ok()?
-                    .modified()
-                    .ok()?;
-                if Some(time) == modified {
-                    return None;
-                }
-                let data = file.read_bounded(MODEL, LIMIT).ok()?;
-                Some((time, Model::parse(&data)))
-            })
-            .await
+            if let Ok(Some(local)) =
+                tokio::task::spawn_blocking(move || read_changed_model(&file, checked)).await
             {
-                if let Some(loaded) = loaded {
-                    modified = Some(time);
-                    slot.store(Some(Arc::new(loaded)));
-                } else {
+                checked = Some(local.stamp);
+                if !local.valid && local.stamp.is_some() {
                     tracing::warn!("Invalid Smart model, keeping previous weights");
+                }
+                modified = local.stamp.filter(|_| local.valid);
+                if let Some(loaded) = local.loaded {
+                    slot.store(Some(Arc::new(loaded)));
                 }
             }
             let due = modified
                 .is_none_or(|t| self.auto && t.elapsed().unwrap_or_default() >= self.interval);
             if due
+                && let Ok(_guard) = DOWNLOADING.try_lock()
                 && last_attempt
                     .is_none_or(|t: std::time::Instant| t.elapsed() >= Duration::from_secs(300))
             {
@@ -298,24 +556,13 @@ impl Learning {
                     let file = home.clone();
                     let halt = stop.clone();
                     if let Ok(Some((loaded, time))) = tokio::task::spawn_blocking(move || {
-                        let loaded = Model::parse(&data)?;
-                        if halt.is_cancelled() {
-                            return None;
-                        }
-                        file.write_private(MODEL, &data).ok()?;
-                        let time = file
-                            .open_read(MODEL)
-                            .ok()?
-                            .metadata()
-                            .ok()?
-                            .modified()
-                            .ok()?;
-                        Some((loaded, time))
+                        install_model(&file, &data, checked.flatten(), &halt)
                     })
                     .await
                     {
                         slot.store(Some(Arc::new(loaded)));
                         modified = Some(time);
+                        checked = Some(Some(time));
                     } else {
                         tracing::warn!("Smart model failed validation or could not be saved");
                     }
@@ -331,378 +578,929 @@ impl Learning {
     }
 }
 
+type ProbeResult = (exits::Subject, exits::Kind, exits::Answer);
+struct Jobs {
+    tasks: concord_common::Tasks,
+    stop: CancellationToken,
+    fetcher: Arc<dyn concord_download::Fetcher>,
+    geo: Option<Geo>,
+    sender: mpsc::Sender<Event>,
+    responses: Arc<tokio::sync::Semaphore>,
+    traces: Arc<tokio::sync::Semaphore>,
+    bucket: super::response::Bucket,
+}
+impl Jobs {
+    fn new(shared: &Shared, learning: &Learning, stop: CancellationToken) -> Self {
+        Self {
+            tasks: shared.tasks.clone(),
+            stop,
+            fetcher: shared.fetcher.clone(),
+            geo: learning.geo.get().cloned(),
+            sender: learning.sender.clone(),
+            responses: Arc::new(tokio::sync::Semaphore::new(4)),
+            traces: Arc::new(tokio::sync::Semaphore::new(2)),
+            bucket: Default::default(),
+        }
+    }
+    fn launch(&mut self, subject: &exits::Subject, kind: exits::Kind) -> bool {
+        let status = matches!(kind, exits::Kind::Status);
+        if !matches!(kind, exits::Kind::Node) && !exits::probe_host(&subject.host) {
+            return false;
+        }
+        let pool = if status {
+            &self.responses
+        } else {
+            &self.traces
+        };
+        let Ok(permit) = pool.clone().try_acquire_owned() else {
+            return false;
+        };
+        if status
+            && !self.bucket.take(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64,
+            )
+        {
+            return false;
+        }
+        let subject = subject.clone();
+        let stop = self.stop.clone();
+        let sender = self.sender.clone();
+        let geo = self.geo.clone();
+        let fetcher = self.fetcher.clone();
+        self.tasks.spawn(async move {
+            let _permit = permit;
+            let request = exits::probe(&subject, kind, fetcher, geo);
+            let answer = tokio::select! {
+                _ = stop.cancelled() => return,
+                result = tokio::time::timeout(Duration::from_secs(8), request) => match result {
+                    Ok(answer) => answer,
+                    Err(_) if status => exits::Answer::Verdict(super::response::error(
+                        &concord_download::FetchError::new(
+                            concord_download::FetchErrorKind::Timeout, "deadline".to_owned(),
+                        ),
+                    )),
+                    Err(_) => exits::Answer::Miss(false),
+                }
+            };
+            let _ = sender
+                .send(Event::Probe(Box::new((subject, kind, answer))))
+                .await;
+        });
+        true
+    }
+}
 struct Worker {
     learning: Arc<Learning>,
     home: Arc<HomeDir>,
-    rates: HashMap<u64, Rates>,
-    history: IndexMap<(Arc<str>, String, Arc<str>), History>,
-    csv: Option<std::fs::File>,
-    bytes: u64,
+    csv: Arc<Mutex<Collector>>,
     model: Arc<arc_swap::ArcSwapOption<Model>>,
+    probes: Option<Jobs>,
+    out: std::sync::Weak<Outbounds>,
+    changes: usize,
+    selections: Arc<crate::selection::SelectionStore>,
 }
 impl Worker {
-    async fn run(mut self, mut rx: mpsc::Receiver<Event>, stop: CancellationToken) {
-        let mut batch = Vec::new();
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = stop.cancelled() => break,
-                _ = tick.tick(), if !self.rates.is_empty() => {
-                    let now=SystemTime::now();
-                    self.rates.retain(|_,rates|{
-                        let Some(record)=rates.record.upgrade() else{return false;};
-                        rates.sample(&record,now);
-                        true
-                    });
-                    continue;
-                }
-                n = rx.recv_many(&mut batch,64) => if n == 0 {break},
+    fn answer(&mut self, (sub, kind, answer): ProbeResult) {
+        use super::{response::Action, store::Records};
+        let exits::Subject {
+            group: g,
+            node,
+            site,
+            target: key,
+            host,
+            prefer,
+        } = &sub;
+        let Some(group) = self.out.upgrade().and_then(|o| o.group(g)) else {
+            return;
+        };
+        let members = group.members();
+        let Some(m) = self.learning.state.groups.get(g) else {
+            return;
+        };
+        let _guard = lock(&self.learning.state.update);
+        let mut r = lock(m);
+        let at = self.learning.time();
+        let limit = (members.nodes().len() / 3).max(2);
+        if let exits::Answer::Verdict(v) = answer {
+            r.throttle.finish(site, node, v, at);
+            if v.action == Action::Ignore
+                || members.find(node).is_none()
+                || self.selections.get(g).is_some()
+                || r.blocked(site, false, limit, at)
+                || r.throttle.backoff(host, node, v, at)
+            {
+                return;
             }
-            let Ok(next) = tokio::task::spawn_blocking(move || {
-                for ev in batch.drain(..) {
-                    self.handle(ev);
+            let scope = Records::scope(site, false);
+            if v.action == Action::Reachable {
+                if let Some(map) = r.answer_hosts.get_mut(site) {
+                    map.remove(node);
                 }
-                (self, batch)
-            })
-            .await
-            else {
-                break;
-            };
-            (self, batch) = next;
+                if let Some(map) = r.hosts.get_mut(&scope) {
+                    map.remove(node);
+                }
+            } else if r.hosts.len() < 4096 || r.hosts.contains_key(&scope) {
+                r.hosts
+                    .entry(scope)
+                    .or_default()
+                    .entry(node.clone())
+                    .or_default()
+                    .record(
+                        2,
+                        at,
+                        false,
+                        1,
+                        (v.ttl
+                            + Duration::from_nanos(u64::from(
+                                SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .subsec_nanos(),
+                            )))
+                        .as_secs(),
+                    );
+                r.answer_hosts
+                    .entry(site.clone())
+                    .or_default()
+                    .insert(node.clone(), host.clone());
+                if r.status(key, key, node, false, at) {
+                    r.drop_pins(key);
+                }
+            }
+            self.changes += 1;
+            if r.sites.len() >= 4096 && !r.sites.contains_key(site) {
+                return;
+            }
+            let fallback = r.exits.get(node).cloned();
+            let capacity = r.sites.values().map(|w| w.labels.len()).sum::<usize>() < 4096;
+            let w = r.sites.entry(site.clone()).or_default();
+            w.updated = at;
+            if v.regional() || v.control {
+                w.host = host.clone();
+                let missing = w.label(node, None).is_none();
+                if w.due(node, at)
+                    && (capacity || w.labels.contains_key(node))
+                    && self
+                        .probes
+                        .as_mut()
+                        .is_some_and(|j| j.launch(&sub, exits::Kind::Trace))
+                {
+                    w.begin_trace(node, at);
+                    if missing {
+                        w.held.insert(node.clone(), (v.control, at));
+                        return;
+                    }
+                }
+                if missing
+                    && fallback
+                        .as_ref()
+                        .is_none_or(|l| l.region.is_empty() && l.asn.is_empty())
+                {
+                    if w.held.len() < 4096 {
+                        w.held.insert(node.clone(), (v.control, at));
+                    }
+                    return;
+                }
+                if w.apply(node, fallback.as_ref(), v.control, *prefer, at) {
+                    r.drop_pins(site);
+                }
+            } else if v.action == Action::Reachable
+                && let Some(label) = w.label(node, fallback.as_ref()).cloned()
+            {
+                w.clear(&label, *prefer);
+            }
+            return;
+        }
+        if members.find(node).is_none() {
+            return;
+        }
+        if matches!(kind, exits::Kind::Node) {
+            if let exits::Answer::Label(l) = answer {
+                r.exits.insert(node.clone(), l);
+            } else if let Some(l) = r.exits.get_mut(node) {
+                l.tried = at;
+            }
+            self.changes += 1;
+        } else if let Some(w) = r.sites.get_mut(site) {
+            w.complete(node, answer, at);
+        }
+        let fallback = r.exits.get(node).cloned();
+        let mut reset = Vec::new();
+        for (name, w) in &mut r.sites {
+            if let Some(&(control, time)) = w.held.get(node)
+                && w.label(node, fallback.as_ref()).is_some()
+                && !w.tracing(node)
+            {
+                w.held.remove(node);
+                if at.saturating_sub(time) <= 600
+                    && w.apply(node, fallback.as_ref(), control, *prefer, at)
+                {
+                    reset.push(name.clone());
+                }
+            }
+        }
+        for site in reset {
+            r.drop_pins(&site);
         }
     }
-    fn handle(&mut self, event: Event) {
-        match event {
-            Event::Opened(record) => {
-                if self.rates.len() < MAX_ENTRIES
-                    && let Some(r) = record.upgrade()
-                {
-                    self.rates.insert(
-                        r.seq,
-                        Rates {
-                            record,
-                            at: r.start,
-                            counters: [0; 2],
-                            peak: [0.; 2],
-                        },
-                    );
-                }
+    fn maintenance(&mut self, minute: u64) {
+        let Some(out) = self.out.upgrade() else {
+            return;
+        };
+        let at = self.learning.time();
+        for (name, mutex) in &self.learning.state.groups {
+            let Some(group) = out.group(name) else {
+                continue;
+            };
+            let members = group.members();
+            let mut r = lock(mutex);
+            if at >= r.next_cleanup {
+                r.clean(at);
             }
-            Event::Failed {
-                group,
-                node,
-                site,
-                elapsed,
-            } => {
-                let s = Sample {
-                    host: site.clone(),
-                    failed: true,
-                    connect_ms: elapsed.as_secs_f64() * 1000.,
-                    ..Sample::default()
-                };
-                self.observe(group, node, site, &s);
+            if minute % 15 == 5 {
+                r.prefetch(at, |node| members.find(node).is_some());
+                self.changes += 1;
             }
-            Event::Closed(r) => {
-                let peak = self
-                    .rates
-                    .remove(&r.seq)
-                    .map(|mut rates| {
-                        rates.sample(
-                            &r,
-                            r.end().map(|end| end.at).unwrap_or_else(SystemTime::now),
-                        );
-                        rates.peak
-                    })
-                    .unwrap_or_default();
-                if r.end().is_some_and(|e| e.reason == EndReason::Core) {
-                    return;
-                }
-                let meta = &r.meta;
-                let (asn, country) = self.learning.lookup(meta.dst_ip);
-                let remote = meta.remote_destination.parse().ok().or_else(|| {
-                    meta.remote_destination
-                        .parse::<std::net::SocketAddr>()
-                        .ok()
-                        .map(|v| v.ip())
-                });
-                let (exit_asn, exit_country) = self.learning.lookup(remote);
-                let time = |step| {
-                    r.timing
-                        .get(step)
-                        .unwrap_or_default()
-                        .saturating_sub(r.timing.get(ConnStep::DialStart).unwrap_or_default())
-                };
-                let down = r.download.load(Ordering::Relaxed);
-                let up = r.upload.load(Ordering::Relaxed);
-                if up == 0 && down == 0 {
-                    return;
-                }
-                let host = if meta.sniff_host.is_empty() {
-                    meta.host.as_str()
-                } else {
-                    meta.sniff_host.as_str()
-                };
-                let ip = meta.dst_ip.map(|v| v.to_string()).unwrap_or_default();
-                let addr = Address::new(if host.is_empty() { &ip } else { host }, meta.dst_port);
-                let site = destination_key(&addr, None);
-                let s = Sample {
-                    peak,
-                    host: host.to_owned(),
-                    ip,
-                    port: meta.dst_port,
-                    udp: meta.network == Network::Udp,
-                    asn: if meta.dst_asn.is_empty() {
-                        asn
-                    } else {
-                        meta.dst_asn.clone()
-                    },
-                    country: meta
-                        .dst_geoip
-                        .as_ref()
-                        .and_then(|v| v.first())
-                        .cloned()
-                        .unwrap_or(country),
-                    exit_country,
-                    exit_asn,
-                    connect_ms: f64::from(time(ConnStep::Connected)) / 1000.,
-                    latency_ms: f64::from(time(ConnStep::DialEnd)) / 1000.,
-                    failed: down == 0
-                        && r.end().is_some_and(|e| {
-                            matches!(
-                                e.reason,
-                                EndReason::Timeout
-                                    | EndReason::Error
-                                    | EndReason::Reset
-                                    | EndReason::Failed
-                            )
-                        }),
-                    minutes: r
-                        .end()
-                        .map(|e| e.at)
-                        .unwrap_or_else(SystemTime::now)
-                        .duration_since(r.start)
-                        .unwrap_or_default()
-                        .as_secs_f64()
-                        / 60.,
-                    upload: up as f64 / 1048576.,
-                    download: down as f64 / 1048576.,
-                };
-                for pair in r.chains.windows(2) {
-                    if let [node, group] = pair {
-                        self.observe(group.clone(), node.clone(), site.clone(), &s);
+            if minute % 30 == 15
+                && let Some(jobs) = self.probes.as_mut()
+            {
+                for (site, map) in &r.answer_hosts {
+                    let Some(status) = r.hosts.get(&super::store::Records::scope(site, false))
+                    else {
+                        continue;
+                    };
+                    for (node, host) in map {
+                        if status
+                            .get(node)
+                            .is_some_and(|h| h.code == 2 && h.until > at && h.until - at <= 72000)
+                            && members.find(node).is_some()
+                            && !r.throttle.held(host, at)
+                            && rand::random::<bool>()
+                        {
+                            jobs.launch(
+                                &exits::Subject {
+                                    group: name.clone(),
+                                    node: node.clone(),
+                                    host: host.clone(),
+                                    site: site.clone(),
+                                    target: site.clone(),
+                                    prefer: self.learning.prefer_asn(name),
+                                },
+                                exits::Kind::Status,
+                            );
+                        }
                     }
                 }
             }
-        }
-    }
-    fn observe(&mut self, group: Arc<str>, node: Arc<str>, site: String, s: &Sample) {
-        let Some(policy) = self.learning.policies.get(&group) else {
-            return;
-        };
-        let key = policy.target(site, &s.asn, s.udp, !s.failed);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let id = (group.clone(), key.clone(), node.clone());
-        let mut stats = self.history.shift_remove(&id).unwrap_or_default();
-        let features = stats.observe(s, now.as_secs());
-        let predicted = if policy.model && stats.success + stats.failure >= 2 {
-            self.model.load().as_ref().and_then(|m| m.predict(features))
-        } else {
-            None
-        };
-        let traditional = (stats.success + 1) as f64 / (stats.success + stats.failure + 1) as f64;
-        let score = predicted.unwrap_or(traditional);
-        if predicted.is_some() || policy.prefer_asn {
-            let weight = stats.weight.map_or(score, |prev| 0.7 * prev + 0.3 * score);
-            stats.weight = Some(weight);
-            lock(&policy.weights)
-                .entry(key)
-                .or_default()
-                .insert(node.clone(), weight);
-        }
-        self.history.insert(id, stats);
-        if self.history.len() > MAX_ENTRIES
-            && let Some(((g, k, n), _)) = self.history.shift_remove_index(0)
-            && let Some(p) = self.learning.policies.get(&g)
-        {
-            let mut map = lock(&p.weights);
-            if let Some(scores) = map.get_mut(&k) {
-                scores.remove(&n);
-                if scores.is_empty() {
-                    map.shift_remove(&k);
+            if minute % 10 == 5 && r.flood.1 < 50 {
+                r.stability.retain(|n, _| members.find(n).is_some());
+                for n in members.nodes() {
+                    if !n.health().alive_for(group.url()) {
+                        continue;
+                    }
+                    let delays = n.health().smart_delays(group.url());
+                    if delays.is_empty() {
+                        continue;
+                    }
+                    let (anomaly, unstable, _, grade) = ranking::mad(&delays);
+                    let (previous, until) = r.stability.entry(n.name().clone()).or_default();
+                    if anomaly
+                        || unstable
+                        || (*previous > 0 && grade > *previous)
+                        || (*previous <= 2 && grade > 2)
+                    {
+                        *until = at + 720;
+                    }
+                    if grade > 0 {
+                        *previous = grade;
+                    }
+                    self.changes += 1;
                 }
             }
         }
-        if policy.sample_rate > 0 && rand::random_range(0..1_000_000u32) < policy.sample_rate {
-            let row = sample_row(
-                &features,
-                &group,
-                &node,
-                s,
-                score,
-                predicted.is_some(),
-                now.as_secs(),
-            );
-            if let Err(e) = self.write(&row) {
+    }
+
+    async fn run(mut self, mut rx: mpsc::Receiver<Event>, stop: CancellationToken) {
+        let mut batch = Vec::with_capacity(64);
+        let mut tick = tokio::time::interval(Duration::from_secs(300));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        let mut minute = 0;
+        let mut threshold = 50;
+        let mut next_save = std::time::Instant::now();
+        let mut memory = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(300),
+        );
+        memory.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            let mut finish = false;
+            let mut flush = false;
+            let mut adjust = false;
+            tokio::select! {
+                _ = stop.cancelled() => {
+                    rx.close();
+                    finish = true;
+                    while let Ok(event) = rx.try_recv() { batch.push(event); }
+                }
+                _ = tick.tick() => flush = true, _=memory.tick()=>adjust=true,
+                n = rx.recv_many(&mut batch, 64) => if n == 0 { finish = true },
+            }
+            let result = tokio::task::spawn_blocking(move || {
+                for event in batch.drain(..) {
+                    self.handle(event);
+                }
+                if flush {
+                    minute += 5;
+                    self.maintenance(minute);
+                }
+                if adjust {
+                    let pressure = concord_platform::smart_memory_pressure();
+                    for data in self.learning.state.groups.values() {
+                        threshold = lock(data).adjust(pressure);
+                    }
+                }
+                if finish
+                    || flush
+                    || (self.changes >= threshold && std::time::Instant::now() >= next_save)
+                {
+                    // Bound full-snapshot rewrites on busy relays, including repeated I/O failures.
+                    next_save = std::time::Instant::now() + Duration::from_secs(30);
+                    if self.changes > 0 {
+                        match self.learning.state.save(&self.home) {
+                            Ok(()) => self.changes = 0,
+                            Err(e) => {
+                                self.changes = 1;
+                                tracing::warn!(error=%e,"Smart checkpoint failed");
+                            }
+                        }
+                    }
+                    if let Err(e) = lock(&self.csv).flush() {
+                        tracing::warn!(error=%e,"Smart collector flush failed");
+                    }
+                    let dropped = self.learning.dropped.swap(0, Ordering::Relaxed);
+                    if dropped > 0 {
+                        tracing::warn!(dropped, "Smart feedback queue full");
+                    }
+                }
+                (self, batch, threshold, next_save)
+            })
+            .await;
+            let Ok(next) = result else { break };
+            if finish {
+                break;
+            }
+            (self, batch, threshold, next_save) = next;
+        }
+    }
+    fn handle(&mut self, event: Event) {
+        let (r, metrics) = match event {
+            Event::Refresh(name, key, udp) => {
+                if let Some(m) = self.learning.state.groups.get(&name) {
+                    let members = self
+                        .out
+                        .upgrade()
+                        .and_then(|o| o.group(&name))
+                        .map(|g| g.members());
+                    lock(m).refresh(key, udp, self.learning.time(), |node| {
+                        members.as_ref().is_some_and(|m| m.find(node).is_some())
+                    });
+                }
+                return;
+            }
+            Event::Probe(answer) => return self.answer(*answer),
+            Event::Backfill(name, site) => {
+                if let Some(group) = self.out.upgrade().and_then(|o| o.group(&name))
+                    && let Some(m) = self.learning.state.groups.get(&name)
+                    && let Some(jobs) = self.probes.as_mut()
+                {
+                    let mut r = lock(m);
+                    let at = self.learning.time();
+                    let mut remaining = 4096usize
+                        .saturating_sub(r.sites.values().map(|s| s.labels.len()).sum::<usize>());
+                    let super::store::Records {
+                        sites,
+                        exits,
+                        throttle,
+                        ..
+                    } = &mut *r;
+                    if let Some(w) = sites.get_mut(&site)
+                        && !throttle.held(&w.host, at)
+                    {
+                        let prefer = self.learning.prefer_asn(&name);
+                        let members = group.members();
+                        if members
+                            .nodes()
+                            .iter()
+                            .any(|n| w.suspect(n.name(), exits.get(n.name()), prefer, at))
+                        {
+                            for n in members.nodes() {
+                                if remaining == 0 {
+                                    break;
+                                }
+                                if w.due(n.name(), at) {
+                                    let sub = exits::Subject {
+                                        host: w.host.clone(),
+                                        group: name.clone(),
+                                        node: n.name().clone(),
+                                        site: site.clone(),
+                                        target: site.clone(),
+                                        prefer,
+                                    };
+                                    if !jobs.launch(&sub, exits::Kind::Trace) {
+                                        break;
+                                    }
+                                    w.begin_trace(n.name(), at);
+                                    remaining -= 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            Event::Opened(r) => (r, None),
+            Event::Closed(r, m) => (r, Some(m)),
+            Event::Failed(g, n, s) => return self.observe(&g, &n, *s, false),
+        };
+        if r.end().is_some_and(|e| e.reason == EndReason::Core) {
+            return;
+        }
+        let meta = &r.meta;
+        let raw = if meta.sniff_host.is_empty() {
+            meta.host.as_str()
+        } else {
+            meta.sniff_host.as_str()
+        };
+        let ip = meta.dst_ip.map(|ip| ip.to_string()).unwrap_or_default();
+        let context = meta.inbound.smart_destination.as_deref();
+        let mut s = Sample {
+            rule_count: context.map_or(0, |ctx| ctx.rule_count),
+            asn_ip: context.and_then(|ctx| ctx.asn_ip),
+            inner: meta.inbound.kind == concord_common::InboundKind::Inner,
+            raw_host: raw.into(),
+            host: target::wildcard(raw, &ip),
+            ip,
+            port: meta.dst_port,
+            udp: meta.network == Network::Udp,
+            rule: target::rule(&r.rule, &r.rule_payload),
+            asn: meta.dst_asn.clone(),
+            country: meta
+                .dst_geoip
+                .as_ref()
+                .and_then(|v| v.first())
+                .cloned()
+                .unwrap_or_default(),
+            raw_geo: meta
+                .dst_geoip
+                .as_ref()
+                .map(|v| v.join(","))
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        if let Some(m) = metrics {
+            s.peak = m.peak;
+            s.latency_ms = m.latency;
+            if !s.udp
+                && let Some((sent, retrans)) = m.window
+                && sent > 0
+            {
+                s.window = m.window;
+                s.loss = (retrans as f64 / sent as f64).min(1.);
+            }
+            if let (Some(a), Some(b)) = (
+                r.timing.get(ConnStep::DialStart),
+                r.timing.get(ConnStep::DialEnd),
+            ) {
+                s.connect_ms = u64::from(b.saturating_sub(a) / 1000);
+            }
+            if let Some(ms) = m.dial_ms {
+                s.connect_ms = ms;
+            }
+            s.minutes = r
+                .end()
+                .map(|e| e.at)
+                .unwrap_or_else(SystemTime::now)
+                .duration_since(r.start)
+                .unwrap_or_default()
+                .as_millis() as f64
+                / 60000.;
+            s.upload = r.upload.load(Ordering::Relaxed) as f64 / 1048576.;
+            s.download = r.download.load(Ordering::Relaxed) as f64 / 1048576.;
+            s.failed = r.end().is_some_and(|e| {
+                matches!(
+                    e.reason,
+                    EndReason::Timeout | EndReason::Reset | EndReason::Error | EndReason::Failed
+                )
+            });
+        }
+        for pair in r.chains.windows(2) {
+            if let [node, group] = pair
+                && self.learning.policies.contains_key(group)
+            {
+                self.record(group, node, s.clone(), metrics.is_none(), Some(&r));
+            }
+        }
+    }
+    fn observe(&mut self, g: &Arc<str>, node: &Arc<str>, s: Sample, opened: bool) {
+        self.record(g, node, s, opened, None)
+    }
+    fn record(
+        &mut self,
+        g: &Arc<str>,
+        node: &Arc<str>,
+        mut s: Sample,
+        opened: bool,
+        record: Option<&Arc<ConnRecord>>,
+    ) {
+        let Some(p) = self.learning.policies.get(g) else {
+            return;
+        };
+        if matches!(&**node, "REJECT" | "PASS" | "REJECT-DROP" | "COMPATIBLE")
+            || p.test_host
+                .get()
+                .is_some_and(|test| test.eq_ignore_ascii_case(&s.raw_host))
+        {
+            return;
+        }
+        let Some(data) = self.learning.state.groups.get(g) else {
+            return;
+        };
+        if s.asn.is_empty() || s.country.is_empty() {
+            let (asn, country) = self.learning.lookup(s.asn_ip.or_else(|| s.ip.parse().ok()));
+            if s.asn.is_empty() && p.prefer {
+                s.asn = asn;
+            }
+            if s.country.is_empty() {
+                s.country = country;
+            }
+        }
+        if s.asn == "unknown" {
+            s.asn.clear();
+        }
+        let at = self.learning.time();
+        let update = lock(&self.learning.state.update);
+        let mut records = lock(data);
+        let key = records
+            .links
+            .resolve(p.prefer, &s.asn, &s.rule, &s.host, &s, true);
+        if key.is_empty() {
+            return;
+        }
+        if opened {
+            if let Some(previous) = records
+                .lookup(&key, s.udp, at)
+                .0
+                .and_then(|v| v.first().cloned())
+                && previous != *node
+                && (records.status(&s.host, &key, &previous, s.udp, at)
+                    || records.sites.get(&s.host).is_some_and(|w| {
+                        w.suspect(&previous, records.exits.get(&previous), p.prefer, at)
+                    }))
+            {
+                return;
+            }
+            // Only new dials follow an automatic exit change. A late success or a
+            // low score on a sibling must not cancel a healthy in-flight TCP/UDP relay.
+            records.pin_open(key, s.udp, node, at, record.map_or(0, |r| r.seq));
+            return;
+        }
+        if s.failed {
+            let (last, n) = records.flood;
+            let count = if at.saturating_sub(last) > 2 {
+                1
+            } else {
+                n.saturating_add(1)
+            };
+            records.flood = (at, count);
+            if count >= 50 {
+                return;
+            }
+        } else {
+            records.flood = (0, 0);
+            if p.prefer {
+                records.links.success(&key, &s.asn);
+            }
+        }
+        let sub = exits::Subject {
+            group: g.clone(),
+            node: node.clone(),
+            site: s.host.clone(),
+            target: key.clone(),
+            host: s.raw_host.clone(),
+            prefer: p.prefer,
+        };
+        if records.exits.len() < 4096 || records.exits.contains_key(node) {
+            let label = records.exits.entry(node.clone()).or_default();
+            if label.due(at)
+                && self
+                    .probes
+                    .as_mut()
+                    .is_some_and(|p| p.launch(&sub, exits::Kind::Node))
+            {
+                label.tried = at;
+            }
+            s.exit_country = label.region.clone();
+            if p.prefer {
+                s.exit_asn = label.asn.clone();
+            }
+        }
+
+        if let Some(label) = records.sites.get(&s.host).and_then(|w| w.label(node, None)) {
+            s.exit_country = label.region.clone();
+            if p.prefer {
+                s.exit_asn = label.asn.clone();
+            }
+        }
+        let mut h = records
+            .targets
+            .get(&key)
+            .and_then(|n| n.get(node))
+            .filter(|h| at.saturating_sub(h.last) <= super::store::WEEK)
+            .cloned()
+            .unwrap_or_default();
+        drop(records);
+        h.observe(&s);
+        let factor = crate::priority::normalize_factor(p.priority.factor(node));
+        let model = self.model.load();
+        let model = if p.model { model.as_deref() } else { None };
+        let collect = p.rate > 0. && (p.rate == 1. || rand::random::<f64>() <= p.rate);
+        let features = (collect || model.is_some()).then(|| h.features(&s, at));
+        let (score, used) = ranking::score(&h, &s, at, factor, model, features.as_ref());
+        let members = self
+            .out
+            .upgrade()
+            .and_then(|o| o.group(g))
+            .map(|group| group.members());
+        let manual = self
+            .selections
+            .get(g)
+            .is_some_and(|pin| members.as_ref().is_some_and(|m| m.find(&pin).is_some()));
+        let limit = members.as_ref().map_or(2, |m| (m.nodes().len() / 3).max(2));
+        let mut records = lock(data);
+        let host_blocked = records.blocked(&s.host, s.udp, limit, at);
+        let excluded = records.status(&s.host, &key, node, s.udp, at);
+        let suspected = records
+            .sites
+            .get(&s.host)
+            .is_some_and(|w| w.suspect(node, records.exits.get(node), p.prefer, at));
+        // Exclusions are scoped to the site and rule in Records::hosts.
+        let mut code = if manual || host_blocked {
+            0
+        } else {
+            ranking::quality(&s, &h, score)
+        };
+        if excluded && code >= 5 {
+            code = 0;
+        }
+        let mut probe_stalled = false;
+        if matches!(code, 0 | 5)
+            && !manual
+            && !host_blocked
+            && !excluded
+            && !s.inner
+            && (s.eligible() || suspected)
+        {
+            code = 0;
+            if !records.throttle.held(&s.raw_host, at) {
+                if records.throttle.allow(&s.host, node, at) {
+                    if self
+                        .probes
+                        .as_mut()
+                        .is_some_and(|j| j.launch(&sub, exits::Kind::Status))
+                    {
+                        records.throttle.pending(&s.host, node, at);
+                    }
+                } else if s.eligible() && records.throttle.stalled(&s.host, node, at) {
+                    code = 6;
+                    probe_stalled = true;
+                }
+            }
+        }
+        let blocked = records.mark_failure(super::store::FailureEvent {
+            site: &s.host,
+            target: &key,
+            node,
+            code,
+            udp: s.udp,
+            now: at,
+            max: p.max,
+            limit,
+        });
+        h.last = at;
+        let [tcp, udp] = &mut h.weights;
+        let weight = if s.udp { udp } else { tcp };
+        *weight = ranking::ema(*weight, score);
+        if probe_stalled && records.status(&key, &key, node, false, at) {
+            records.drop_pins(&key);
+        } else if blocked || code == 4 {
+            records.unpin(&key, s.udp);
+        }
+        records.store_history(key, node.clone(), h, at);
+        drop(records);
+        drop(update);
+        self.changes += 1;
+        if collect && let Some(f) = features {
+            let mut w = score / factor;
+            if blocked || (!probe_stalled && matches!(code, 4..=6)) {
+                if w >= super::weight::ALLOWED {
+                    w *= 0.1;
+                } else if w == 0. {
+                    w = rand::random::<f64>() * super::weight::ALLOWED;
+                }
+            }
+            let line = collector::row(&f, g, node, &s, w, used, at);
+            let mut csv = lock(&self.csv);
+            if let Err(e) = csv.append(&self.home, self.learning.limit, at, &line) {
+                *csv = Collector::default();
                 tracing::warn!(error=%e,"Smart sample write failed");
             }
         }
     }
-    fn write(&mut self, row: &str) -> io::Result<()> {
-        if self.csv.is_none() || !self.home.is_regular_file(CSV)? {
-            let header = format!(
-                "{},group_name,node_name,asn_raw,host_raw,ip_raw,port_raw,geoip_raw,weight,weight_source,timestamp\n",
-                FEATURES.replace(' ', ",")
-            );
-            let old = match self.home.open_read(CSV) {
-                Ok(f) => Some(f),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e),
-            };
-            let size = if let Some(f) = &old {
-                f.metadata()?.len()
-            } else {
-                0
-            };
-            self.bytes = if size == 0 { header.len() as u64 } else { size };
-            if self.bytes + row.len() as u64 > self.learning.limit {
-                return Ok(());
-            }
-            let mut handle = None;
-            self.home.write_private_with(CSV, |file| {
-                if let Some(mut f) = old
-                    && size > 0
-                {
-                    io::copy(&mut f, file)?;
-                } else {
-                    file.write_all(header.as_bytes())?;
-                }
-                handle = Some(file.try_clone()?);
-                Ok(())
-            })?;
-            self.csv = handle;
-        }
-        if self.bytes.saturating_add(row.len() as u64) > self.learning.limit {
-            return Ok(());
-        }
-        if let Some(file) = &mut self.csv {
-            file.write_all(row.as_bytes())?;
-            self.bytes += row.len() as u64;
-        }
-        Ok(())
-    }
-}
-fn sample_row(
-    features: &Features,
-    group: &str,
-    node: &str,
-    s: &Sample,
-    score: f64,
-    model: bool,
-    now: u64,
-) -> String {
-    use std::fmt::Write as _;
-    let mut line = String::new();
-    for x in features {
-        let _ = write!(line, "{x:.6},");
-    }
-    for field in [
-        group,
-        node,
-        &s.asn,
-        &s.host,
-        &s.ip,
-        &s.port.to_string(),
-        &s.country,
-    ] {
-        let _ = write!(line, "\"{}\",", field.replace('"', "\"\""));
-    }
-    let source = if model { "LightGBM" } else { "Traditional" };
-    let timestamp = time::OffsetDateTime::from_unix_timestamp(now as i64)
-        .ok()
-        .and_then(|t| {
-            t.format(&time::format_description::well_known::Rfc3339)
-                .ok()
-        })
-        .unwrap_or_default();
-    let _ = writeln!(line, "{score:.6},{source},{timestamp}");
-    line
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::smart::tests::{base, cands, names, state};
     use crate::tests::Rig;
-    use concord_config::{LoadOptions, load_str};
-
-    fn create(options: &str) -> Option<Arc<Learning>> {
-        let cfg = load_str(
-            &format!("proxy-groups: [{{name: my, type: smart, proxies: [DIRECT], {options}}}]"),
-            &LoadOptions::default(),
-        )
-        .unwrap();
-        Learning::new(&cfg)
-    }
-
+    pub const CONFIG: &str = "proxies:
+  - {name: a, type: direct}
+  - {name: b, type: direct}
+proxy-groups:
+  - {name: s, type: smart, proxies: [a,b], url: 'https://probe.test', uselightgbm: true}
+  - {name: outer, type: select, proxies: [s]}";
     #[test]
-    fn disabled_groups_have_no_worker() {
-        assert!(create("uselightgbm: false, collectdata: false").is_none());
-    }
-
-    #[test]
-    fn scores_are_target_specific_and_do_not_bypass_pins() {
-        let learning =
-            create("uselightgbm: true, collectdata: true, sample-rate: 1, prefer-asn: true")
-                .unwrap();
+    fn only_commit_valid_current_non_cancelled_downloads() {
         let dir = tempfile::tempdir().unwrap();
-        let model=Model::parse(b"tree\nversion=v4\nnum_class=1\nobjective=regression\nfeature_names=success\ntree_sizes=1\nTree=0\nnum_leaves=2\nsplit_feature=0\nthreshold=1\ndecision_type=2\nleft_child=-1\nright_child=-2\nleaf_value=1 3\nend of trees\n").unwrap();
-        let mut worker = Worker {
-            learning: learning.clone(),
-            home: Arc::new(HomeDir::new(dir.path())),
-            history: IndexMap::new(),
-            rates: HashMap::new(),
-            csv: None,
-            bytes: 0,
-            model: Arc::new(arc_swap::ArcSwapOption::from(Some(Arc::new(model)))),
-        };
-        let sample = Sample {
-            asn: "AS64512 Demo".into(),
-            host: "example.org".into(),
+        let home = HomeDir::new(dir.path());
+        let stop = CancellationToken::new();
+        let data = super::super::model::TEST_TREE.as_bytes();
+        let (_, time) = install_model(&home, data, None, &stop).unwrap();
+        let replacement = super::super::model::TEST_TREE.replace("1 2 3", "4 5 6");
+        assert!(install_model(&home, b"incomplete", Some(time), &stop).is_none());
+        assert!(install_model(&home, replacement.as_bytes(), None, &stop).is_none());
+        assert_eq!(home.read_bounded(MODEL, LIMIT).unwrap(), data);
+        let (loaded, time) =
+            install_model(&home, replacement.as_bytes(), Some(time), &stop).unwrap();
+        assert_eq!(loaded.predict([0.; 32]), Some(4.));
+        stop.cancel();
+        assert!(install_model(&home, data, Some(time), &stop).is_none());
+        assert_eq!(
+            home.read_bounded(MODEL, LIMIT).unwrap(),
+            replacement.as_bytes()
+        );
+        assert_eq!(
+            home.read_bounded(LAST_GOOD, LIMIT).unwrap(),
+            replacement.as_bytes()
+        );
+    }
+    #[test]
+    fn missing_or_invalid_primary_survives_restart_and_can_be_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = HomeDir::new(dir.path());
+        let stop = CancellationToken::new();
+        let data = super::super::model::TEST_TREE.as_bytes();
+        let (_, stamp) = install_model(&home, data, None, &stop).unwrap();
+        assert!(read_changed_model(&home, Some(Some(stamp))).is_none());
+        std::fs::remove_file(dir.path().join(MODEL)).unwrap();
+        let removed = read_changed_model(&home, Some(Some(stamp))).unwrap();
+        assert!(removed.stamp.is_none() && removed.loaded.is_none());
+        assert!(read_changed_model(&home, Some(None)).is_none());
+        for invalid in [false, true] {
+            if invalid {
+                home.write_private(MODEL, b"incomplete").unwrap();
+            }
+            let local = read_changed_model(&home, None).unwrap();
+            assert!(!local.valid);
+            assert_eq!(local.loaded.unwrap().predict([0.; 32]), Some(1.));
+            install_model(&home, data, local.stamp, &stop).unwrap();
+        }
+    }
+    pub struct Routed {
+        rig: Rig,
+        worker: Worker,
+    }
+    impl Routed {
+        pub fn new(model: Option<Arc<Model>>) -> Self {
+            let rig = Rig::new(CONFIG);
+            let group = rig.out.group("s").unwrap();
+            let shared = group.shared();
+            let learning = shared.learning.get().unwrap().clone();
+            // Start the same generation as Engine, with a fake fetcher and no network.
+            rig.out
+                .start_background(CancellationToken::new(), CancellationToken::new());
+            let worker = Worker {
+                learning,
+                home: shared.home.clone(),
+                csv: Collector::shared(&shared.home),
+                model: Arc::new(arc_swap::ArcSwapOption::from(model)),
+                probes: None,
+                out: Arc::downgrade(&rig.out),
+                changes: 0,
+                selections: shared.selections.clone(),
+            };
+            Self { rig, worker }
+        }
+        pub fn freeze(&self, at: u64) {
+            assert_eq!(*self.worker.learning.fixed_time.get_or_init(|| at), at);
+        }
+        pub fn observe(&mut self, node: &str, s: Sample, open: bool) {
+            self.worker.observe(&"s".into(), &node.into(), s, open);
+        }
+        pub fn leaf(&self, host: &str) -> String {
+            self.rig.leaf_at("outer", host)
+        }
+    }
+    #[test]
+    fn learned_target_respects_manual_selection_and_new_winner() {
+        let mut routed = Routed::new(None);
+        let s = Sample {
+            raw_host: "test.org".into(),
+            host: "*.test.org".into(),
             port: 443,
-            download: 1.,
-            minutes: 1.,
             ..Default::default()
         };
-        for _ in 0..2 {
-            worker.observe("my".into(), "b".into(), "example.org".into(), &sample);
+        routed.observe("b", s.clone(), true);
+        assert_eq!(routed.leaf("test.org"), "b");
+        routed.rig.store.set("s", "a");
+        assert_eq!(routed.leaf("test.org"), "a");
+        routed.rig.store.remove("s");
+        assert_eq!(routed.leaf("test.org"), "b");
+        routed.observe("a", s, true);
+        assert_eq!(routed.leaf("test.org"), "a");
+    }
+    #[tokio::test]
+    async fn status_and_target_exit_drive_the_next_pick() {
+        let mut r = Routed::new(None);
+        let group = r.rig.out.group("s").unwrap();
+        let host = "api.example.org";
+        let site = "*.example.org";
+        r.rig
+            .fetcher
+            .serve_with("https://api.example.org/robots.txt", 403, &[], "");
+        r.rig.fetcher.serve_with(
+            "https://api.example.org/cdn-cgi/trace",
+            200,
+            &[],
+            "ip=192.0.2.2\nloc=DE",
+        );
+        r.rig.fetcher.serve_with(
+            "https://www.cloudflare.com/cdn-cgi/trace",
+            200,
+            &[],
+            "ip=192.0.2.1\nloc=JP",
+        );
+        let (tx, mut rx) = mpsc::channel(6);
+        let mut jobs = Jobs::new(group.shared(), &r.worker.learning, CancellationToken::new());
+        jobs.sender = tx;
+        r.worker.probes = Some(jobs);
+        let sample = Sample {
+            raw_host: host.into(),
+            host: site.into(),
+            port: 443,
+            ..Default::default()
+        };
+        r.observe("a", sample.clone(), true);
+        assert_eq!(r.leaf(host), "a");
+        r.observe("a", sample, false);
+        for _ in 0..3 {
+            let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            r.worker.handle(ev);
         }
-        let candidates = cands(&names(&["a", "b"]), &[40, 60]);
-        let mut view = candidates.view();
-        learning.adjust("my", &Rig::flow("example.com"), None, &mut view);
-        assert_eq!(view.base_score(1), Some(60.));
-        learning.adjust("my", &Rig::flow("example.org"), None, &mut view);
-        let state = state();
-        assert_eq!(state.pick(base(), None, &view, None, false).0, 1);
-        assert_eq!(state.pick(base(), None, &view, Some("a"), false).0, 0);
-        let policy = &learning.policies["my"];
-        assert_eq!(
-            policy.target("site".into(), "AS13335 Cloudflare", false, true),
-            "tcp:site:site"
+        assert_eq!(r.leaf(host), "b");
+        {
+            let data = lock(r.worker.learning.state.groups.get("s").unwrap());
+            let trace = data.sites.get(site).unwrap();
+            assert_eq!(trace.label("a", data.exits.get("a")).unwrap().region, "de");
+            assert_eq!(data.exits.get("a").unwrap().region, "jp");
+            assert!(data.status(site, site, "a", false, now()));
+            assert!(!data.status("other.test", "other.test", "a", false, now()));
+        }
+        let sub = exits::Subject {
+            group: "s".into(),
+            node: "a".into(),
+            site: site.into(),
+            target: site.into(),
+            host: host.into(),
+            prefer: false,
+        };
+        let verdict = super::super::response::classify(
+            &concord_download::FetchHead {
+                status: 204,
+                headers: vec![],
+            },
+            b"",
+            now(),
         );
-        assert_eq!(
-            policy.target("example.org".into(), "", true, false),
-            "udp:asn:64512"
-        );
-        let csv = std::fs::read_to_string(dir.path().join(CSV)).unwrap();
-        assert_eq!(csv.lines().count(), 3);
-        assert!(csv.lines().all(|r| r.split(',').count() == 42));
-        assert!(csv.contains(",LightGBM,"));
-        assert!(csv.contains(",Traditional,"));
-        worker.bytes = learning.limit;
-        worker.write("too big").unwrap();
-        assert_eq!(std::fs::read_to_string(dir.path().join(CSV)).unwrap(), csv);
+        r.worker
+            .answer((sub, exits::Kind::Status, exits::Answer::Verdict(verdict)));
+        assert_eq!(r.leaf(host), "a");
     }
 }

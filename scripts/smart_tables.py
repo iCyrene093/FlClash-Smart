@@ -18,7 +18,7 @@ def generate(smart):
     def table(name, kind, values):
         if not values:
             raise ValueError(f"Empty upstream table: {name}")
-        return f"pub const {name}: &[{kind}] = &[" + ",".join(values) + "];\n"
+        return f"#[rustfmt::skip]\npub const {name}: &[{kind}] = &[" + ",".join(values) + "];\n"
 
     data = "// Generated from vernesong/mihomo component/smart (GPL-3.0).\n"
     for name, var, pattern in [

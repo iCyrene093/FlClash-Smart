@@ -8,6 +8,10 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/lightgbm"
 for path in lightgbm/lightgbm.go target.go; do
+  if [[ -n "${SMART_SOURCE:-}" ]]; then
+    cp "$SMART_SOURCE/component/smart/$path" "$tmp/$path"
+    continue
+  fi
   curl -fsSL --retry 3 -o "$tmp/$path" \
     "https://raw.githubusercontent.com/vernesong/mihomo/$SMART_COMMIT/component/smart/$path"
 done

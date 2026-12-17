@@ -5,6 +5,10 @@ import re
 import subprocess
 
 CLIENT = "concord-net/FlClash"
+# Reviewed Go reference, distinct from the moving tag used for category tables.
+SMART_BASELINE = "1348c4d2dee81f6941443b3d8b8a78a602b3d89c"
+# Bump for a local Rust port release, even when the upstream tags have not moved.
+PORT_REVISION = 2
 
 
 def api(path):
@@ -38,7 +42,7 @@ def smart_commit():
 
 
 def plan(releases, upstream, commit, force):
-    marker = f"<!-- smart: {upstream} {commit} -->"
+    marker = f"<!-- smart: {upstream} {commit} concord-{PORT_REVISION} -->"
     # Only versions of this client release participate in the revision count.
     pattern = re.compile(re.escape(upstream) + r"(?:\.([1-9]\d*))?")
     versions = {
@@ -56,6 +60,7 @@ def plan(releases, upstream, commit, force):
         "target_tag": f"{upstream}.{revision}" if revision else upstream,
         "upstream_tag": upstream,
         "smart_commit": commit,
+        "smart_baseline": SMART_BASELINE,
         "marker": marker,
     }
 
@@ -85,12 +90,7 @@ def reusable_artifacts(run_id, upstream, commit, tag, downloads=None):
     names = [item["name"] for item in artifacts if not item["expired"] and item["name"].startswith("artifact-")]
     suffix = f"-{tag}-{upstream}-{commit}"
     if not names or not all(name.endswith(suffix) for name in names):
-        # First Concord build, before pins were included in the archive names.
-        if (repo, run["head_sha"], tag, upstream, commit) != (
-            "iCyrene093/FlClash-Smart", "9529417e97177a18903a5dafafbfabfb9c3ea649",
-            "v0.9.6", "v0.9.6", "1348c4d2dee81f6941443b3d8b8a78a602b3d89c",
-        ):
-            raise ValueError("The requested run has different upstream sources")
+        raise ValueError("The requested run has different upstream sources")
     # Capture exactly the completed uploads now, even if other jobs finish later.
     if downloads is not None:
         for name in names:

@@ -3,8 +3,17 @@
 use super::{model::Features, tables};
 use std::net::IpAddr;
 
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Sample {
+    pub inner: bool,
+    pub asn_ip: Option<std::net::IpAddr>,
+    pub rule_count: usize,
+    pub loss: f64,
+    pub window: Option<(u64, u64)>,
+    pub raw_host: String,
+    pub raw_geo: String,
+    pub rule: String,
     pub peak: [f64; 2],
     pub host: String,
     pub ip: String,
@@ -16,23 +25,31 @@ pub struct Sample {
     pub upload: f64,
     pub download: f64,
     pub minutes: f64,
-    pub connect_ms: f64,
-    pub latency_ms: f64,
+    pub connect_ms: u64,
+    pub latency_ms: u64,
     pub exit_country: String,
     pub exit_asn: String,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct History {
     pub success: u64,
     pub failure: u64,
     pub last: u64,
-    upload: f64,
-    download: f64,
-    minutes: f64,
-    up_max: f64,
-    down_max: f64,
-    pub weight: Option<f64>,
+    pub connect_ms: u64,
+    pub latency_ms: u64,
+    pub upload: f64,
+    pub download: f64,
+    pub minutes: f64,
+    pub up_max: f64,
+    pub down_max: f64,
+    pub sent: u64,
+    pub retrans: u64,
+    pub ema: f64,
+    #[serde(skip)]
+    pub loss_total: f64,
+    pub weights: [f64; 2],
 }
 fn hash(s: &str, buckets: u32) -> f64 {
     if s.is_empty() {
@@ -45,13 +62,18 @@ fn hash(s: &str, buckets: u32) -> f64 {
             + 1,
     )
 }
-fn country(s: &str) -> u16 {
+fn country(s: &str) -> i64 {
     if s.is_empty() {
         return 0;
     }
     tables::GEO.iter().find(|(key, _)| *key == s).map_or_else(
-        || 1 + s.bytes().fold(0u16, |h, c| (h * 31 + u16::from(c)) % 20),
-        |(_, v)| *v,
+        || {
+            1 + s
+                .chars()
+                .fold(0i64, |h, c| h.wrapping_mul(31).wrapping_add(c as i64))
+                % 20
+        },
+        |(_, v)| i64::from(*v),
     )
 }
 fn asn(s: &str) -> u16 {
@@ -60,10 +82,11 @@ fn asn(s: &str) -> u16 {
         return *v;
     }
     match lower
-        .trim_start_matches("as")
+        .strip_prefix("as")
+        .unwrap_or(&lower)
         .split(|c: char| !c.is_ascii_digit())
         .next()
-        .and_then(|n| n.parse::<u32>().ok())
+        .and_then(|n| n.parse::<u64>().ok())
     {
         None => 0,
         Some(0..=999) => 1,
@@ -105,13 +128,23 @@ fn address(host: &str, ip: &str) -> u16 {
     if let Some((_, v)) = tables::DOMAINS.iter().find(|(key, _)| lower.contains(key)) {
         return *v;
     }
-    match lower.rsplit('.').next() {
+    let Some((stem, tld)) = lower.rsplit_once('.') else {
+        return 0;
+    };
+    let valid = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+    match Some(tld) {
         Some("cn") => 110,
         Some("com") => 111,
         Some("net") => 112,
         Some("org") => 113,
         Some("gov") => 114,
         Some("edu") => 115,
+        _ if !stem.bytes().next_back().is_some_and(valid)
+            || tld.is_empty()
+            || !tld.bytes().all(valid) =>
+        {
+            0
+        }
         _ => match lower.matches('.').count() {
             0 => 0,
             1 => 3,
@@ -145,34 +178,100 @@ fn connection(p: u16, a: u16, c: u16) -> u16 {
         (_, _, 112..=115) => 4,
         (20..=22 | 989 | 990, _, _) => 5,
         (10001..=64999, _, _) | (_, _, 3..=5) => 3,
+        _ if tables::RANGES
+            .iter()
+            .any(|(min, max, _)| (*min..=*max).contains(&p)) =>
+        {
+            3
+        }
         _ => 0,
     }
 }
 impl History {
-    pub fn observe(&mut self, s: &Sample, now: u64) -> Features {
-        let age = if self.last > 0 {
-            now.saturating_sub(self.last)
+    pub(super) fn protocol_weight(&self, udp: bool) -> f64 {
+        let [tcp, datagram] = self.weights;
+        if udp { datagram } else { tcp }
+    }
+    pub fn cumulative(&self) -> f64 {
+        self.loss_total
+    }
+    fn ratio(&self) -> f64 {
+        if self.sent == 0 {
+            0.
         } else {
-            0
-        };
-        self.last = now;
-        if s.failed {
-            self.failure += 1;
-        } else {
-            self.success += 1;
+            (self.retrans as f64 / self.sent as f64).min(1.)
         }
+    }
+    // recordConnectionStats updates counters before inference, last and weights afterwards.
+    pub fn observe(&mut self, s: &Sample) {
+        let count = if s.failed {
+            &mut self.failure
+        } else {
+            &mut self.success
+        };
+        const HALF: u64 = i64::MAX as u64 / 2;
+        *count = if *count >= HALF { HALF / 2 } else { *count + 1 };
+        for (old, new) in [
+            (&mut self.connect_ms, s.connect_ms),
+            (&mut self.latency_ms, s.latency_ms),
+        ] {
+            if new > 0 {
+                *old = if *old > 0 {
+                    ((*old as u128 * 2 + new as u128 * 4) / 6) as u64
+                } else {
+                    new
+                };
+            }
+        }
+        if s.minutes > 0. {
+            self.minutes = if self.minutes > 0. {
+                (self.minutes + s.minutes) / 2.
+            } else {
+                s.minutes
+            };
+        }
+        for (old, new) in [
+            (&mut self.upload, s.upload),
+            (&mut self.download, s.download),
+        ] {
+            *old += new;
+            if *old > 1125899906842624. {
+                *old = 562949953421312.;
+            }
+        }
+        self.up_max = self.up_max.max(s.peak[0]);
+        self.down_max = self.down_max.max(s.peak[1]);
+        if let Some((sent, retrans)) = s.window {
+            for (i, value) in [sent, retrans].into_iter().enumerate() {
+                let old = if i == 0 {
+                    &mut self.sent
+                } else {
+                    &mut self.retrans
+                };
+                if old.saturating_add(value) > HALF {
+                    self.sent /= 2;
+                    self.retrans /= 2;
+                } else {
+                    *old += value;
+                }
+            }
+            self.ema = super::ranking::ema(self.ema, s.loss);
+        }
+        self.loss_total = self.ratio();
+    }
+    pub fn features(&self, s: &Sample, now: u64) -> Features {
+        let age = if self.last == 0 {
+            0.
+        } else {
+            now.saturating_sub(self.last) as f64
+        };
         let (up, down) = (s.upload, s.download);
-        let seconds = (s.minutes * 60.).max(0.001);
-        let ur = s.peak[0].max(up * 1024. / seconds);
-        let dr = s.peak[1].max(down * 1024. / seconds);
-        self.up_max = self.up_max.max(ur);
-        self.down_max = self.down_max.max(dr);
-        self.upload += up;
-        self.download += down;
-        self.minutes += s.minutes;
+        let [ur, dr] = s.peak;
         let a = address(&s.host, &s.ip);
         let p = port(s.port);
-        let ratio = if up > down {
+        let ratio = if up <= 0. || down <= 0. {
+            0.
+        } else if up > down {
             down / up
         } else if down > 0. {
             -up / down
@@ -184,13 +283,11 @@ impl History {
         } else {
             0.
         };
-        // Concord's portable relay exposes failed flows, not TCP retransmission counters.
-        let loss = self.failure as f64 / (self.success + self.failure) as f64;
         [
             self.success as f64,
             self.failure as f64,
-            s.connect_ms.ln_1p(),
-            s.latency_ms.ln_1p(),
+            (self.connect_ms as f64).ln_1p(),
+            (self.latency_ms as f64).ln_1p(),
             up.ln_1p(),
             self.upload.ln_1p(),
             ur.ln_1p(),
@@ -201,13 +298,13 @@ impl History {
             self.down_max.ln_1p(),
             s.minutes.ln_1p(),
             self.minutes.ln_1p(),
-            (age as f64).ln_1p(),
+            age.ln_1p(),
             f64::from(s.udp),
             f64::from(!s.udp),
-            f64::from(s.failed),
-            loss,
+            s.loss,
+            self.cumulative(),
             f64::from(asn(&s.asn)),
-            f64::from(country(&s.country)),
+            country(&s.country) as f64,
             f64::from(a),
             f64::from(p),
             ratio,
@@ -217,8 +314,18 @@ impl History {
             hash(&s.host, 1000),
             hash(&s.ip, 10000),
             hash(&s.country, 200),
-            f64::from(country(&s.exit_country)),
+            country(&s.exit_country.to_uppercase()) as f64,
             hash(&s.exit_asn, 500),
         ]
+    }
+}
+
+impl Sample {
+    pub fn eligible(&self) -> bool {
+        !self.udp
+            && !self.inner
+            && !self.raw_host.is_empty()
+            && self.port == 443
+            && self.download < 0.03
     }
 }

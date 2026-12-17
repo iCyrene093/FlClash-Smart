@@ -1,13 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-git clone --depth 1 --branch "$UPSTREAM_TAG" https://github.com/concord-net/FlClash.git flclash
-cd flclash
-# Use the client's pinned bridge and UI plugin.
-git -c url."https://github.com/".insteadOf=git@github.com: submodule update --init --recursive --depth 1
+# Local review can use an already populated, clean client tree including both submodules.
+if [[ -n "${FLCLASH_SOURCE:-}" ]]; then
+  cd "$FLCLASH_SOURCE"
+  test -f concord/Cargo.toml && test -f plugins/prism_ui/pubspec.yaml || exit 1
+else
+  git clone --depth 1 --branch "$UPSTREAM_TAG" https://github.com/concord-net/FlClash.git flclash
+  cd flclash
+  # Use the client's pinned bridge and UI plugin.
+  git -c url."https://github.com/".insteadOf=git@github.com: submodule update --init --recursive --depth 1
+fi
 python "$GITHUB_WORKSPACE/scripts/patch_source.py" . "$GITHUB_REPOSITORY" "$TARGET_TAG"
 
 bash "$GITHUB_WORKSPACE/scripts/prepare_concord.sh" concord
+
+# Flutter bundles assets/data on every platform. Include the Go sort port's
+# redistribution notice with the app, using the source header verbatim.
+sed -n '/^\/\/ Port of Go/q; s|^// *||p' "$GITHUB_WORKSPACE/concord/smart/stable.rs" > assets/data/Smart-Go-LICENSE.txt
+grep -q 'Copyright 2009 The Go Authors' assets/data/Smart-Go-LICENSE.txt
+grep -q 'OF THIS SOFTWARE' assets/data/Smart-Go-LICENSE.txt
 
 bundle=concord/assets/ca-certificates.crt
 curl -fsSL --retry 3 -o "$bundle" https://curl.se/ca/cacert-2026-09-25.pem
