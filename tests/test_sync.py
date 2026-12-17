@@ -72,3 +72,27 @@ class SyncTests(unittest.TestCase):
                 patch_source.patch_constant_dart(root, "owner/Smart")
             with self.assertRaises(ValueError):
                 patch_source.patch_version(root, "v0.9.2-smart-77af480")
+
+    def test_resume_requires_the_same_sources(self):
+        sha = "b" * 40
+        run = dict(head_repository={"full_name": "a/b"}, head_branch="main",
+                   path=".github/workflows/sync-and-build.yml", status="completed",
+                   event="workflow_dispatch", head_sha="c" * 40)
+        artifacts = {"artifacts": [
+            {"name": f"source-v0.9.6-v0.9.6-{sha}", "expired": False},
+            {"name": "artifact-windows-amd64", "expired": False},
+            {"name": "artifact-linux-arm64", "expired": True},
+        ]}
+        with patch.dict(sync.os.environ, GITHUB_REPOSITORY="a/b", GITHUB_REF_NAME="main", GITHUB_SHA="d" * 40):
+            for version, files, accepted in [
+                ("v0.9.6", [], True),
+                ("v0.9.6.1", [], False),
+                ("v0.9.6", [{"filename": "concord/integration.patch"}], False),
+            ]:
+                with patch.object(sync, "api", side_effect=[run, dict(status="ahead", files=files), artifacts]):
+                    if accepted:
+                        self.assertEqual(sync.reusable_artifacts("123", "v0.9.6", sha, version),
+                                         ["artifact-windows-amd64"])
+                    else:
+                        with self.assertRaises(ValueError):
+                            sync.reusable_artifacts("123", "v0.9.6", sha, version)

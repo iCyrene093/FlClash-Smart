@@ -9,6 +9,10 @@ on:
         description: '是否强制重新构建（即使该版本 Release 已存在）'
         type: boolean
         default: true
+      resume_run:
+        description: '可选，填写同源历史运行 ID，仅补建缺失的产物（平台选择 all）'
+        type: string
+        required: false
       build_target:
         description: '构建目标平台'
         type: choice
@@ -41,6 +45,7 @@ jobs:
     # GitHub only lists draft releases for tokens with push access.
     permissions:
       contents: write
+      actions: read
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.check.outputs.matrix }}
@@ -60,8 +65,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET: ${{ inputs.build_target || 'all' }}
+          RESUME_RUN: ${{ inputs.resume_run }}
           FORCE_BUILD: ${{ inputs.force_build || false }}
         run: python3 scripts/check_upstream.py
+
+      - name: Record source pins
+        if: steps.check.outputs.need_build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-${{ steps.check.outputs.target_tag }}-${{ steps.check.outputs.upstream_tag }}-${{ steps.check.outputs.smart_commit }}
+          path: scripts/check_upstream.py
+          overwrite: true
 
   build:
     needs: check
@@ -197,6 +211,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
@@ -218,6 +233,15 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          path: artifacts/
+          pattern: artifact-*
+
+      - name: Recover matching builds from the selected run
+        if: inputs.resume_run != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ inputs.resume_run }}
           path: artifacts/
           pattern: artifact-*
 

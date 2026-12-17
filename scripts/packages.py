@@ -9,17 +9,18 @@ TARGETS = [
     ("android", "split", "ubuntu-latest"),
     ("windows", "amd64", "windows-2022"),
     ("windows", "arm64", "windows-11-arm"),
-    ("macos", "amd64", "macos-latest"),
-    ("macos", "arm64", "macos-latest"),
+    ("macos", "amd64", "macos-26-intel"),
+    ("macos", "arm64", "macos-26-intel"),
     ("linux", "amd64", "ubuntu-22.04"),
     ("linux", "arm64", "ubuntu-24.04-arm"),
 ]
 
 
-def matrix(target):
-    jobs = [dict(platform=p, arch=a, runner=r) for p, a, r in TARGETS if target in ("all", p)]
+def matrix(target, reuse=()):
+    jobs = [dict(platform=p, arch=a, runner=r)
+            for p, a, r in TARGETS if target in ("all", p) and f"artifact-{p}-{a}" not in reuse]
     if not jobs:
-        raise ValueError(f"Unknown build target {target}")
+        raise ValueError(f"No builds to schedule for target {target}")
     return {"include": jobs}
 
 

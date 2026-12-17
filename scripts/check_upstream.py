@@ -60,6 +60,39 @@ def plan(releases, upstream, commit, force):
     }
 
 
+def reusable_artifacts(run_id, upstream, commit, tag):
+    """Resume only a trusted release build whose source inputs are unchanged."""
+    if not run_id:
+        return []
+    if not re.fullmatch(r"[0-9]+", run_id):
+        raise ValueError("Invalid workflow run ID")
+    repo = os.environ["GITHUB_REPOSITORY"]
+    path = f"{repo}/actions/runs/{run_id}"
+    run = api(path)
+    branch = os.environ["GITHUB_REF_NAME"]
+    if (run["head_repository"]["full_name"] != repo or run["head_branch"] != branch
+            or run["path"] != ".github/workflows/sync-and-build.yml"
+            or run["event"] not in ("workflow_dispatch", "schedule")
+            or run["status"] != "completed"):
+        raise ValueError("Resume requires a completed release run on the same branch")
+    changed = api(f"{repo}/compare/{run['head_sha']}...{os.environ['GITHUB_SHA']}")
+    if changed["status"] not in ("identical", "ahead") or any(
+            item["filename"].startswith(("concord/", "scripts/")) and
+            item["filename"] not in ("scripts/packages.py", "scripts/check_upstream.py")
+            for item in changed["files"]):
+        raise ValueError("Smart sources changed since the selected build")
+    artifacts = api(f"{path}/artifacts?per_page=100")["artifacts"]
+    names = [item["name"] for item in artifacts if not item["expired"]]
+    if f"source-{tag}-{upstream}-{commit}" not in names:
+        # The first Concord run predates the source marker artifact.
+        if (repo, run["head_sha"], tag, upstream, commit) != (
+            "iCyrene093/FlClash-Smart", "9529417e97177a18903a5dafafbfabfb9c3ea649",
+            "v0.9.6", "v0.9.6", "1348c4d2dee81f6941443b3d8b8a78a602b3d89c",
+        ):
+            raise ValueError("The requested run has different upstream sources")
+    return [name for name in names if name.startswith("artifact-")]
+
+
 if __name__ == "__main__":
     from packages import matrix
 
@@ -67,7 +100,12 @@ if __name__ == "__main__":
     commit = smart_commit()
     releases = api(f"{os.environ['GITHUB_REPOSITORY']}/releases?per_page=100")
     outputs = plan(releases, upstream, commit, os.getenv("FORCE_BUILD") == "true")
-    outputs["matrix"] = json.dumps(matrix(os.getenv("TARGET", "all")))
+    target = os.getenv("TARGET", "all")
+    resume = os.getenv("RESUME_RUN", "")
+    if resume and target != "all":
+        raise ValueError("Resume only applies to all-platform releases")
+    reuse = reusable_artifacts(resume, upstream, commit, outputs["target_tag"])
+    outputs["matrix"] = json.dumps(matrix(target, reuse))
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         for key, value in outputs.items():
             line = f"{key}={str(value).lower() if isinstance(value, bool) else value}"

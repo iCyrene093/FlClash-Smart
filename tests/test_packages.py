@@ -11,6 +11,8 @@ class PackageTests(unittest.TestCase):
     def test_platforms_and_architectures(self):
         self.assertEqual(len(matrix("all")["include"]), 7)
         self.assertEqual(len(matrix("windows")["include"]), 2)
+        self.assertEqual(matrix("windows", ["artifact-windows-arm64"])["include"][0]["arch"], "amd64")
+        self.assertEqual(len(matrix("all", ["artifact-windows-arm64", "artifact-linux-arm64"])["include"]), 5)
         self.assertEqual(len(expected("0.9.6")), 15)
         self.assertIn("FlClash-0.9.6.1-linux-arm64.AppImage", expected("0.9.6.1"))
 
