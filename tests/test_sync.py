@@ -79,8 +79,7 @@ class SyncTests(unittest.TestCase):
                    path=".github/workflows/sync-and-build.yml", status="completed",
                    event="workflow_dispatch", head_sha="c" * 40)
         artifacts = {"artifacts": [
-            {"name": f"source-v0.9.6-v0.9.6-{sha}", "expired": False},
-            {"name": "artifact-windows-amd64", "expired": False},
+            {"name": f"artifact-windows-amd64-v0.9.6-v0.9.6-{sha}", "expired": False},
             {"name": "artifact-linux-arm64", "expired": True},
         ]}
         with patch.dict(sync.os.environ, GITHUB_REPOSITORY="a/b", GITHUB_REF_NAME="main", GITHUB_SHA="d" * 40):

@@ -82,15 +82,16 @@ def reusable_artifacts(run_id, upstream, commit, tag):
             for item in changed["files"]):
         raise ValueError("Smart sources changed since the selected build")
     artifacts = api(f"{path}/artifacts?per_page=100")["artifacts"]
-    names = [item["name"] for item in artifacts if not item["expired"]]
-    if f"source-{tag}-{upstream}-{commit}" not in names:
-        # The first Concord run predates the source marker artifact.
+    names = [item["name"] for item in artifacts if not item["expired"] and item["name"].startswith("artifact-")]
+    suffix = f"-{tag}-{upstream}-{commit}"
+    if not names or not all(name.endswith(suffix) for name in names):
+        # First Concord build, before pins were included in the archive names.
         if (repo, run["head_sha"], tag, upstream, commit) != (
             "iCyrene093/FlClash-Smart", "9529417e97177a18903a5dafafbfabfb9c3ea649",
             "v0.9.6", "v0.9.6", "1348c4d2dee81f6941443b3d8b8a78a602b3d89c",
         ):
             raise ValueError("The requested run has different upstream sources")
-    return [name for name in names if name.startswith("artifact-")]
+    return [name.removesuffix(suffix) for name in names]
 
 
 if __name__ == "__main__":

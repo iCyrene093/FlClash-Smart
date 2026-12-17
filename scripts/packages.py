@@ -69,7 +69,6 @@ def merge(version, target, sources, output):
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     sums = "".join(f"{entries[k]['sha256']}  {k}\n" for k in sorted(entries))
     (output / checksums).write_text(sums)
-    (output / "SHA256SUMS.txt").write_text(sums)
     return allowed == entries.keys()
 
 

@@ -66,7 +66,7 @@ proxy-groups:
 
 1. 默认分支的 GitHub Actions 每天 UTC 00:00（北京时间 08:00）检查一次 FlClash 稳定版和 [vernesong/mihomo 的 Prerelease-Alpha](https://github.com/vernesong/mihomo/releases/tag/Prerelease-Alpha) 所指的提交。任一变化都会触发构建。
 2. 构建使用客户端锁定的 Concord 子模块，应用 [集成补丁](concord/integration.patch) 和 [Smart 的 Rust 实现](concord/smart)。构建时从固定的 Smart 提交提取 ASN、域名、端口和地区分类表。Go 侧新增算法需要单独移植。
-3. 发布前核对 15 个安装包的名称、大小和 SHA-256，生成 `manifest.json`、`FlClash-<版本>-SHA256SUMS` 和 `SHA256SUMS.txt`。新版本产物未齐时保留为草稿。
+3. 发布前核对 15 个安装包的名称、大小和 SHA-256，生成 `manifest.json` 和 `FlClash-<版本>-SHA256SUMS`。新版本产物未齐时保留为草稿。
 4. 手动运行工作流可选择平台或强制重建。补建时选择 `all`，在 `resume_run` 中填入上一次运行 ID，即可复用同一分支、同一版本和相同源码的有效产物。
 
 感谢 [FlClash](https://github.com/concord-net/FlClash)、[Concord](https://github.com/concord-net/concord)、[vernesong/mihomo](https://github.com/vernesong/mihomo) 和 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)。

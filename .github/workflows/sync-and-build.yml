@@ -69,14 +69,6 @@ jobs:
           FORCE_BUILD: ${{ inputs.force_build || false }}
         run: python3 scripts/check_upstream.py
 
-      - name: Record source pins
-        if: steps.check.outputs.need_build == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: source-${{ steps.check.outputs.target_tag }}-${{ steps.check.outputs.upstream_tag }}-${{ steps.check.outputs.smart_commit }}
-          path: scripts/check_upstream.py
-          overwrite: true
-
   build:
     needs: check
     if: needs.check.outputs.need_build == 'true'
@@ -199,8 +191,10 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: artifact-${{ matrix.platform }}-${{ matrix.arch }}
-          path: flclash/dist/
+          name: artifact-${{ matrix.platform }}-${{ matrix.arch }}-${{ env.TARGET_TAG }}-${{ env.UPSTREAM_TAG }}-${{ env.SMART_COMMIT }}
+          path: |
+            flclash/dist/FlClash-*
+            flclash/dist/manifest.json
           if-no-files-found: error
           overwrite: true
           compression-level: 0
@@ -271,7 +265,7 @@ jobs:
 
           Android 提供 arm64、armv7 和 amd64 APK。Windows、macOS 和 Linux 均提供 amd64 和 arm64 安装包。Windows 请使用完整安装包或便携包，内核与配套组件需要一起升级。
 
-          应用内检查更新指向[本仓库](https://github.com/${{ github.repository }}/releases)。下载后可对照 `SHA256SUMS.txt` 核验文件。
+          应用内检查更新指向[本仓库](https://github.com/${{ github.repository }}/releases)。下载后可对照 `FlClash-<版本>-SHA256SUMS` 核验文件。
           EOF
             gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "FlClash Smart $TAG" --notes-file release.md
           fi
