@@ -131,7 +131,7 @@ SMART_BENCH_JITTER=1 cargo test --locked -p concord-engine --test e2e smart_loop
 1. 默认分支的 GitHub Actions 每天 UTC 00:00（北京时间 08:00）检查一次 FlClash 稳定版和 [vernesong/mihomo 的 Prerelease-Alpha](https://github.com/vernesong/mihomo/releases/tag/Prerelease-Alpha) 所指的提交。任一变化都会触发构建。单独发布 Rust 移植更新时递增 [`PORT_REVISION`](scripts/check_upstream.py)，同一客户端版本下依次生成第四段修订号。
 2. 构建使用客户端锁定的 Concord 子模块，应用 [集成补丁](concord/integration.patch) 和 [Smart 的 Rust 实现](concord/smart)。构建时从固定的 Smart 提交提取 ASN、域名、端口和地区分类表。Go 侧新增算法需要单独移植。
 3. 发布前核对 15 个安装包的名称、大小和 SHA-256，生成 `manifest.json` 和 `FlClash-<版本>-SHA256SUMS`。新版本产物未齐时保留为草稿。
-4. 手动运行工作流可选择平台或强制重建。补建时选择 `all`，在 `resume_run` 中填入运行 ID（多个 ID 用逗号分隔），即可复用同一分支、同一版本和相同源码的有效产物。若 Apple Silicon 构建机不可用，可将 `macos_arm_runner` 设为 `macos-26-intel` 交叉构建 arm64。
+4. 手动运行工作流可选择平台或强制重建。补建时选择 `all`，在 `resume_run` 中填入运行 ID（多个 ID 用逗号分隔），即可复用同一分支、同一版本和相同源码的有效产物。macOS 默认使用 Intel 构建机分别构建 x64 和 arm64，避开 Apple Silicon 构建机容量不足的问题。将 `macos_arm_runner` 设为 `macos-15` 可原生构建 arm64。
 
 感谢 [FlClash](https://github.com/concord-net/FlClash)、[Concord](https://github.com/concord-net/concord)、[vernesong/mihomo](https://github.com/vernesong/mihomo) 和 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)。
 

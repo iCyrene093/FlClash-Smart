@@ -14,12 +14,12 @@ on:
         type: string
         required: false
       macos_arm_runner:
-        description: 'macOS arm64 构建机，原生队列不可用时可选 Intel 交叉构建'
+        description: 'macOS arm64 默认使用 Intel 交叉构建，也可选择 Apple Silicon 原生构建'
         type: choice
         options:
-          - macos-15
           - macos-26-intel
-        default: macos-15
+          - macos-15
+        default: macos-26-intel
       build_target:
         description: '构建目标平台'
         type: choice
@@ -169,6 +169,25 @@ jobs:
 
       - name: Prepare FlClash and Concord Smart
         run: bash scripts/prepare_source.sh
+
+      # Concord suppresses Go stderr during packaging. Resolve the target's
+      # modules first so fetch errors are visible and can be retried early.
+      - name: Prepare macOS Tailscale dependencies
+        if: matrix.platform == 'macos'
+        working-directory: flclash/concord/crates/tsnet/go
+        env:
+          GOTOOLCHAIN: local
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: '1'
+        run: |
+          tags=$(tr '\n' ' ' < omit-tags.txt)
+          for delay in 0 10 30; do
+            sleep "$delay"
+            if go list -deps -mod=readonly -tags "$tags" . >/dev/null && go mod verify; then
+              exit 0
+            fi
+          done
+          exit 1
 
       - name: Configure Android signing
         if: matrix.platform == 'android'

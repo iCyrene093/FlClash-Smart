@@ -10,7 +10,7 @@ TARGETS = [
     ("windows", "amd64", "windows-2022"),
     ("windows", "arm64", "windows-11-arm"),
     ("macos", "amd64", "macos-26-intel"),
-    ("macos", "arm64", "macos-15"),
+    ("macos", "arm64", "macos-26-intel"),
     ("linux", "amd64", "ubuntu-22.04"),
     ("linux", "arm64", "ubuntu-24.04-arm"),
 ]
