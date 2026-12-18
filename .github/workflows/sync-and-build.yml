@@ -304,7 +304,7 @@ jobs:
           - Smart 可能通过代理节点探测出口和目标站点。历史可包含域名、IP、规则和节点名。训练 CSV 默认关闭，关闭采集后仍会进行本地学习。
           - Rust 实现采用独立的存储格式。并发竞速、协议和系统计数器差异仍可能影响选路结果。多路复用连接不推算单流重传。
 
-          [配置与隐私说明](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/README.md#启用-smart) · [Smart 算法适配基准](https://github.com/vernesong/mihomo/commit/${{ needs.check.outputs.smart_baseline }}) · [本次分类表来源](https://github.com/vernesong/mihomo/commit/${{ needs.check.outputs.smart_commit }})
+          [配置与隐私说明](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/README.md#smart-配置与隐私) · [Smart 算法适配基准](https://github.com/vernesong/mihomo/commit/${{ needs.check.outputs.smart_baseline }}) · [本次分类表来源](https://github.com/vernesong/mihomo/commit/${{ needs.check.outputs.smart_commit }})
 
           ### 下载与升级
 

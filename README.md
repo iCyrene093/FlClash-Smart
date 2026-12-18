@@ -3,7 +3,7 @@
 [![Sync & Build](https://github.com/iCyrene093/FlClash-Smart/actions/workflows/sync-and-build.yml/badge.svg)](https://github.com/iCyrene093/FlClash-Smart/actions/workflows/sync-and-build.yml)
 [![Latest Release](https://img.shields.io/github/v/release/iCyrene093/FlClash-Smart?label=Release&color=blue)](https://github.com/iCyrene093/FlClash-Smart/releases/latest)
 
-## 启用 Smart
+## 快速开始
 
 **启用 Smart 只需改一行。** 在 `proxy-groups` 下找到正在使用的自动测速组，把 `type: url-test` 改成 `type: smart`。保留原组名、节点列表（`proxies`）或订阅来源（`use`），分流规则也不用改。
 
@@ -15,6 +15,47 @@ uselightgbm: true
 ```
 
 保存并重新加载配置即可。已有 `type: smart` 的组只需把 `uselightgbm` 设为 `true`。不启用模型时，Smart 使用传统评分。两种方式都无需开启训练数据采集。
+
+## 项目简介
+
+FlClash-Smart 在 [FlClash](https://github.com/concord-net/FlClash) 的 [Concord](https://github.com/concord-net/concord) 内核中用 Rust 实现了 **Smart 策略组**。从 **v0.9.6.1** 起，传统评分和 LightGBM 预测会根据连接质量更新节点权重。重启后可继续使用本地学习历史，TCP 和 UDP 独立选路。
+
+[下载最新版本](https://github.com/iCyrene093/FlClash-Smart/releases/latest) · [查看发布记录](https://github.com/iCyrene093/FlClash-Smart/releases) · [查看构建状态](https://github.com/iCyrene093/FlClash-Smart/actions/workflows/sync-and-build.yml)
+
+## 本仓库移植了哪些 Smart 算法
+
+**主要变化是让真实连接的表现影响下一次选路。** 例如，两个节点测速接近，但其中一个访问某站点时首字节慢、经常失败。现在 Smart 可按目标学习这段历史，下一次重排候选时把它纳入评分。即使关闭 LightGBM，也会使用移植的传统评分。自动选择时，历史高分不能让不健康的节点优先。当所有节点都未通过探测时，内核按兜底顺序尝试连接。
+
+算法参考 [vernesong/mihomo Smart 的 Go 实现](https://github.com/vernesong/mihomo/tree/1348c4d2dee81f6941443b3d8b8a78a602b3d89c/component/smart) 和 [策略组的选路代码](https://github.com/vernesong/mihomo/blob/1348c4d2dee81f6941443b3d8b8a78a602b3d89c/adapter/outboundgroup/smart.go)。本仓库将计算逻辑[移植为 Rust](concord/smart)，通过 [Concord 集成补丁](concord/integration.patch) 接入实际 TCP 拨号、UDP 会话和连接统计。客户端继续使用 FlClash 锁定的 Concord 内核。
+
+### 与上游 Concord 的差别
+
+对照版本为 FlClash v0.9.6 锁定的 [Concord `1a5fa602`](https://github.com/concord-net/concord/blob/1a5fa60285bc2a864a5cd539c55a81f13b31eba0/docs/compatibility.md)。该版本已支持 Smart 基础选路，[配置解析器](https://github.com/concord-net/concord/blob/1a5fa60285bc2a864a5cd539c55a81f13b31eba0/crates/config/src/group.rs) 会忽略模型、采集和 ASN 开关。
+
+| 能力 | 上游 Concord 原生 Smart | 本仓库 v0.9.6.1 |
+| --- | --- | --- |
+| 节点排序 | 结合探测延迟、优先级和真实连接失败，按时间衰减 | 加入网页、交互、流媒体和传输四类传统评分。可启用 LightGBM，根据模型输出和优先级更新权重，再用指数移动平均平滑波动 |
+| 实际连接质量 | 记录拨号、转发故障并临时剔除异常节点 | 区分建连与首个下载事件，统计上下行流量、峰值速率、持续时间和可归属的重传，分别用于评分和故障判断 |
+| 目标与历史 | 按站点记忆可用节点 | 支持按规则、站点或 ASN 学习，共享网络可回退到站点。TCP、UDP 分开记忆和排序，重启后可恢复历史权重 |
+| 故障恢复 | 节点级故障后尝试其他成员，支持手动选路 | TCP 先顺序尝试，再分批并发拨号。UDP 仅在建关联阶段重试。区分节点异常、站点拒绝和无响应，减少把局部问题扩大到整个规则的机会 |
+| 模型与采集 | 不加载 LightGBM，也不生成训练样本 | 支持模型校验、热加载、损坏回退与可选的本地 CSV 采样。使用预训练模型不需要开启采集 |
+
+**与 mihomo Smart 的对齐范围**　已移植特征编码、缩放、树推理、传统评分、权重更新、候选排序和故障反馈。Concord 继续使用自身的 DNS、协议栈、健康检查、任务调度及快照格式。并发获胜顺序、共享套接字统计和持久化细节可能不同。以上优势指相对该版 Concord 新增的选路依据和恢复能力，实际延迟和吞吐取决于节点与网络条件。
+
+## 下载与升级
+
+各平台均内置适配后的 Concord 内核、`Model.bin` 和 ASN 数据库。应用内检查更新指向本仓库，版本号与上游稳定版一致。仅 Smart 更新时追加第四段数字，例如 `0.9.6.1`。
+
+| 平台 | 架构 | 安装包 |
+| --- | --- | --- |
+| Android | arm64、armv7、amd64 | APK，多数手机选 arm64 |
+| Windows | amd64、arm64 | `setup.exe` 安装版或 `portable.zip` 便携版 |
+| macOS | amd64（Intel）、arm64（Apple Silicon） | DMG |
+| Linux | amd64、arm64 | DEB、RPM 或 AppImage |
+
+Windows 用户请安装完整客户端或解压整个便携包。Helper 和 Concord 会校验配套的内核及动态库，单独替换可执行文件会导致校验失败。
+
+## Smart 配置与隐私
 
 <details>
 <summary>可选配置示例（ASN 选路和模型自动更新）</summary>
@@ -62,45 +103,6 @@ Smart 自动切换节点只影响新连接。手动指定节点后，即使连�
 - **学习历史**　工作目录中的 `smart-<指纹>.json` 可能包含域名、IP、规则和节点名。历史记录在 7 天后过期。要清除历史，请先停止内核，再删除对应文件。
 - **训练数据**　`collectdata` 默认关闭。开启后，内核将样本保存到工作目录下的 `smart_weight_data.csv`。文件可能包含域名、IP 和节点名，请妥善保管。关闭采集后，网络探测和本地学习仍会继续。
 - **采集比例与容量**　`sample-rate` 的取值大于 0 且不超过 1，默认值为 1。示例中的 `0.1` 表示开启采集后约采样 10%。文件达到 `profile.smart-collector-size` 指定的上限后停止追加，默认上限为 100 MiB。
-
-## 项目简介
-
-FlClash-Smart 在 [FlClash](https://github.com/concord-net/FlClash) 的 [Concord](https://github.com/concord-net/concord) 内核中用 Rust 实现了 **Smart 策略组**。从 **v0.9.6.1** 起，传统评分和 LightGBM 预测会根据连接质量更新节点权重。重启后可继续使用本地学习历史，TCP 和 UDP 独立选路。
-
-[下载最新版本](https://github.com/iCyrene093/FlClash-Smart/releases/latest) · [查看发布记录](https://github.com/iCyrene093/FlClash-Smart/releases) · [查看构建状态](https://github.com/iCyrene093/FlClash-Smart/actions/workflows/sync-and-build.yml)
-
-## 本仓库移植了哪些 Smart 算法
-
-**主要变化是让真实连接的表现影响下一次选路。** 例如，两个节点测速接近，但其中一个访问某站点时首字节慢、经常失败。现在 Smart 可按目标学习这段历史，下一次重排候选时把它纳入评分。即使关闭 LightGBM，也会使用移植的传统评分。自动选择时，历史高分不能让不健康的节点优先。当所有节点都未通过探测时，内核按兜底顺序尝试连接。
-
-算法参考 [vernesong/mihomo Smart 的 Go 实现](https://github.com/vernesong/mihomo/tree/1348c4d2dee81f6941443b3d8b8a78a602b3d89c/component/smart) 和 [策略组的选路代码](https://github.com/vernesong/mihomo/blob/1348c4d2dee81f6941443b3d8b8a78a602b3d89c/adapter/outboundgroup/smart.go)。本仓库将计算逻辑[移植为 Rust](concord/smart)，通过 [Concord 集成补丁](concord/integration.patch) 接入实际 TCP 拨号、UDP 会话和连接统计。客户端继续使用 FlClash 锁定的 Concord 内核。
-
-### 与上游 Concord 的差别
-
-对照版本为 FlClash v0.9.6 锁定的 [Concord `1a5fa602`](https://github.com/concord-net/concord/blob/1a5fa60285bc2a864a5cd539c55a81f13b31eba0/docs/compatibility.md)。该版本已支持 Smart 基础选路，[配置解析器](https://github.com/concord-net/concord/blob/1a5fa60285bc2a864a5cd539c55a81f13b31eba0/crates/config/src/group.rs) 会忽略模型、采集和 ASN 开关。
-
-| 能力 | 上游 Concord 原生 Smart | 本仓库 v0.9.6.1 |
-| --- | --- | --- |
-| 节点排序 | 结合探测延迟、优先级和真实连接失败，按时间衰减 | 加入网页、交互、流媒体和传输四类传统评分。可启用 LightGBM，根据模型输出和优先级更新权重，再用指数移动平均平滑波动 |
-| 实际连接质量 | 记录拨号、转发故障并临时剔除异常节点 | 区分建连与首个下载事件，统计上下行流量、峰值速率、持续时间和可归属的重传，分别用于评分和故障判断 |
-| 目标与历史 | 按站点记忆可用节点 | 支持按规则、站点或 ASN 学习，共享网络可回退到站点。TCP、UDP 分开记忆和排序，重启后可恢复历史权重 |
-| 故障恢复 | 节点级故障后尝试其他成员，支持手动选路 | TCP 先顺序尝试，再分批并发拨号。UDP 仅在建关联阶段重试。区分节点异常、站点拒绝和无响应，减少把局部问题扩大到整个规则的机会 |
-| 模型与采集 | 不加载 LightGBM，也不生成训练样本 | 支持模型校验、热加载、损坏回退与可选的本地 CSV 采样。使用预训练模型不需要开启采集 |
-
-**与 mihomo Smart 的对齐范围**　已移植特征编码、缩放、树推理、传统评分、权重更新、候选排序和故障反馈。Concord 继续使用自身的 DNS、协议栈、健康检查、任务调度及快照格式。并发获胜顺序、共享套接字统计和持久化细节可能不同。以上优势指相对该版 Concord 新增的选路依据和恢复能力，实际延迟和吞吐取决于节点与网络条件。
-
-## 下载与升级
-
-各平台均内置适配后的 Concord 内核、`Model.bin` 和 ASN 数据库。应用内检查更新指向本仓库，版本号与上游稳定版一致。仅 Smart 更新时追加第四段数字，例如 `0.9.6.1`。
-
-| 平台 | 架构 | 安装包 |
-| --- | --- | --- |
-| Android | arm64、armv7、amd64 | APK，多数手机选 arm64 |
-| Windows | amd64、arm64 | `setup.exe` 安装版或 `portable.zip` 便携版 |
-| macOS | amd64（Intel）、arm64（Apple Silicon） | DMG |
-| Linux | amd64、arm64 | DEB、RPM 或 AppImage |
-
-Windows 用户请安装完整客户端或解压整个便携包。Helper 和 Concord 会校验配套的内核及动态库，单独替换可执行文件会导致校验失败。
 
 ## 自动构建与发布
 
