@@ -253,9 +253,11 @@ pub fn order(
                     .copied()
                     .filter(|&i| {
                         nodes.get(i).is_some_and(|n| {
+                            // Fallback may relax health, never transport support.
                             !n.deferred
+                                && (!udp || n.udp)
                                 && match stage {
-                                    0 => n.live && (!udp || n.udp) && !n.excluded,
+                                    0 => n.live && !n.excluded,
                                     1 => n.live,
                                     _ => true,
                                 }

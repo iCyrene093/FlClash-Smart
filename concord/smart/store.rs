@@ -199,6 +199,15 @@ impl Records {
     pub fn status(&self, site: &str, key: &str, node: &str, udp: bool, now: u64) -> bool {
         self.exclusions(site, key, udp, now)(node)
     }
+    // A late failure or probe must not evict a different member's new win.
+    pub fn unpin_member(&mut self, key: &str, udp: bool, node: &str) {
+        if let std::collections::hash_map::Entry::Occupied(entry) =
+            self.winners.entry((key.to_owned(), udp))
+            && entry.get().names.first().is_some_and(|n| &**n == node)
+        {
+            entry.remove();
+        }
+    }
     pub fn unpin(&mut self, key: &str, udp: bool) {
         self.winners.remove(&(key.to_owned(), udp));
     }

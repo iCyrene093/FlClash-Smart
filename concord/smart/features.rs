@@ -37,6 +37,9 @@ pub struct History {
     pub success: u64,
     pub failure: u64,
     pub last: u64,
+    // The model consumes the original, combined EMA. Deadlines only learn
+    // from successful dials on the same transport. Old snapshots start cold.
+    pub dial_ms: [u64; 2],
     pub connect_ms: u64,
     pub latency_ms: u64,
     pub upload: f64,
@@ -211,7 +214,12 @@ impl History {
         };
         const HALF: u64 = i64::MAX as u64 / 2;
         *count = if *count >= HALF { HALF / 2 } else { *count + 1 };
+        let [tcp, udp] = &mut self.dial_ms;
         for (old, new) in [
+            (
+                if s.udp { udp } else { tcp },
+                if s.failed { 0 } else { s.connect_ms },
+            ),
             (&mut self.connect_ms, s.connect_ms),
             (&mut self.latency_ms, s.latency_ms),
         ] {

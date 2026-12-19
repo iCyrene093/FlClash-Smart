@@ -288,16 +288,23 @@ impl Learning {
         let key = r
             .links
             .resolve(policy.prefer, &asn, &s.rule, &s.host, &s, false);
-        let pin = r.lookup(&key, s.udp, self.time()).0;
+        let at = self.time();
         if forget {
-            r.unpin(&key, s.udp);
+            r.unpin_member(&key, s.udp, member);
+            return None;
         }
+        let pin = r.lookup(&key, s.udp, at).0;
         let budget = r
             .targets
             .get(&key)
             .and_then(|m| m.get(member))
-            .filter(|h| h.connect_ms > 0)
-            .map(|h| Duration::from_millis(ranking::timeout_ms(h.connect_ms)));
+            .filter(|h| at.saturating_sub(h.last) <= super::store::WEEK)
+            .map(|h| {
+                let [tcp, udp] = h.dial_ms;
+                if s.udp { udp } else { tcp }
+            })
+            .filter(|&ms| ms > 0)
+            .map(|ms| Duration::from_millis(ranking::timeout_ms(ms)).max(super::RTO_FLOOR));
         Some((pin.is_some(), budget))
     }
     pub fn adjust(
@@ -307,6 +314,7 @@ impl Learning {
         host: Option<&str>,
         view: &mut super::CandidateView<'_>,
         out: Option<&Outbounds>,
+        retry: Option<(&str, bool)>,
     ) {
         // Before background startup keep the synchronous group preview free of
         // history, DNS lookups and extra health reads.
@@ -321,7 +329,7 @@ impl Learning {
             return;
         };
         let s = flow_target(flow, host);
-        if s.host.is_empty() && s.rule.is_empty() {
+        if !s.udp && s.host.is_empty() && s.rule.is_empty() {
             return;
         }
         let asn = if p.prefer {
@@ -342,7 +350,7 @@ impl Learning {
                 factor: view.members().factor(i),
                 delay: n.health().last_delay_for(group.url()),
                 live: n.health().alive_for(group.url()),
-                udp: !s.udp || out.is_none_or(|o| o.udp_of(n)),
+                udp: !s.udp || out.is_none_or(|o| o.udp_for(n, flow, host)),
                 excluded: false,
                 deferred: false,
                 blocked: false,
@@ -359,6 +367,15 @@ impl Learning {
                     .try_send(Event::Refresh(name.clone(), key.clone(), s.udp))
                     .is_ok()
             });
+        }
+        // Look past a stalled dial only for this retry. Leave the shared
+        // winner intact until a dial succeeds or the attempt actually fails.
+        if let Some((node, true)) = retry
+            && pin
+                .as_ref()
+                .is_some_and(|names| names.first().is_some_and(|n| &**n == node))
+        {
+            pin = None;
         }
         if s.udp
             && pin
@@ -462,6 +479,37 @@ impl Learning {
                     }
                 }
             }
+        }
+        // URL checks can finish between the initial pick and the retry
+        // snapshot. A failed probe alone must not remove the only working
+        // backup. Keep these members behind the normal TCP candidates.
+        if !s.udp && retry.is_some() && pin.is_none() && order.len() < 10 {
+            let mut backups: Vec<_> = entries
+                .iter()
+                .enumerate()
+                .filter(|(i, e)| {
+                    !e.live && !e.excluded && !e.deferred && !e.blocked && !order.contains(i)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            super::stable::stable(&mut backups, |i, j| {
+                entries
+                    .get(i)
+                    .zip(entries.get(j))
+                    .is_some_and(|(a, b)| a.factor > b.factor)
+            });
+            order.extend(backups.into_iter().take(10 - order.len()));
+        }
+        // Even the last resort (all exits deferred) must stay on UDP.
+        if s.udp && order.is_empty() {
+            order.extend(
+                entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.udp)
+                    .map(|(i, _)| i)
+                    .take(10),
+            );
         }
         if !order.is_empty() {
             view.order = Some(order);
@@ -724,7 +772,7 @@ impl Worker {
                     .insert(node.clone(), host.clone());
                 if r.status(key, key, node, false, at) {
                     // The HTTPS verdict belongs to the TCP scope above.
-                    r.unpin(key, false);
+                    r.unpin_member(key, false, node);
                 }
             }
             self.changes += 1;
@@ -1293,7 +1341,7 @@ impl Worker {
         let weight = if s.udp { udp } else { tcp };
         *weight = ranking::ema(*weight, score);
         if blocked || code == 4 || (probe_stalled && records.status(&key, &key, node, s.udp, at)) {
-            records.unpin(&key, s.udp);
+            records.unpin_member(&key, s.udp, node);
         }
         records.store_history(key, node.clone(), h, at);
         drop(records);

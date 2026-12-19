@@ -1163,7 +1163,7 @@ index 6dab05fe..cd5c42fc 100644
  pub use strategy::Strategy;
  pub use urltest::{DelayTarget, DelayTest};
 diff --git a/crates/group/src/outbounds.rs b/crates/group/src/outbounds.rs
-index 19a88afb..f274eecb 100644
+index 19a88afb..a69099ba 100644
 --- a/crates/group/src/outbounds.rs
 +++ b/crates/group/src/outbounds.rs
 @@ -31,6 +31,7 @@ use crate::provider::{self, ProviderNodes, ProxyProvider};
@@ -1174,7 +1174,57 @@ index 19a88afb..f274eecb 100644
  
  pub(crate) enum Entry {
      Leaf(Arc<Leaf>),
-@@ -535,6 +536,9 @@ impl Outbounds {
+@@ -305,6 +306,49 @@ impl Outbounds {
+         .unwrap_or(false)
+     }
+ 
++    /// Check nested Smart groups without recursively ranking or claiming
++    /// their exits. A manual choice restricts a group to the selected path.
++    pub(crate) fn udp_for(&self, node: &Node, flow: &FlowMeta, host: Option<&str>) -> bool {
++        if let Node::Leaf(leaf) = node {
++            return leaf.info().udp;
++        }
++        let mut seen = std::collections::HashSet::new();
++        let mut pending = vec![node.clone()];
++        while let Some(next) = pending.pop() {
++            let group = match next {
++                Node::Leaf(leaf) if leaf.info().udp => return true,
++                Node::Leaf(_) => continue,
++                Node::Group(group) => group,
++            };
++            if !seen.insert(group.name().clone()) {
++                continue;
++            }
++            if let Some(enabled) = group.udp_decision() {
++                if enabled {
++                    return true;
++                }
++                continue;
++            }
++            if group.smart().is_some() {
++                let members = group.members();
++                if let Some(pin) = self.shared.selections.get(group.name())
++                    && let Some(chosen) = members.find(&pin)
++                {
++                    pending.push(chosen.clone());
++                    continue;
++                }
++                if !members.nodes().is_empty() {
++                    pending.extend(members.nodes().iter().rev().cloned());
++                    continue;
++                }
++            }
++            if let Pick::Node(chosen) = group.pick(flow, host, Touch::No) {
++                pending.push(chosen);
++            }
++        }
++        false
++    }
++
+     /// Visit before picking: a group can answer a capability query without selecting a member.
+     fn walk_nodes<T>(
+         &self,
+@@ -535,6 +579,9 @@ impl Outbounds {
              return;
          }
          let weak = Arc::downgrade(self);
@@ -1209,7 +1259,7 @@ index 90278d2e..7e374788 100644
          let mut table: HashMap<Arc<str>, Entry> = HashMap::new();
          let mut node_order: Vec<Arc<str>> = Vec::new();
 diff --git a/crates/group/src/outbounds/smart.rs b/crates/group/src/outbounds/smart.rs
-index 5123c810..1715c0bf 100644
+index 5123c810..8d085cc0 100644
 --- a/crates/group/src/outbounds/smart.rs
 +++ b/crates/group/src/outbounds/smart.rs
 @@ -45,8 +45,7 @@ fn fail_kind(err: &io::Error) -> Option<FailKind> {
@@ -1381,7 +1431,7 @@ index 5123c810..1715c0bf 100644
          )
      }
  
-@@ -212,19 +344,68 @@ impl Outbounds {
+@@ -212,19 +344,77 @@ impl Outbounds {
          self.smart_on(chain).next().map(|on| on.member.clone())
      }
  
@@ -1391,20 +1441,29 @@ index 5123c810..1715c0bf 100644
 +        meta: &FlowMeta,
 +        host: Option<&str>,
 +        tried: &[Arc<str>],
++        stalled: bool,
 +    ) -> Option<SmartRetries> {
 +        let on = self.smart_on(chain).next()?;
 +        let members = on.group.members();
 +        if pinned(on.group, &members) {
 +            return None;
 +        }
-+        let candidates = on.owner.ranked(on.group, &members, meta, host);
++        let candidates = on.owner.ranked(
++            on.group,
++            &members,
++            meta,
++            host,
++            Some((on.member.as_ref(), stalled)),
++        );
 +        Some(SmartRetries {
-+            pinned: self
-+                .shared
-+                .learning
-+                .get()
-+                .and_then(|l| l.route_info(on.group.name(), on.member, meta, host, false))
-+                .is_some_and(|v| v.0),
++            pinned: !stalled
++                && members.nodes().len() > 1
++                && self
++                    .shared
++                    .learning
++                    .get()
++                    .and_then(|l| l.route_info(on.group.name(), on.member, meta, host, false))
++                    .is_some_and(|v| v.0),
 +            group: on.group.name().clone(),
 +            members_id: members.id(),
 +            order: on
@@ -1447,11 +1506,11 @@ index 5123c810..1715c0bf 100644
 +            });
 +            return self.route_through(&on, &members, order, meta, host, Touch::Yes);
 +        }
-+        let candidates = on.owner.ranked(on.group, &members, meta, host);
++        let candidates = on.owner.ranked(on.group, &members, meta, host, None);
          let order = on
              .owner
              .state()
-@@ -254,7 +435,7 @@ impl Outbounds {
+@@ -254,7 +444,7 @@ impl Outbounds {
          &self,
          on: &OnChain<'_>,
          members: &Members,
@@ -1460,6 +1519,16 @@ index 5123c810..1715c0bf 100644
          meta: &FlowMeta,
          host: Option<&str>,
          touch: Touch,
+@@ -283,6 +473,9 @@ impl Outbounds {
+             let udp = outer_groups
+                 .find_map(|group| group.udp_decision())
+                 .unwrap_or(udp);
++            if meta.network == Network::Udp && !udp {
++                continue;
++            }
+             let route = Resolved::Route {
+                 leaf,
+                 chain: walked.iter().chain(outer).cloned().collect(),
 diff --git a/crates/group/src/shared.rs b/crates/group/src/shared.rs
 index 5b760923..b789c59b 100644
 --- a/crates/group/src/shared.rs
@@ -1481,7 +1550,7 @@ index 5b760923..b789c59b 100644
              route: deps.route.clone(),
              defaults: deps.options.clone(),
 diff --git a/crates/group/src/smart/mod.rs b/crates/group/src/smart/mod.rs
-index 82c5b5c1..e4a17ec8 100644
+index 82c5b5c1..129fba35 100644
 --- a/crates/group/src/smart/mod.rs
 +++ b/crates/group/src/smart/mod.rs
 @@ -4,20 +4,35 @@
@@ -1520,7 +1589,7 @@ index 82c5b5c1..e4a17ec8 100644
  
  use std::sync::Arc;
  use std::sync::atomic::{AtomicU64, Ordering};
-@@ -154,6 +169,41 @@ impl SmartState {
+@@ -154,6 +169,48 @@ impl SmartState {
          } else {
              book.is_synced(candidates)
          };
@@ -1534,7 +1603,14 @@ index 82c5b5c1..e4a17ec8 100644
 +                return (i, finish(&mut book, touch, actions));
 +            }
 +            actions.revoke_pin |= touch && pin.is_some_and(|p| candidates.index_of(p).is_some());
-+            if let Some(i) = order.iter().copied().find(|i| live(*i)) {
++            // Falling back to the unrestricted default could select a TCP-only
++            // member when every UDP candidate has been temporarily ejected.
++            if let Some(i) = order
++                .iter()
++                .copied()
++                .find(|i| live(*i))
++                .or_else(|| site.is_none().then(|| order.first().copied()).flatten())
++            {
 +                if touch {
 +                    if let Some(site) = site
 +                        && let Some(node) = candidates.name(i)
@@ -1562,17 +1638,22 @@ index 82c5b5c1..e4a17ec8 100644
          let tolerance = f64::from(settings.tolerance_ms);
          let summarize = |book: &Book| {
              select::summarize(
-@@ -443,6 +493,16 @@ impl SmartState {
+@@ -443,6 +500,21 @@ impl SmartState {
      ) -> Vec<usize> {
          let book = lock(&self.book);
          let rows = select::rows(&book.nodes, now, candidates, self.settings.half_life);
 +        if let Some(order) = &candidates.order {
++            // Once the entire ranked set is ejected, the first pick already
++            // uses a last resort. Try its siblings before repeating that pick.
++            let all_ejected = order
++                .iter()
++                .all(|&i| rows.get(i).is_some_and(|r| r.ejected));
 +            return order
 +                .iter()
 +                .copied()
 +                .filter(|i| {
 +                    rows.get(*i)
-+                        .is_some_and(|r| !r.ejected && !exclude.contains(r.name))
++                        .is_some_and(|r| (all_ejected || !r.ejected) && !exclude.contains(r.name))
 +                })
 +                .collect();
 +        }
@@ -1580,7 +1661,7 @@ index 82c5b5c1..e4a17ec8 100644
          let tolerance = f64::from(self.settings.tolerance_ms);
          let first = select::default_of(&rows, book.default.as_deref(), tolerance, open);
 diff --git a/crates/group/src/smart/owner.rs b/crates/group/src/smart/owner.rs
-index 91eba00d..8d294ff3 100644
+index 91eba00d..3034a7d0 100644
 --- a/crates/group/src/smart/owner.rs
 +++ b/crates/group/src/smart/owner.rs
 @@ -45,6 +45,7 @@ fn divide_delay(delay: Option<u16>, factor: f64) -> Option<f64> {
@@ -1619,12 +1700,12 @@ index 91eba00d..8d294ff3 100644
 +        if let Some(index) = pin.as_deref().and_then(|name| members.index_of(name)) {
 +            return index;
 +        }
-+        let candidates = self.ranked(group, members, flow, host);
++        let candidates = self.ranked(group, members, flow, host, None);
 +        let site = Outbounds::smart_site(flow, host);
          let touch = touch == Touch::Yes;
          let (index, actions) = self.state.pick(
              Stamp::now(),
-@@ -163,6 +173,26 @@ impl Owner {
+@@ -163,6 +173,28 @@ impl Owner {
          index
      }
  
@@ -1634,6 +1715,7 @@ index 91eba00d..8d294ff3 100644
 +        members: &'a Arc<Members>,
 +        flow: &FlowMeta,
 +        host: Option<&str>,
++        retry: Option<(&str, bool)>,
 +    ) -> CandidateView<'a> {
 +        let mut candidates = self.candidates(group, members);
 +        if let Some(learning) = group.shared().learning.get() {
@@ -1643,6 +1725,7 @@ index 91eba00d..8d294ff3 100644
 +                host,
 +                &mut candidates,
 +                self.outbounds().as_deref(),
++                retry,
 +            );
 +        }
 +        candidates
@@ -1651,7 +1734,7 @@ index 91eba00d..8d294ff3 100644
      /// See `SmartState::next_change`; for the member `Group::now` shows.
      pub fn next_change(&self, group: &Group) -> Option<Duration> {
          let members = group.members();
-@@ -185,6 +215,7 @@ impl Owner {
+@@ -185,6 +217,7 @@ impl Owner {
              && table.members_id == members_id
          {
              return CandidateView {
@@ -1659,7 +1742,7 @@ index 91eba00d..8d294ff3 100644
                  members,
                  base_scores: Arc::clone(&table.base_scores),
              };
-@@ -218,6 +249,7 @@ impl Owner {
+@@ -218,6 +251,7 @@ impl Owner {
              });
          }
          CandidateView {
@@ -2119,7 +2202,7 @@ index 10879808..b513c090 100644
      flow.ip_resolved = true;
      let Some(host) = flow.host.clone() else {
 diff --git a/crates/tunnel/src/smart.rs b/crates/tunnel/src/smart.rs
-index 2832ef68..225df9fb 100644
+index 2832ef68..c1377731 100644
 --- a/crates/tunnel/src/smart.rs
 +++ b/crates/tunnel/src/smart.rs
 @@ -5,7 +5,7 @@ use std::sync::Arc;
@@ -2140,15 +2223,23 @@ index 2832ef68..225df9fb 100644
  const TLS_RECORD: u8 = 0x16;
  
  pub(crate) struct SmartMeter<'a> {
-@@ -78,6 +76,7 @@ struct Attempt<'a> {
+@@ -78,14 +76,7 @@ struct Attempt<'a> {
      inner: &'a Inner,
      runtime: &'a Runtime,
      site: Option<&'a str>,
+-}
+-
+-/// An attempt cut short by its own budget, held until the flow's later attempts say what it meant.
+-struct Slow {
+-    chain: Box<[Arc<str>]>,
+-    kind: OutboundKind,
+-    elapsed: Duration,
+-    proxied_before: u64,
 +    meta: concord_common::FlowMeta,
  }
  
- /// An attempt cut short by its own budget, held until the flow's later attempts say what it meant.
-@@ -115,6 +114,7 @@ impl Attempt<'_> {
+ impl Attempt<'_> {
+@@ -115,141 +106,312 @@ impl Attempt<'_> {
          corroborated: bool,
      ) {
          let outbounds = &self.runtime.outbounds;
@@ -2156,12 +2247,8 @@ index 2832ef68..225df9fb 100644
          outbounds.smart_dial_failed(chain, self.site, err, elapsed, corroborated);
          outbounds.note_dial_failed(chain, kind, Network::Tcp, err);
      }
-@@ -130,126 +130,277 @@ impl Attempt<'_> {
-     }
- }
- 
--/// Dials a flow whose chain has a smart group, redialling the group's next member after a
--/// node-level failure within the same overall time.
++}
++
 +pub(crate) fn next_route(
 +    out: &Outbounds,
 +    flow: &FlowState,
@@ -2197,7 +2284,14 @@ index 2832ef68..225df9fb 100644
 +        ..initial.clone()
 +    })
 +}
-+
+ 
+-    /// A node that let its budget run out while another member then connected did not answer a network
+-    /// that works: a corroborated failure. When nothing connected, each stands on its own evidence.
+-    fn settle(&self, slow: Vec<Slow>, connected: bool) {
+-        let err = io::Error::from(io::ErrorKind::TimedOut);
+-        for held in slow {
+-            let corroborated = connected || self.inner.table.total(true).1 > held.proxied_before;
+-            self.report(&held.chain, held.kind, &err, held.elapsed, corroborated);
 +/// Outer retry of the selected policy, bounded by the original tunnel
 +/// deadline. Never repeat a rule script, publish a second session or replay
 +/// bytes once a connection has been handed to the client.
@@ -2210,8 +2304,8 @@ index 2832ef68..225df9fb 100644
 +        Self {
 +            deadline: Instant::now() + limit,
 +            round: 0,
-+        }
-+    }
+         }
+     }
 +    pub(crate) async fn next(
 +        &mut self,
 +        out: &Outbounds,
@@ -2256,8 +2350,10 @@ index 2832ef68..225df9fb 100644
 +            ..previous.clone()
 +        })
 +    }
-+}
-+
+ }
+ 
+-/// Dials a flow whose chain has a smart group, redialling the group's next member after a
+-/// node-level failure within the same overall time.
  pub(crate) async fn dial(
      inner: &Inner,
      runtime: &Runtime,
@@ -2295,8 +2391,8 @@ index 2832ef68..225df9fb 100644
 +        }
 +    }
 +}
-+/// Dial in the same batches as outboundgroup.Smart. Poll sibling dials in this
-+/// task so dropping a batch cancels every unfinished dial, including on shutdown.
++/// Stagger batches under one deadline. All dials are owned by this task,
++/// so success or cancellation drops every unfinished sibling.
 +async fn dial_group(
 +    inner: &Inner,
 +    runtime: &Runtime,
@@ -2321,12 +2417,7 @@ index 2832ef68..225df9fb 100644
 -        .into_iter()
 -        .collect();
 -    let mut attempts = 1;
-+    let mut tried: Vec<_> = out.smart_member(&decision.chain).into_iter().collect();
-+    let plan = out.smart_retries(&decision.chain, &flow.meta, host.as_deref(), &tried);
-+    let total = plan.as_ref().map_or(1, SmartRetries::total);
-+    let pinned = plan.as_ref().is_none_or(|p| p.pinned);
-+    let mut last = None;
-     let mut slow = Vec::new();
+-    let mut slow = Vec::new();
 -    loop {
 -        let started = Instant::now();
 -        let budget = if attempts < MAX_ATTEMPTS {
@@ -2344,18 +2435,34 @@ index 2832ef68..225df9fb 100644
 -        let outcome = async {
 -            if attempts > 1
 -                && let Some(dns) = &mut upstream
--            {
++    let mut tried: Vec<_> = out.smart_member(&decision.chain).into_iter().collect();
++    let mut plan = out.smart_retries(&decision.chain, &flow.meta, host.as_deref(), &tried, false);
++    let mut last = None;
++    let mut pending = Vec::new();
++    for round in 0..SmartRetries::MAX_ATTEMPTS {
++        let total = plan.as_ref().map_or(1, SmartRetries::total);
++        let pinned = plan.as_ref().is_none_or(|p| p.pinned);
++        let bounds = SmartRetries::tcp_batch(total, round, pinned);
++        let mut more = bounds.end < total && round + 1 < SmartRetries::MAX_ATTEMPTS;
++        let mut routes = Vec::with_capacity(bounds.len());
++        for index in bounds {
++            if index == 0 {
++                routes.push(decision.clone())
++            } else if let Some(d) = plan
++                .as_ref()
++                .and_then(|p| next_route(out, flow, &decision, p, &mut tried))
+             {
 -                dst = match dns.aim(runtime, flow, &decision) {
 -                    Some(target) => target,
 -                    None => timeout_at(deadline, dns.lookup.lookup(&flow.meta.dst)).await??,
 -                };
--            }
++                routes.push(d)
++            } else {
++                more = false;
++                break;
+             }
 -            proxied_before = Some(inner.table.total(true).1);
 -            dial_once(runtime, flow, &mut decision, &dst, deadline).await
-+    for round in 0..SmartRetries::MAX_ATTEMPTS {
-+        let bounds = SmartRetries::tcp_batch(total, round, pinned);
-+        if bounds.is_empty() {
-+            break;
          }
 -        .await;
 -        let elapsed = started.elapsed();
@@ -2369,7 +2476,11 @@ index 2832ef68..225df9fb 100644
 -            }
 -            Err(err) => err,
 -        };
--
++        let start = Instant::now();
++        if start >= overall || (routes.is_empty() && pending.is_empty()) {
++            break;
++        }
+ 
 -        let now = Instant::now();
 -        let can_retry =
 -            attempts < MAX_ATTEMPTS && now < overall && Outbounds::smart_retryable(&err);
@@ -2377,18 +2488,116 @@ index 2832ef68..225df9fb 100644
 -        if let Some(before) = proxied_before {
 -            if can_retry && budget_ran_out(&err, deadline, overall, now) {
 -                quiet = Some(before);
-+        let mut routes = Vec::with_capacity(bounds.len());
-+        for index in bounds {
-+            if index == 0 {
-+                routes.push(decision.clone())
-+            } else if let Some(d) = plan
-+                .as_ref()
-+                .and_then(|p| next_route(out, flow, &decision, p, &mut tried))
-+            {
-+                routes.push(d)
++        // A remembered winner can hide the rest of the group. Only look
++        // beyond it after it stalls. A manual selection has no retry plan.
++        let cached = round == 0 && total == 1 && pinned && plan.is_some();
++        // The estimate schedules the next batch. Keep slow dials alive until
++        // a sibling succeeds or the original tunnel deadline expires.
++        let budget = (more || cached).then(|| {
++            let estimate = routes
++                .iter()
++                .filter_map(|d| {
++                    out.smart_timeout(&d.chain, &flow.meta, host.as_deref())
++                        .or_else(|| {
++                            out.smart_attempt_budget(&d.chain, &flow.meta, host.as_deref(), &tried)
++                        })
++                })
++                .max()
++                .unwrap_or(Duration::from_secs(1));
++            let rounds = (total.saturating_sub(tried.len()) + 1)
++                .min(SmartRetries::MAX_ATTEMPTS - round)
++                .max(2);
++            estimate.min((overall - start) / rounds as u32)
++        });
++        let mut wake = attempt_deadline(start, overall, budget);
++        let mut outstanding = routes.len();
++        for mut route in routes {
++            let mut state = flow.clone();
++            let mut dns = upstream.clone();
++            let mut dst = dst.clone();
++            let retry = round > 0;
++            pending.push(Box::pin(async move {
++                let mut before = None;
++                let result: io::Result<BoxStream> = async {
++                    if retry && let Some(dns) = dns.as_mut() {
++                        dst = match dns.aim(runtime, &mut state, &route) {
++                            Some(t) => t,
++                            None => {
++                                timeout_at(overall, dns.lookup.lookup(&state.meta.dst)).await??
++                            }
++                        };
++                    }
++                    before = Some(inner.table.total(true).1);
++                    dial_once(runtime, &mut state, &mut route, &dst, overall).await
++                }
++                .await;
++                (round, state, route, before, start.elapsed(), result)
++            }));
++        }
++        let mut stop = None;
++        while !pending.is_empty() {
++            let ready = std::future::poll_fn(|cx| {
++                for (i, dial) in pending.iter_mut().enumerate() {
++                    if let std::task::Poll::Ready(v) = dial.as_mut().poll(cx) {
++                        return std::task::Poll::Ready((i, v));
++                    }
++                }
++                std::task::Poll::Pending
++            });
++            let next = if stop.is_none() && wake < overall {
++                timeout_at(wake, ready).await.map_err(io::Error::from)
              } else {
 -                attempt.report_failure(&decision, &err, elapsed, before);
-+                break;
++                Ok(ready.await)
++            };
++            let (i, (batch, mut state, route, before, elapsed, result)) = match next {
++                Ok(done) => done,
++                Err(err) if budget_ran_out(&err, wake, overall, Instant::now()) => {
++                    if cached {
++                        plan = out.smart_retries(
++                            &decision.chain,
++                            &flow.meta,
++                            host.as_deref(),
++                            &tried,
++                            true,
++                        );
++                        if plan.as_ref().is_none_or(|p| p.total() == 1) {
++                            wake = overall;
++                            continue;
++                        }
++                    }
++                    break;
++                }
++                Err(err) => return Err(FailedDial::logged(flow, decision, err)),
++            };
++            drop(pending.swap_remove(i));
++            match result {
++                Ok(remote) => {
++                    drop(pending);
++                    state.smart_dial_ms = Some(elapsed.as_millis() as u64);
++                    *flow = state;
++                    out.smart_dial_succeeded(&route.chain, elapsed);
++                    let remote =
++                        out.watch_first_write(&route.chain, route.leaf.info().kind, remote);
++                    return Ok((remote, route));
++                }
++                Err(err) if !Outbounds::smart_retryable(&err) => stop = Some((route, err)),
++                Err(err) => {
++                    if let Some(before) = before
++                        && Instant::now() < overall
++                    {
++                        attempt.report_failure(&route, &err, elapsed, before);
++                    }
++                    last = Some((route, err));
++                    if batch == round {
++                        outstanding -= 1;
++                        // An older slow dial is still pending. Advance as soon
++                        // as all members of the latest batch have failed.
++                        if outstanding == 0 && more && stop.is_none() {
++                            break;
++                        }
++                    }
++                }
              }
          }
 -        let next = if can_retry {
@@ -2410,93 +2619,7 @@ index 2832ef68..225df9fb 100644
 -            attempt.settle(slow, false);
 -            if let Some(proxied_before) = quiet {
 -                attempt.report_failure(&decision, &err, elapsed, proxied_before);
-+        if routes.is_empty() {
-+            break;
-+        }
-+        let start = Instant::now();
-+        if start >= overall {
-+            break;
-+        }
-+        let budget = routes
-+            .iter()
-+            .map(|d| {
-+                out.smart_timeout(&d.chain, &flow.meta, host.as_deref())
-+                    // Opening/closing samples are processed asynchronously. Until a
-+                    // per-target sample exists, keep Concord's synchronous connect
-+                    // budget when a live alternative can actually take over.
-+                    .or_else(|| {
-+                        out.smart_attempt_budget(&d.chain, &flow.meta, host.as_deref(), &tried)
-+                    })
-+                    .unwrap_or(DIAL_TIMEOUT)
-+            })
-+            .max();
-+        let deadline = attempt_deadline(start, overall, budget);
-+        let mut pending = Vec::with_capacity(routes.len());
-+        for mut route in routes {
-+            let mut state = flow.clone();
-+            let mut dns = upstream.clone();
-+            let mut dst = dst.clone();
-+            let retry = round > 0;
-+            pending.push(Box::pin(async move {
-+                let mut before = None;
-+                let result: io::Result<BoxStream> = async {
-+                    if retry && let Some(dns) = dns.as_mut() {
-+                        dst = match dns.aim(runtime, &mut state, &route) {
-+                            Some(t) => t,
-+                            None => {
-+                                timeout_at(deadline, dns.lookup.lookup(&state.meta.dst)).await??
-+                            }
-+                        };
-+                    }
-+                    before = Some(inner.table.total(true).1);
-+                    dial_once(runtime, &mut state, &mut route, &dst, deadline).await
-+                }
-+                .await;
-+                (state, route, before, start.elapsed(), result)
-+            }));
-+        }
-+        let mut stop = None;
-+        while !pending.is_empty() {
-+            let (i, (mut state, route, before, elapsed, result)) = std::future::poll_fn(|cx| {
-+                for (i, dial) in pending.iter_mut().enumerate() {
-+                    if let std::task::Poll::Ready(v) = dial.as_mut().poll(cx) {
-+                        return std::task::Poll::Ready((i, v));
-+                    }
-+                }
-+                std::task::Poll::Pending
-+            })
-+            .await;
-+            drop(pending.swap_remove(i));
-+            match result {
-+                Ok(remote) => {
-+                    drop(pending);
-+                    state.smart_dial_ms = Some(elapsed.as_millis() as u64);
-+                    *flow = state;
-+                    attempt.settle(slow, true);
-+                    out.smart_dial_succeeded(&route.chain, elapsed);
-+                    let remote =
-+                        out.watch_first_write(&route.chain, route.leaf.info().kind, remote);
-+                    return Ok((remote, route));
-+                }
-+                Err(err) if !Outbounds::smart_retryable(&err) => stop = Some((route, err)),
-+                Err(err) => {
-+                    if let Some(before) = before {
-+                        if budget_ran_out(&err, deadline, overall, Instant::now()) {
-+                            if flow.meta.inbound.smart_destination.is_none() {
-+                                slow.push(Slow {
-+                                    chain: route.chain.clone(),
-+                                    kind: route.leaf.info().kind,
-+                                    elapsed,
-+                                    proxied_before: before,
-+                                });
-+                            }
-+                        } else if Instant::now() < deadline {
-+                            attempt.report_failure(&route, &err, elapsed, before);
-+                        }
-+                    }
-+                    last = Some((route, err));
-+                }
-             }
+-            }
 -            return Err(FailedDial::logged(flow, decision, err));
 -        };
 -        tracing::debug!(
@@ -2513,6 +2636,11 @@ index 2832ef68..225df9fb 100644
 -                elapsed,
 -                proxied_before,
 -            });
++        if let Some((route, err)) = stop {
++            return Err(FailedDial::logged(flow, route, err));
++        }
++        if pending.is_empty() && !more {
++            break;
          }
 -        decision.leaf = leaf;
 -        decision.chain = chain;
@@ -2520,12 +2648,8 @@ index 2832ef68..225df9fb 100644
 -        decision.exit_group = exit_group;
 -        tried.push(member);
 -        attempts += 1;
-+        if let Some((route, err)) = stop {
-+            return Err(FailedDial::logged(flow, route, err));
-+        }
      }
 +    out.smart_unpin(&decision.chain, &flow.meta, host.as_deref());
-+    attempt.settle(slow, false);
 +    let (route, err) = last.unwrap_or_else(|| (decision, io::ErrorKind::TimedOut.into()));
 +    Err(FailedDial::logged(flow, route, err))
  }
@@ -2669,10 +2793,10 @@ index 76e2a2ed..814ecc1d 100644
          inner: session,
          registration,
 diff --git a/crates/tunnel/src/udp/nat.rs b/crates/tunnel/src/udp/nat.rs
-index 4053fd7c..5083e541 100644
+index 4053fd7c..ae830e9f 100644
 --- a/crates/tunnel/src/udp/nat.rs
 +++ b/crates/tunnel/src/udp/nat.rs
-@@ -476,27 +476,112 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
+@@ -476,27 +476,113 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
              tracing::warn!("[UDP] Parse metadata failed: {err}");
          })?;
  
@@ -2706,6 +2830,7 @@ index 4053fd7c..5083e541 100644
 +                &init.state.meta,
 +                init.state.host.as_deref(),
 +                &tried,
++                false,
 +            )
 +        } else {
 +            None
@@ -2717,7 +2842,7 @@ index 4053fd7c..5083e541 100644
 +            1
 +        };
 +        loop {
-+            let timeout = if decision.smart {
++            let timeout = if decision.smart && count > 1 && left > 1 {
 +                out.smart_timeout(
 +                    &decision.chain,
 +                    &init.state.meta,
