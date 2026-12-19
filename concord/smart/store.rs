@@ -178,20 +178,32 @@ impl Records {
                 > limit
         })
     }
+    // Resolve the same scopes mark_failure writes, once per candidate list.
+    pub(super) fn exclusions(
+        &self,
+        site: &str,
+        target: &str,
+        udp: bool,
+        now: u64,
+    ) -> impl Fn(&str) -> bool {
+        let lookup = |key: &str| self.hosts.get(&Self::scope(key, udp));
+        let site_map = lookup(site);
+        let target_map = if target == site { None } else { lookup(target) };
+        move |node| {
+            [site_map, target_map]
+                .into_iter()
+                .flatten()
+                .any(|map| map.get(node).is_some_and(|failure| failure.until > now))
+        }
+    }
     pub fn status(&self, site: &str, key: &str, node: &str, udp: bool, now: u64) -> bool {
-        [(site, udp), (key, false), (key, udp)]
-            .into_iter()
-            .any(|(name, u)| {
-                self.hosts
-                    .get(&Self::scope(name, u))
-                    .and_then(|m| m.get(node))
-                    .is_some_and(|f| f.until > now)
-            })
+        self.exclusions(site, key, udp, now)(node)
     }
     pub fn unpin(&mut self, key: &str, udp: bool) {
         self.winners.remove(&(key.to_owned(), udp));
     }
-    pub fn drop_pins(&mut self, key: &str) {
+    // Only corroborated exit restrictions span both networks (mihomo ExitWatcher).
+    pub fn drop_exit_pins(&mut self, key: &str) {
         for u in [true, false] {
             self.unpin(key, u);
         }

@@ -378,23 +378,19 @@ impl Learning {
             w.backfill = at;
             self.enqueue(Event::Backfill(name.clone(), s.host.clone()));
         }
-        let scopes = [(&s.host, s.udp), (&key, false), (&key, s.udp)]
-            .map(|(k, u)| super::store::Records::scope(k, u));
-        for e in &mut entries {
-            e.blocked = records
-                .stability
-                .get(&e.name)
-                .is_some_and(|(_, until)| *until > at);
-            e.excluded = !blocked
-                && scopes.iter().any(|k| {
-                    records
-                        .hosts
-                        .get(k)
-                        .and_then(|m| m.get(&e.name))
-                        .is_some_and(|f| f.until > at)
-                });
-            let super::store::Records { sites, exits, .. } = &mut *records;
-            if let Some(w) = sites.get_mut(&s.host) {
+        {
+            let excluded = records.exclusions(&s.host, &key, s.udp, at);
+            for e in &mut entries {
+                e.blocked = records
+                    .stability
+                    .get(&e.name)
+                    .is_some_and(|(_, until)| *until > at);
+                e.excluded = !blocked && excluded(&e.name);
+            }
+        }
+        let super::store::Records { sites, exits, .. } = &mut *records;
+        if let Some(w) = sites.get_mut(&s.host) {
+            for e in &mut entries {
                 e.deferred = w.defer(&e.name, exits.get(&e.name), p.prefer, at);
             }
         }
@@ -727,7 +723,8 @@ impl Worker {
                     .or_default()
                     .insert(node.clone(), host.clone());
                 if r.status(key, key, node, false, at) {
-                    r.drop_pins(key);
+                    // The HTTPS verdict belongs to the TCP scope above.
+                    r.unpin(key, false);
                 }
             }
             self.changes += 1;
@@ -765,7 +762,7 @@ impl Worker {
                     return;
                 }
                 if w.apply(node, fallback.as_ref(), v.control, *prefer, at) {
-                    r.drop_pins(site);
+                    r.drop_exit_pins(site);
                 }
             } else if v.action == Action::Reachable
                 && let Some(label) = w.label(node, fallback.as_ref()).cloned()
@@ -803,7 +800,7 @@ impl Worker {
             }
         }
         for site in reset {
-            r.drop_pins(&site);
+            r.drop_exit_pins(&site);
         }
     }
     fn maintenance(&mut self, minute: u64) {
@@ -1295,9 +1292,7 @@ impl Worker {
         let [tcp, udp] = &mut h.weights;
         let weight = if s.udp { udp } else { tcp };
         *weight = ranking::ema(*weight, score);
-        if probe_stalled && records.status(&key, &key, node, false, at) {
-            records.drop_pins(&key);
-        } else if blocked || code == 4 {
+        if blocked || code == 4 || (probe_stalled && records.status(&key, &key, node, s.udp, at)) {
             records.unpin(&key, s.udp);
         }
         records.store_history(key, node.clone(), h, at);
