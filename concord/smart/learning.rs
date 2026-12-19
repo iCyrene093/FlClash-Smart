@@ -482,13 +482,18 @@ impl Learning {
         }
         // URL checks can finish between the initial pick and the retry
         // snapshot. A failed probe alone must not remove the only working
-        // backup. Keep these members behind the normal TCP candidates.
-        if !s.udp && retry.is_some() && pin.is_none() && order.len() < 10 {
+        // backup. Keep these members behind the normal candidates.
+        if retry.is_some() && pin.is_none() && order.len() < 10 {
             let mut backups: Vec<_> = entries
                 .iter()
                 .enumerate()
                 .filter(|(i, e)| {
-                    !e.live && !e.excluded && !e.deferred && !e.blocked && !order.contains(i)
+                    !e.live
+                        && e.udp
+                        && !e.excluded
+                        && !e.deferred
+                        && !e.blocked
+                        && !order.contains(i)
                 })
                 .map(|(i, _)| i)
                 .collect();

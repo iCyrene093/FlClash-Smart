@@ -8,7 +8,7 @@ CLIENT = "concord-net/FlClash"
 # Reviewed Go reference, distinct from the moving tag used for category tables.
 SMART_BASELINE = "1348c4d2dee81f6941443b3d8b8a78a602b3d89c"
 # Bump for a local Rust port release, even when the upstream tags have not moved.
-PORT_REVISION = 2
+PORT_REVISION = 3
 
 
 def api(path):

@@ -2202,7 +2202,7 @@ index 10879808..b513c090 100644
      flow.ip_resolved = true;
      let Some(host) = flow.host.clone() else {
 diff --git a/crates/tunnel/src/smart.rs b/crates/tunnel/src/smart.rs
-index 2832ef68..c1377731 100644
+index 2832ef68..ce265ffd 100644
 --- a/crates/tunnel/src/smart.rs
 +++ b/crates/tunnel/src/smart.rs
 @@ -5,7 +5,7 @@ use std::sync::Arc;
@@ -2239,7 +2239,7 @@ index 2832ef68..c1377731 100644
  }
  
  impl Attempt<'_> {
-@@ -115,141 +106,312 @@ impl Attempt<'_> {
+@@ -115,141 +106,421 @@ impl Attempt<'_> {
          corroborated: bool,
      ) {
          let outbounds = &self.runtime.outbounds;
@@ -2284,14 +2284,7 @@ index 2832ef68..c1377731 100644
 +        ..initial.clone()
 +    })
 +}
- 
--    /// A node that let its budget run out while another member then connected did not answer a network
--    /// that works: a corroborated failure. When nothing connected, each stands on its own evidence.
--    fn settle(&self, slow: Vec<Slow>, connected: bool) {
--        let err = io::Error::from(io::ErrorKind::TimedOut);
--        for held in slow {
--            let corroborated = connected || self.inner.table.total(true).1 > held.proxied_before;
--            self.report(&held.chain, held.kind, &err, held.elapsed, corroborated);
++
 +/// Outer retry of the selected policy, bounded by the original tunnel
 +/// deadline. Never repeat a rule script, publish a second session or replay
 +/// bytes once a connection has been handed to the client.
@@ -2304,8 +2297,8 @@ index 2832ef68..c1377731 100644
 +        Self {
 +            deadline: Instant::now() + limit,
 +            round: 0,
-         }
-     }
++        }
++    }
 +    pub(crate) async fn next(
 +        &mut self,
 +        out: &Outbounds,
@@ -2350,6 +2343,112 @@ index 2832ef68..c1377731 100644
 +            ..previous.clone()
 +        })
 +    }
++}
+ 
+-    /// A node that let its budget run out while another member then connected did not answer a network
+-    /// that works: a corroborated failure. When nothing connected, each stands on its own evidence.
+-    fn settle(&self, slow: Vec<Slow>, connected: bool) {
+-        let err = io::Error::from(io::ErrorKind::TimedOut);
+-        for held in slow {
+-            let corroborated = connected || self.inner.table.total(true).1 > held.proxied_before;
+-            self.report(&held.chain, held.kind, &err, held.elapsed, corroborated);
++/// Race association handshakes only. Poll them in this task so that a
++/// successful NAT publication returns immediately, before another candidate
++/// can publish or send. Dropping the other futures releases their slot guards.
++pub(crate) async fn associate_udp<T, F>(
++    out: &Outbounds,
++    flow: &FlowState,
++    mut first: Decision,
++    limit: Duration,
++    start: impl Fn(Decision, Instant) -> F,
++) -> io::Result<T>
++where
++    F: Future<Output = Result<T, (io::Error, bool)>>,
++{
++    let mut policy = TunnelRetry::new(limit);
++    let host = flow.host.as_deref();
++    loop {
++        let mut tried: Vec<_> = out.smart_member(&first.chain).into_iter().collect();
++        // The first pick already honored the cache. Rank alternatives for
++        // this flow without evicting that winner or overriding a manual pin.
++        let plan = out.smart_retries(&first.chain, &flow.meta, host, &tried, true);
++        let count = plan.as_ref().map_or(1, SmartRetries::total);
++        // Preserve sequential retries on a lone NAT route. Internal
++        // callers have no outer retry and only try distinct alternatives.
++        let mut repeats =
++            if count == 1 && flow.meta.inbound.kind != concord_common::InboundKind::Inner {
++                SmartRetries::udp_attempts(count) - 1
++            } else {
++                0
++            };
++        let mut route = Some(first.clone());
++        let mut stop = None;
++        let mut pending = Vec::new();
++        let mut last = None;
++        while route.is_some() || !pending.is_empty() {
++            let mut wake = policy.deadline;
++            if let Some(candidate) = route.take() {
++                let now = Instant::now();
++                if now >= policy.deadline {
++                    break;
++                }
++                if tried.len() < count {
++                    let estimate = out
++                        .smart_timeout(&candidate.chain, &flow.meta, host)
++                        .unwrap_or(Duration::from_secs(1));
++                    let slots = (count - tried.len() + 1).min(SmartRetries::MAX_ATTEMPTS);
++                    wake = now + estimate.min((policy.deadline - now) / slots as u32);
++                }
++                pending.push(Box::pin(start(candidate, policy.deadline)));
++            }
++            let ready = std::future::poll_fn(|cx| {
++                for (i, attempt) in pending.iter_mut().enumerate() {
++                    if let std::task::Poll::Ready(result) = attempt.as_mut().poll(cx) {
++                        return std::task::Poll::Ready((i, result));
++                    }
++                }
++                std::task::Poll::Pending
++            });
++            match timeout_at(wake, ready).await {
++                Ok((_, Ok(session))) => return Ok(session),
++                Ok((i, Err((err, retry)))) => {
++                    drop(pending.swap_remove(i));
++                    if retry {
++                        last = Some(err);
++                    } else {
++                        // Do not start more attempts, but a slow sibling may
++                        // still succeed within the original deadline.
++                        stop = Some(err);
++                    }
++                }
++                Err(_) if Instant::now() >= policy.deadline => {
++                    last = Some(io::ErrorKind::TimedOut.into());
++                    break;
++                }
++                Err(_) => {}
++            }
++            if stop.is_some() {
++                continue;
++            }
++            if repeats > 0 {
++                repeats -= 1;
++                route = Some(first.clone());
++            } else if tried.len() < count {
++                route = plan
++                    .as_ref()
++                    .and_then(|p| next_route(out, flow, &first, p, &mut tried));
++            }
++        }
++        drop(pending);
++        if let Some(err) = stop {
++            return Err(err);
+         }
++        out.smart_unpin(&first.chain, &flow.meta, host);
++        let Some(next) = policy.next(out, flow, &first).await else {
++            return Err(last.unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
++        };
++        first = next;
+     }
  }
  
 -/// Dials a flow whose chain has a smart group, redialling the group's next member after a
@@ -2436,7 +2535,17 @@ index 2832ef68..c1377731 100644
 -            if attempts > 1
 -                && let Some(dns) = &mut upstream
 +    let mut tried: Vec<_> = out.smart_member(&decision.chain).into_iter().collect();
-+    let mut plan = out.smart_retries(&decision.chain, &flow.meta, host.as_deref(), &tried, false);
++    // Internal callers have no outer retry to clear a cached winner
++    // after an immediate refusal. Keep the first pick, but include its
++    // alternatives in this call. A manual selection still has no plan.
++    let internal = flow.meta.inbound.kind == concord_common::InboundKind::Inner;
++    let mut plan = out.smart_retries(
++        &decision.chain,
++        &flow.meta,
++        host.as_deref(),
++        &tried,
++        internal,
++    );
 +    let mut last = None;
 +    let mut pending = Vec::new();
 +    for round in 0..SmartRetries::MAX_ATTEMPTS {
@@ -2759,7 +2868,7 @@ index 1c311045..c82bfd99 100644
                  listed: AtomicBool::new(false),
                  retired: Mutex::new(false),
 diff --git a/crates/tunnel/src/tcp.rs b/crates/tunnel/src/tcp.rs
-index 76e2a2ed..814ecc1d 100644
+index 76e2a2ed..ea7cbf84 100644
 --- a/crates/tunnel/src/tcp.rs
 +++ b/crates/tunnel/src/tcp.rs
 @@ -77,6 +77,9 @@ pub(crate) async fn handle(inner: Arc<Inner>, meta: FlowMeta, stream: BoxStream)
@@ -2783,20 +2892,82 @@ index 76e2a2ed..814ecc1d 100644
      Ok((
          Box::new(MeteredStream::new(remote, registration)),
          decision.chain,
-@@ -555,7 +560,7 @@ pub(crate) async fn associate_inner(
+@@ -535,27 +540,54 @@ pub(crate) async fn associate_inner(
+     own: Own<'_>,
+ ) -> io::Result<Arc<dyn PacketSession>> {
+     let mut flow = own.flow(Network::Udp, runtime)?;
+-    let mut decision = route(&mut flow, runtime, &own.live, Touch::Yes).await?;
+-    let deadline = Instant::now() + DIAL_TIMEOUT;
+-    flow.timing.mark(ConnStep::DialStart);
+-    let routed = decision.aim(&flow);
+-    let attempt = async {
+-        let prepared = prepare(runtime, &flow, &mut decision, routed).await?;
+-        let cx = prepared.dial_cx(&flow, &decision, deadline)?;
+-        let leaf = decision.leaf.as_ref();
+-        let hint = prepared.udp_target(&decision);
+-        let (session, UdpTarget { addr, exit }) = prepared.via.associate(leaf, &cx, hint).await?;
+-        let addr = addr.clone();
+-        Ok::<_, io::Error>((session, UdpTarget { addr, exit }))
++    let decision = route(&mut flow, runtime, &own.live, Touch::Yes).await?;
++    let dial = |mut decision: Decision, deadline| {
++        let flow = &flow;
++        async move {
++            let started = Instant::now();
++            flow.timing.mark(ConnStep::DialStart);
++            let routed = decision.aim(flow);
++            let attempt = async {
++                let prepared = prepare(runtime, flow, &mut decision, routed).await?;
++                let cx = prepared.dial_cx(flow, &decision, deadline)?;
++                let leaf = decision.leaf.as_ref();
++                let hint = prepared.udp_target(&decision);
++                let (session, sent) = prepared.via.associate(leaf, &cx, hint).await?;
++                Ok::<_, io::Error>((
++                    session,
++                    UdpTarget {
++                        addr: sent.addr.clone(),
++                        exit: sent.exit,
++                    },
++                ))
++            };
++            match timeout_at(deadline, attempt)
++                .await
++                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
++            {
++                Ok((session, sent)) => Ok((decision, session, sent, started.elapsed())),
++                Err(err) => {
++                    let retry = decision.smart && concord_group::Outbounds::smart_retryable(&err);
++                    Err((err, retry))
++                }
++            }
++        }
+     };
+-    let (session, sent) = match timeout_at(deadline, attempt).await {
+-        Ok(result) => result?,
+-        Err(_) => return Err(io::Error::from(io::ErrorKind::TimedOut)),
++    let (decision, session, sent, elapsed) = if decision.smart {
++        smart::associate_udp(&runtime.outbounds, &flow, decision, DIAL_TIMEOUT, dial).await?
++    } else {
++        dial(decision, Instant::now() + DIAL_TIMEOUT)
++            .await
++            .map_err(|(err, _)| err)?
+     };
      flow.timing.mark(ConnStep::DialEnd);
      let destination = server_host(&decision.leaf.info().addr);
      let record = new_record(&flow, &decision, destination, sent.addr.ip());
 -    let registration = inner.table.register(record, 0);
-+    let registration = inner.table.register(record, 0).observe(&runtime.outbounds);
++    let registration = inner
++        .table
++        .register(record, 0)
++        .observe(&runtime.outbounds)
++        .udp_timing(elapsed);
      Ok(Arc::new(MeteredSession {
          inner: session,
          registration,
 diff --git a/crates/tunnel/src/udp/nat.rs b/crates/tunnel/src/udp/nat.rs
-index 4053fd7c..ae830e9f 100644
+index 4053fd7c..d56a82b2 100644
 --- a/crates/tunnel/src/udp/nat.rs
 +++ b/crates/tunnel/src/udp/nat.rs
-@@ -476,27 +476,113 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
+@@ -476,25 +476,73 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
              tracing::warn!("[UDP] Parse metadata failed: {err}");
          })?;
  
@@ -2819,56 +2990,53 @@ index 4053fd7c..ae830e9f 100644
 -        deadline,
 -    };
 -    connect_and_flush(inner, &init.runtime, &init.flow, &init.id, &spec).await
--}
-+    let out = &init.runtime.outbounds;
-+    let mut retry_policy = crate::smart::TunnelRetry::new(ASSOCIATE_TIMEOUT);
-+    'policy: loop {
-+        let mut tried: Vec<_> = out.smart_member(&decision.chain).into_iter().collect();
-+        let plan = if decision.smart {
-+            out.smart_retries(
-+                &decision.chain,
-+                &init.state.meta,
-+                init.state.host.as_deref(),
-+                &tried,
-+                false,
-+            )
-+        } else {
-+            None
++    if !decision.smart {
++        let deadline = Instant::now() + ASSOCIATE_TIMEOUT;
++        let preparing = datagram_target(&init.runtime, &init.state, &mut decision, deadline);
++        let (target, queries) =
++            concord_common::query_trail::traced(timeout_at(deadline, preparing)).await;
++        init.state.note_queries(queries);
++        let (target, via) = target??;
++        let spec = session::SessionSpec {
++            state: &init.state,
++            conn: init.id.conn,
++            decision: &decision,
++            live: &live,
++            reply: &init.reply,
++            scope: init.scope.as_ref(),
++            target,
++            via,
++            closes: init.epoch.closes,
++            deadline,
 +        };
-+        let count = plan.as_ref().map_or(1, concord_group::SmartRetries::total);
-+        let mut left = if decision.smart {
-+            concord_group::SmartRetries::udp_attempts(count)
-+        } else {
-+            1
-+        };
-+        loop {
-+            let timeout = if decision.smart && count > 1 && left > 1 {
-+                out.smart_timeout(
-+                    &decision.chain,
-+                    &init.state.meta,
-+                    init.state.host.as_deref(),
-+                )
-+                .unwrap_or(ASSOCIATE_TIMEOUT)
-+                .min(ASSOCIATE_TIMEOUT)
-+            } else {
-+                ASSOCIATE_TIMEOUT
-+            };
-+            let deadline = Instant::now() + timeout;
-+            let deadline = if decision.smart {
-+                deadline.min(retry_policy.deadline)
-+            } else {
-+                deadline
-+            };
-+            let preparing = datagram_target(&init.runtime, &init.state, &mut decision, deadline);
++        return connect_and_flush(inner, &init.runtime, &init.flow, &init.id, &spec).await;
++    }
++
++    let init = &*init;
++    let live = &live;
++    let (session, target) = crate::smart::associate_udp(
++        &init.runtime.outbounds,
++        &init.state,
++        decision,
++        ASSOCIATE_TIMEOUT,
++        |mut decision, deadline| async move {
++            let mut state = init.state.clone();
++            let preparing = datagram_target(&init.runtime, &state, &mut decision, deadline);
 +            let (target, queries) =
 +                concord_common::query_trail::traced(timeout_at(deadline, preparing)).await;
-+            init.state.note_queries(queries);
-+            let (target, via) = target??;
++            state.note_queries(queries);
++            let (target, via) = target
++                .map_err(io::Error::from)
++                .and_then(|r| r)
++                .map_err(|err| {
++                    let retry = decision.smart && concord_group::Outbounds::smart_retryable(&err);
++                    (err, retry)
++                })?;
 +            let spec = session::SessionSpec {
-+                state: &init.state,
++                state: &state,
 +                conn: init.id.conn,
 +                decision: &decision,
-+                live: &live,
++                live,
 +                reply: &init.reply,
 +                scope: init.scope.as_ref(),
 +                target,
@@ -2876,60 +3044,22 @@ index 4053fd7c..ae830e9f 100644
 +                closes: init.epoch.closes,
 +                deadline,
 +            };
- 
-+            if !decision.smart {
-+                return connect_and_flush(inner, &init.runtime, &init.flow, &init.id, &spec).await;
-+            }
 +            let mut retry = false;
-+            match session::session_attempt(inner, &init.runtime, &spec, &mut retry).await {
-+                Ok((session, target)) => {
-+                    let bound = bind_flow_to_session(
-+                        init.flow.clone(),
-+                        &init.id,
-+                        session,
-+                        target,
-+                        spec.reply,
-+                    )
-+                    .ok_or_else(aborted)?;
-+                    return flush_bound(inner, &bound)
-+                        .await
-+                        .then_some(())
-+                        .ok_or_else(aborted);
-+                }
-+                Err(err) => {
-+                    if !retry {
-+                        return Err(err);
-+                    }
-+                    left -= 1;
-+                    if left > 0 {
-+                        if count == 1 {
-+                            continue;
-+                        }
-+                        if let Some(next) = plan.as_ref().and_then(|p| {
-+                            crate::smart::next_route(out, &init.state, &decision, p, &mut tried)
-+                        }) {
-+                            decision = next;
-+                            continue;
-+                        }
-+                    }
-+                    out.smart_unpin(
-+                        &decision.chain,
-+                        &init.state.meta,
-+                        init.state.host.as_deref(),
-+                    );
-+                    if let Some(next) = retry_policy.next(out, &init.state, &decision).await {
-+                        decision = next;
-+                        continue 'policy;
-+                    }
-+                    return Err(err);
-+                }
-+            }
-+        }
-+    }
-+}
++            session::session_attempt(inner, &init.runtime, &spec, &mut retry)
++                .await
++                .map_err(|err| (err, decision.smart && retry))
++        },
++    )
++    .await?;
++    let bound = bind_flow_to_session(init.flow.clone(), &init.id, session, target, &init.reply)
++        .ok_or_else(aborted)?;
++    flush_bound(inner, &bound)
++        .await
++        .then_some(())
++        .ok_or_else(aborted)
+ }
+ 
  pub(super) async fn connect_and_flush(
-     inner: &Arc<Inner>,
-     runtime: &Arc<Runtime>,
 diff --git a/crates/tunnel/src/udp/session.rs b/crates/tunnel/src/udp/session.rs
 index 239ce724..5b49c1ef 100644
 --- a/crates/tunnel/src/udp/session.rs
