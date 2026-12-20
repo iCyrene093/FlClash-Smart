@@ -5,10 +5,10 @@ import re
 import subprocess
 
 CLIENT = "concord-net/FlClash"
-# Reviewed Go reference, distinct from the moving tag used for category tables.
-SMART_BASELINE = "1348c4d2dee81f6941443b3d8b8a78a602b3d89c"
+# Reviewed Go reference, distinct from the moving branch used for category tables.
+SMART_BASELINE = "8bd579896f77c7f4515eb0c2524ad0029c08a82c"
 # Bump for a local Rust port release, even when the upstream tags have not moved.
-PORT_REVISION = 3
+PORT_REVISION = 4
 
 
 def api(path):
@@ -32,12 +32,10 @@ def client_release():
 
 
 def smart_commit():
-    # Resolve the moving release tag, not the potentially newer Alpha branch.
-    ref = api("vernesong/mihomo/git/ref/tags/Prerelease-Alpha")["object"]
-    if ref["type"] == "tag":
-        ref = api(f"vernesong/mihomo/git/tags/{ref['sha']}")["object"]
+    # Freeze the fork head once for every platform in this build.
+    ref = api("iCyrene093/mihomo/git/ref/heads/main-smart")["object"]
     if ref["type"] != "commit" or not re.fullmatch("[0-9a-f]{40}", ref["sha"]):
-        raise ValueError("Invalid Smart release commit")
+        raise ValueError("Invalid Smart branch commit")
     return ref["sha"]
 
 

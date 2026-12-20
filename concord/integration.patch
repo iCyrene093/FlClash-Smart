@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 5dba21ba..dc1bc44d 100644
+index 63e453a0..bf7448a3 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1205,15 +1205,19 @@ dependencies = [
+@@ -1192,15 +1192,19 @@ dependencies = [
   "concord-tls",
   "futures-util",
   "http",
@@ -23,10 +23,10 @@ index 5dba21ba..dc1bc44d 100644
   "tokio-util",
   "tracing",
 diff --git a/Cargo.toml b/Cargo.toml
-index 3b625f80..4030f80f 100644
+index d81f8dcd..cda3cf22 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -131,6 +131,7 @@ shake = "0.1"
+@@ -141,6 +141,7 @@ shake = "0.1"
  hyper = { version = "1.12", features = ["client", "http1", "http2", "server"] }
  hyper-util = { version = "0.1", features = ["tokio"] }
  http = "1"
@@ -34,11 +34,23 @@ index 3b625f80..4030f80f 100644
  httparse = "1"
  http-body-util = "0.1"
  h2 = "0.4.20"
+diff --git a/crates/api/src/convert/profile.rs b/crates/api/src/convert/profile.rs
+index 8b38ef82..6b6bed92 100644
+--- a/crates/api/src/convert/profile.rs
++++ b/crates/api/src/convert/profile.rs
+@@ -36,6 +36,7 @@ fn outbound_ref(outbound: ProfileOutbound) -> OutboundRef {
+ 
+ pub fn compose_report(report: EngineReport) -> ComposeReport {
+     ComposeReport {
++        proxy_settings: report.proxy_settings,
+         inbounds: count(report.inbounds),
+         removed: report.removed,
+         host_effects: report.host_effects,
 diff --git a/crates/common/src/lib.rs b/crates/common/src/lib.rs
-index c08cdb96..e06c778e 100644
+index dfd0facd..a33c45a5 100644
 --- a/crates/common/src/lib.rs
 +++ b/crates/common/src/lib.rs
-@@ -77,7 +77,7 @@ pub use addr::{Address, Host, IpVersion, Network, ip4p_target};
+@@ -80,7 +80,7 @@ pub use addr::{Address, Host, IpVersion, Network, ip4p_target};
  pub use clock::ClockOffset;
  pub use meta::{
      DnsMode, FlowKey, FlowMeta, HttpFacts, InboundInfo, InboundKind, ProcessInfo, RouteState,
@@ -48,10 +60,10 @@ index c08cdb96..e06c778e 100644
  pub use options::{CoreOptions, DEFAULT_TEST_URL, FindProcessMode, LogLevel, TestUrl, TunnelMode};
  #[cfg(any(test, feature = "testing"))]
 diff --git a/crates/common/src/meta.rs b/crates/common/src/meta.rs
-index f6bb4690..9342c9f5 100644
+index 10ac4910..5be0ab59 100644
 --- a/crates/common/src/meta.rs
 +++ b/crates/common/src/meta.rs
-@@ -113,6 +113,15 @@ pub struct Special {
+@@ -117,6 +117,15 @@ pub struct Special {
      pub rules: Option<Arc<str>>,
  }
  
@@ -67,7 +79,7 @@ index f6bb4690..9342c9f5 100644
  #[derive(Clone, Debug)]
  pub struct InboundInfo {
      pub kind: InboundKind,
-@@ -126,6 +135,8 @@ pub struct InboundInfo {
+@@ -130,6 +139,8 @@ pub struct InboundInfo {
      pub special: Option<Arc<Special>>,
      /// Whether this flow's datagrams arrive over a TCP stream (so `src` is a TCP peer port).
      pub tcp_carried: bool,
@@ -76,7 +88,7 @@ index f6bb4690..9342c9f5 100644
  }
  
  impl InboundInfo {
-@@ -139,6 +150,7 @@ impl InboundInfo {
+@@ -143,6 +154,7 @@ impl InboundInfo {
              user_agent: None,
              special: None,
              tcp_carried: false,
@@ -96,34 +108,149 @@ index 6d706105..34227bf8 100644
          }
      }
  }
+diff --git a/crates/config/src/compose.rs b/crates/config/src/compose.rs
+index c8069cb6..f2f7ada8 100644
+--- a/crates/config/src/compose.rs
++++ b/crates/config/src/compose.rs
+@@ -38,6 +38,9 @@ fn is_enabled(value: &bool) -> bool {
+ #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+ pub struct Recipe {
+     pub source: Source,
++    /// Opt-in host fallback for profiles without an HTTP listener.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub default_mixed_port: Option<u16>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub script: Option<String>,
+     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+@@ -113,6 +116,7 @@ impl Recipe {
+                 inbounds: true,
+                 system: true,
+             },
++            default_mixed_port: None,
+             script: None,
+             patch: Vec::new(),
+             providers: None,
+@@ -137,12 +141,57 @@ type Losses = Vec<(&'static [&'static str], usize)>;
+ 
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+ pub struct Report {
++    pub proxy_settings: Option<Value>,
+     pub inbounds: usize,
+     pub removed: Vec<String>,
+     pub host_effects: Vec<String>,
+     pub unresolved: Vec<String>,
+ }
+ 
++impl Recipe {
++    /// Run after source restrictions and overrides, before host-effect filtering.
++    pub fn ensure_http_port(&self, doc: &mut ParsedDocument) {
++        let Some(fallback) = self.default_mixed_port else {
++            return;
++        };
++        let root = &mut doc.root;
++        if fallback == 0
++            || root.get("mixed-port").is_some_and(|v| !v.is_null())
++            || port(root.get("port")) > 0
++            || ["socks-port", "redir-port", "tproxy-port"]
++                .iter()
++                .any(|name| port(root.get(*name)) == fallback)
++        {
++            return;
++        }
++        root.insert("mixed-port".into(), fallback.into());
++    }
++}
++
++fn port(value: Option<&Value>) -> u16 {
++    match value {
++        Some(Value::String(s)) => s.trim().parse().unwrap_or_default(),
++        Some(Value::Number(n)) => n
++            .as_u64()
++            .and_then(|p| u16::try_from(p).ok())
++            .unwrap_or_default(),
++        _ => 0,
++    }
++}
++
++impl Report {
++    pub fn record_proxy_settings(&mut self, doc: &ParsedDocument) {
++        let root = &doc.root;
++        let mixed = port(root.get("mixed-port"));
++        self.proxy_settings = Some(serde_json::json!({
++            "httpPort": if mixed != 0 { mixed } else { port(root.get("port")) },
++            "allowLan": root.get("allow-lan"),
++            "geoxUrl": root.get("geox-url"),
++            "lgbmUrl": root.get("lgbm-url"),
++        }));
++    }
++}
++
+ fn note(list: &mut Vec<String>, pointer: String) {
+     if !list.contains(&pointer) {
+         list.push(pointer);
+diff --git a/crates/config/src/compose/tests.rs b/crates/config/src/compose/tests.rs
+index 26540794..63c3dd5a 100644
+--- a/crates/config/src/compose/tests.rs
++++ b/crates/config/src/compose/tests.rs
+@@ -1023,3 +1023,30 @@ fn fill_then_append_keeps_dns_overrides_and_precedes_module_replacement() {
+     );
+     assert_eq!(servers(enabled, false, true), ["8.8.8.8"]);
+ }
++
++#[test]
++fn host_http_fallback_respects_overrides_disables_and_reserved_ports() {
++    let mut recipe = Recipe::of_source("test");
++    recipe.default_mixed_port = Some(7890);
++    for (yaml, expected) in [
++        ("{}", 7890),
++        ("mixed-port: 8888", 8888),
++        ("mixed-port: '8999'\nport: 8118", 8999),
++        ("port: '8118'", 8118),
++        ("mixed-port: 0\nport: 8118", 8118),
++        ("mixed-port: 0", 0),
++        ("socks-port: '7890'", 0),
++        ("tproxy-port: 7890", 0),
++        ("redir-port: 7890", 0),
++    ] {
++        let mut doc = read_document(yaml.as_bytes()).unwrap();
++        recipe.ensure_http_port(&mut doc);
++        let mut report = Report::default();
++        report.record_proxy_settings(&doc);
++        assert_eq!(
++            report.proxy_settings.unwrap()["httpPort"],
++            expected,
++            "{yaml}"
++        );
++    }
++}
 diff --git a/crates/config/src/general.rs b/crates/config/src/general.rs
-index f658e572..0203c34c 100644
+index b9f7f916..aa273d92 100644
 --- a/crates/config/src/general.rs
 +++ b/crates/config/src/general.rs
-@@ -70,6 +70,9 @@ pub struct General {
-     pub keep_alive_interval: u32,
+@@ -71,6 +71,9 @@ pub struct General {
      pub disable_keep_alive: bool,
      pub global_ua: String,
+     pub etag_support: bool,
 +    pub lgbm_auto_update: bool,
 +    pub lgbm_update_interval: u32,
 +    pub lgbm_url: String,
      pub geo_auto_update: bool,
      pub geo_update_interval: u32,
      pub external_controller: String,
-@@ -107,6 +110,9 @@ impl Default for General {
-             keep_alive_interval: 0,
+@@ -111,6 +114,9 @@ impl Default for General {
              disable_keep_alive: false,
              global_ua: DEFAULT_GLOBAL_UA.to_string(),
+             etag_support: true,
 +            lgbm_auto_update: false,
 +            lgbm_update_interval: 72,
 +            lgbm_url: String::new(),
              geo_auto_update: false,
              geo_update_interval: 24,
              external_controller: String::new(),
-@@ -202,6 +208,9 @@ impl General {
-         if let Some(ua) = f.opt_string("global-ua")? {
+@@ -218,6 +224,9 @@ impl General {
              general.global_ua = ua;
          }
+         general.etag_support = f.opt_bool("etag-support")?.unwrap_or(true);
 +        general.lgbm_auto_update = f.boolean("lgbm-auto-update")?;
 +        general.lgbm_update_interval = f.loose("lgbm-update-interval", 72)?;
 +        general.lgbm_url = f.string("lgbm-url")?;
@@ -197,10 +324,10 @@ index 83f05326..4ced1318 100644
      }
  }
 diff --git a/crates/config/src/keys.rs b/crates/config/src/keys.rs
-index d0dde85a..d72bb597 100644
+index 50a21cad..c1ab5715 100644
 --- a/crates/config/src/keys.rs
 +++ b/crates/config/src/keys.rs
-@@ -74,27 +74,23 @@ pub const MESH: Tiers = tiers(&[], &["tailscale"], &[], &[]);
+@@ -68,27 +68,23 @@ pub const MESH: Tiers = tiers(&[], &["tailscale"], &[], &[]);
  pub const MESH_TAILSCALE: Tiers = tiers(&[], MESH_TAILSCALE_KEYS, &[], &[]);
  pub const GEOX: Tiers = tiers(GEOX_KEYS, &[], &[], GEOX_INERT);
  pub const PROFILE: Tiers = tiers(
@@ -235,7 +362,7 @@ index d0dde85a..d72bb597 100644
      "name",
      "type",
      "proxies",
-@@ -165,6 +161,9 @@ pub const TOP_T0: &[&str] = &[
+@@ -160,6 +156,9 @@ pub const TOP_T0: &[&str] = &[
      "sniffer",
      "hosts",
      "geox-url",
@@ -245,8 +372,8 @@ index d0dde85a..d72bb597 100644
      "geo-auto-update",
      "geo-update-interval",
      "profile",
-@@ -210,9 +209,6 @@ pub const TOP_T2: &[&str] = &[
-     "external-ui-name",
+@@ -205,9 +204,6 @@ pub const TOP_T2: &[&str] = &[
+     "external-ui-url",
      "external-doh-server",
      "global-client-fingerprint",
 -    "lgbm-auto-update",
@@ -256,7 +383,7 @@ index d0dde85a..d72bb597 100644
  
  pub const DNS_T0: &[&str] = &[
 diff --git a/crates/config/src/profile.rs b/crates/config/src/profile.rs
-index 22f381dc..6a4568fa 100644
+index 35a2e6a3..6a0fe721 100644
 --- a/crates/config/src/profile.rs
 +++ b/crates/config/src/profile.rs
 @@ -64,6 +64,7 @@ pub struct Profile {
@@ -275,7 +402,7 @@ index 22f381dc..6a4568fa 100644
              store_selected: false,
              store_fake_ip: false,
              dialer_ip4p_convert: false,
-@@ -661,6 +663,13 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
+@@ -666,6 +668,13 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
          proxy_providers,
          rule_providers,
          sub_rules,
@@ -290,10 +417,10 @@ index 22f381dc..6a4568fa 100644
          store_fake_ip: flag(&raw.profile, "store-fake-ip"),
          dialer_ip4p_convert: flag(&raw.experimental, "dialer-ip4p-convert"),
 diff --git a/crates/config/tests/report_levels.rs b/crates/config/tests/report_levels.rs
-index 7c5cdf9f..693b52d6 100644
+index 581f7209..eaa31179 100644
 --- a/crates/config/tests/report_levels.rs
 +++ b/crates/config/tests/report_levels.rs
-@@ -213,12 +213,6 @@ fn a_key_the_core_reads_past_is_info() {
+@@ -215,12 +215,6 @@ fn a_key_the_core_reads_past_is_info() {
          "proxy_option",
          "proxies[0]",
      );
@@ -307,20 +434,20 @@ index 7c5cdf9f..693b52d6 100644
  
  #[test]
 diff --git a/crates/config/tests/tiers.rs b/crates/config/tests/tiers.rs
-index d1f463e0..5996463c 100644
+index 0f05a330..6be52c5b 100644
 --- a/crates/config/tests/tiers.rs
 +++ b/crates/config/tests/tiers.rs
-@@ -48,6 +48,9 @@ const SAMPLES: &[(&str, &str)] = &[
-     ("keep-alive-interval", "keep-alive-interval: 10"),
+@@ -49,6 +49,9 @@ const SAMPLES: &[(&str, &str)] = &[
      ("disable-keep-alive", "disable-keep-alive: true"),
      ("global-ua", "global-ua: sample/1.0"),
+     ("etag-support", "etag-support: false"),
 +    ("lgbm-auto-update", "lgbm-auto-update: true"),
 +    ("lgbm-update-interval", "lgbm-update-interval: 48"),
 +    ("lgbm-url", "lgbm-url: https://a.test/Model.bin"),
      ("geo-auto-update", "geo-auto-update: true"),
      ("geo-update-interval", "geo-update-interval: 48"),
      ("memory-watchdog", "memory-watchdog: true"),
-@@ -308,6 +311,10 @@ const SAMPLES: &[(&str, &str)] = &[
+@@ -343,6 +346,10 @@ const SAMPLES: &[(&str, &str)] = &[
          "mesh.tailscale.routing-mark",
          "mesh: {tailscale: {enable: true, routing-mark: 6666}}",
      ),
@@ -331,7 +458,7 @@ index d1f463e0..5996463c 100644
      ("profile.store-selected", "profile: {store-selected: false}"),
      ("profile.store-fake-ip", "profile: {store-fake-ip: true}"),
  ];
-@@ -499,7 +506,7 @@ fn group_health_keys_have_applied_tiers_and_change_typed_definitions() {
+@@ -547,7 +554,7 @@ fn group_health_keys_have_applied_tiers_and_change_typed_definitions() {
  }
  
  #[test]
@@ -340,7 +467,7 @@ index d1f463e0..5996463c 100644
      let text = |options: &str| {
          format!("proxy-groups: [{{name: g, type: smart, proxies: [DIRECT], {options}}}]")
      };
-@@ -511,32 +518,21 @@ fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
+@@ -559,32 +566,21 @@ fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
      let changed = load_str(&text("policy-priority: 'hk:1.5'"), &LoadOptions::default()).unwrap();
      assert_ne!(changed.groups[0], base.groups[0]);
      assert!(changed.warnings().is_empty());
@@ -388,7 +515,7 @@ index d1f463e0..5996463c 100644
 +    assert_eq!(cfg.smart_collector_bytes, 524288);
  }
 diff --git a/crates/download/src/fetch.rs b/crates/download/src/fetch.rs
-index a4aa5db1..5d90b8dd 100644
+index 9e79a01a..e2d96609 100644
 --- a/crates/download/src/fetch.rs
 +++ b/crates/download/src/fetch.rs
 @@ -44,6 +44,17 @@ impl FetchHead {
@@ -410,12 +537,12 @@ index a4aa5db1..5d90b8dd 100644
      async fn get_into(
          &self,
 diff --git a/crates/engine/src/apply.rs b/crates/engine/src/apply.rs
-index 4e071e05..fe96f394 100644
+index 336ec4c2..5292244d 100644
 --- a/crates/engine/src/apply.rs
 +++ b/crates/engine/src/apply.rs
-@@ -678,8 +678,25 @@ async fn build_outbounds(
-         factory: Arc::new(ProxyFactory::new(ctx, capabilities())),
+@@ -733,8 +733,25 @@ async fn build_outbounds(
          extra_builtins,
+         etag_support: profile.general.etag_support,
      };
 +    let smart_geo = shared.geo.store.clone();
      tokio::task::spawn_blocking(move || {
@@ -439,8 +566,26 @@ index 4e071e05..fe96f394 100644
          Ok((profile, outbounds))
      })
      .await
+diff --git a/crates/engine/src/compose.rs b/crates/engine/src/compose.rs
+index 0dff1d80..8278422c 100644
+--- a/crates/engine/src/compose.rs
++++ b/crates/engine/src/compose.rs
+@@ -253,9 +253,13 @@ pub(crate) fn compose(
+     }
+     apply_patch(&mut document, &recipe.patch, losses, &mut report)
+         .map_err(ComposeError::at(Stage::Patch))?;
++    recipe.ensure_http_port(&mut document);
+     if !recipe.host_effects {
+         withhold_host_effects(&mut document.root, &mut report);
+     }
++    if recipe.default_mixed_port.is_some() {
++        report.record_proxy_settings(&document);
++    }
+     Ok(Made { document, report })
+ }
+ 
 diff --git a/crates/engine/src/resources/fetch.rs b/crates/engine/src/resources/fetch.rs
-index 1f2005b7..1b6000cc 100644
+index ff7716af..f2ad6752 100644
 --- a/crates/engine/src/resources/fetch.rs
 +++ b/crates/engine/src/resources/fetch.rs
 @@ -95,6 +95,14 @@ impl FetchHop {
@@ -569,10 +714,10 @@ index 1f2005b7..1b6000cc 100644
 +                        .map_err(FetchError::from_io)?;
 +                    return Ok(head);
 +                }
-                 pump(&mut response, gunzip, sink).await?;
-                 if !head.is_success() {
-                     tracing::warn!("fetch answered {}", hops.join(" -> "));
-@@ -306,3 +385,18 @@ pub(crate) async fn download_spilled_ok(
+                 // RFC 9110 §15.4.5: a 304 has no content, whatever encoding its headers name.
+                 if head.status != http::StatusCode::NOT_MODIFIED.as_u16() {
+                     pump(&mut response, gunzip, sink).await?;
+@@ -309,3 +388,18 @@ pub(crate) async fn download_spilled_ok(
      }
      Ok(spilled)
  }
@@ -1113,10 +1258,10 @@ index 03a0b058..45a7dca1 100644
  thiserror = { workspace = true }
  tracing = { workspace = true }
 diff --git a/crates/group/src/health.rs b/crates/group/src/health.rs
-index 35b491d4..3dc89f8f 100644
+index 89ad6984..8b0d5f45 100644
 --- a/crates/group/src/health.rs
 +++ b/crates/group/src/health.rs
-@@ -229,6 +229,24 @@ impl NodeHealth {
+@@ -239,6 +239,24 @@ impl NodeHealth {
      }
  
      /// The global state and each tested URL's, URLs in sorted order.
@@ -1142,17 +1287,16 @@ index 35b491d4..3dc89f8f 100644
          let inner = self.lock();
          let mut extra: Vec<UrlHealth> = inner
 diff --git a/crates/group/src/lib.rs b/crates/group/src/lib.rs
-index 6dab05fe..cd5c42fc 100644
+index e9d66b1a..52ed45fd 100644
 --- a/crates/group/src/lib.rs
 +++ b/crates/group/src/lib.rs
-@@ -38,12 +38,15 @@ pub use error::{GroupError, ProviderError};
- pub use group::{Emptiness, Group, Members, Pick, Policy, Touch};
+@@ -41,13 +41,14 @@ pub use group::{Emptiness, Group, Members, Pick, Policy, Touch};
  pub use health::{DelayRecord, HealthSnapshot, NodeHealth, Outcome, StatusRanges, UrlHealth};
  pub use node::{Ghost, Item, Leaf, Node};
--pub use outbounds::{Outbounds, Resolved, SelectError, Staged, load_balancer_exit, node_exit};
-+pub use outbounds::{
-+    Outbounds, Resolved, SelectError, SmartRetries, Staged, load_balancer_exit, node_exit,
-+};
+ pub use outbounds::{
+-    Outbounds, Prepared, Resolved, SelectError, Staged, load_balancer_exit, node_exit,
++    Outbounds, Prepared, Resolved, SelectError, SmartRetries, Staged, load_balancer_exit, node_exit,
+ };
  pub use provider::{
      Claim, ProviderNodes, ProviderView, ProxyProvider, SubscriptionInfo, VehicleType,
  };
@@ -1163,18 +1307,18 @@ index 6dab05fe..cd5c42fc 100644
  pub use strategy::Strategy;
  pub use urltest::{DelayTarget, DelayTest};
 diff --git a/crates/group/src/outbounds.rs b/crates/group/src/outbounds.rs
-index 19a88afb..a69099ba 100644
+index 0b650742..b4d55a23 100644
 --- a/crates/group/src/outbounds.rs
 +++ b/crates/group/src/outbounds.rs
 @@ -31,6 +31,7 @@ use crate::provider::{self, ProviderNodes, ProxyProvider};
  use crate::shared::Shared;
  
- pub use self::select::{SelectError, Staged};
+ pub use self::select::{Prepared, SelectError, Staged};
 +pub use self::smart::SmartRetries;
  
  pub(crate) enum Entry {
      Leaf(Arc<Leaf>),
-@@ -305,6 +306,49 @@ impl Outbounds {
+@@ -319,6 +320,49 @@ impl Outbounds {
          .unwrap_or(false)
      }
  
@@ -1224,7 +1368,7 @@ index 19a88afb..a69099ba 100644
      /// Visit before picking: a group can answer a capability query without selecting a member.
      fn walk_nodes<T>(
          &self,
-@@ -535,6 +579,9 @@ impl Outbounds {
+@@ -528,6 +572,9 @@ impl Outbounds {
              return;
          }
          let weak = Arc::downgrade(self);
@@ -1235,7 +1379,7 @@ index 19a88afb..a69099ba 100644
          let refresher_owner = weak.clone();
          let mut due = self.smart_due();
 diff --git a/crates/group/src/outbounds/build.rs b/crates/group/src/outbounds/build.rs
-index 90278d2e..7e374788 100644
+index 9665f6c6..5f90e83c 100644
 --- a/crates/group/src/outbounds/build.rs
 +++ b/crates/group/src/outbounds/build.rs
 @@ -187,6 +187,9 @@ impl Builder<'_> {
@@ -1259,7 +1403,7 @@ index 90278d2e..7e374788 100644
          let mut table: HashMap<Arc<str>, Entry> = HashMap::new();
          let mut node_order: Vec<Arc<str>> = Vec::new();
 diff --git a/crates/group/src/outbounds/smart.rs b/crates/group/src/outbounds/smart.rs
-index 5123c810..8d085cc0 100644
+index af3a415a..a4cf6750 100644
 --- a/crates/group/src/outbounds/smart.rs
 +++ b/crates/group/src/outbounds/smart.rs
 @@ -45,8 +45,7 @@ fn fail_kind(err: &io::Error) -> Option<FailKind> {
@@ -1411,10 +1555,10 @@ index 5123c810..8d085cc0 100644
 +            }
 +        }
 +    }
-     pub fn smart_dial_failed(
-         &self,
-         chain: &[Arc<str>],
-@@ -174,9 +300,15 @@ impl Outbounds {
+     pub fn network_epoch(&self) -> u64 {
+         self.shared.network.current()
+     }
+@@ -197,9 +323,15 @@ impl Outbounds {
      }
  
      pub fn smart_retryable(err: &io::Error) -> bool {
@@ -1431,7 +1575,7 @@ index 5123c810..8d085cc0 100644
          )
      }
  
-@@ -212,19 +344,77 @@ impl Outbounds {
+@@ -235,19 +367,77 @@ impl Outbounds {
          self.smart_on(chain).next().map(|on| on.member.clone())
      }
  
@@ -1510,7 +1654,7 @@ index 5123c810..8d085cc0 100644
          let order = on
              .owner
              .state()
-@@ -254,7 +444,7 @@ impl Outbounds {
+@@ -277,7 +467,7 @@ impl Outbounds {
          &self,
          on: &OnChain<'_>,
          members: &Members,
@@ -1519,7 +1663,7 @@ index 5123c810..8d085cc0 100644
          meta: &FlowMeta,
          host: Option<&str>,
          touch: Touch,
-@@ -283,6 +473,9 @@ impl Outbounds {
+@@ -306,6 +496,9 @@ impl Outbounds {
              let udp = outer_groups
                  .find_map(|group| group.udp_decision())
                  .unwrap_or(udp);
@@ -1530,18 +1674,18 @@ index 5123c810..8d085cc0 100644
                  leaf,
                  chain: walked.iter().chain(outer).cloned().collect(),
 diff --git a/crates/group/src/shared.rs b/crates/group/src/shared.rs
-index 5b760923..b789c59b 100644
+index ee54c260..84fe6757 100644
 --- a/crates/group/src/shared.rs
 +++ b/crates/group/src/shared.rs
-@@ -17,6 +17,7 @@ use crate::selection::SelectionStore;
- const LOOP_REPORT_INTERVAL: Duration = Duration::from_secs(3);
+@@ -41,6 +41,7 @@ impl NetworkEpoch {
+ }
  
  pub(crate) struct Shared {
 +    pub learning: std::sync::OnceLock<Arc<crate::smart::learning::Learning>>,
      pub events: Arc<dyn EventSink>,
      pub route: Arc<dyn RouteMoved>,
      pub defaults: Arc<dyn TestDefaults>,
-@@ -36,6 +37,7 @@ pub(crate) struct Shared {
+@@ -63,6 +64,7 @@ pub(crate) struct Shared {
  impl Shared {
      pub fn new(deps: &GroupDeps, platform: concord_config::Platform) -> Arc<Shared> {
          Arc::new(Shared {
@@ -1550,10 +1694,10 @@ index 5b760923..b789c59b 100644
              route: deps.route.clone(),
              defaults: deps.options.clone(),
 diff --git a/crates/group/src/smart/mod.rs b/crates/group/src/smart/mod.rs
-index 82c5b5c1..129fba35 100644
+index 17662dcb..616d4ab9 100644
 --- a/crates/group/src/smart/mod.rs
 +++ b/crates/group/src/smart/mod.rs
-@@ -4,20 +4,35 @@
+@@ -4,25 +4,40 @@
  #[cfg(test)]
  mod arbitration_tests;
  mod book;
@@ -1563,14 +1707,17 @@ index 82c5b5c1..129fba35 100644
 +mod exits;
 +mod features;
  mod flow;
+ mod latency;
 +pub(crate) mod learning;
 +pub(crate) mod metrics;
 +mod model;
  mod node;
  mod owner;
-+#[cfg(test)]
+ #[cfg(test)]
 +mod parity;
 +mod ranking;
++#[cfg(test)]
+ mod replay_tests;
 +mod response;
  mod select;
  mod site;
@@ -1580,6 +1727,8 @@ index 82c5b5c1..129fba35 100644
  mod stamp;
 +mod store;
 +mod tables;
+ #[cfg(test)]
+ mod tail_tests;
 +mod target;
  #[cfg(test)]
  mod tests;
@@ -1589,7 +1738,7 @@ index 82c5b5c1..129fba35 100644
  
  use std::sync::Arc;
  use std::sync::atomic::{AtomicU64, Ordering};
-@@ -154,6 +169,48 @@ impl SmartState {
+@@ -158,6 +173,56 @@ impl SmartState {
          } else {
              book.is_synced(candidates)
          };
@@ -1615,11 +1764,19 @@ index 82c5b5c1..129fba35 100644
 +                    if let Some(site) = site
 +                        && let Some(node) = candidates.name(i)
 +                    {
-+                        if book.sites.live(site, now).is_some() {
-+                            book.sites.renew(site, now);
-+                            book.sites.set_node(site, node);
++                        let entry = if book.sites.live(site, now).is_some() {
++                            book.sites.renew(site, now)
 +                        } else {
-+                            book.sites.insert(site, node, now);
++                            Some(book.sites.insert(site, node, now))
++                        };
++                        if let Some(entry) = entry {
++                            entry.select(
++                                node,
++                                candidates.learning_id(i),
++                                candidates.probe_ms(i),
++                                None,
++                                self.flows.load(Ordering::Relaxed),
++                            );
 +                        }
 +                    }
 +                    book.track_default_names(
@@ -1636,46 +1793,50 @@ index 82c5b5c1..129fba35 100644
 +            }
 +        }
          let tolerance = f64::from(settings.tolerance_ms);
-         let summarize = |book: &Book| {
+         let summarize = |book: &Book, runner_up| {
              select::summarize(
-@@ -443,6 +500,21 @@ impl SmartState {
+@@ -455,6 +520,23 @@ impl SmartState {
+         exclude: &[Arc<str>],
      ) -> Vec<usize> {
          let book = lock(&self.book);
-         let rows = select::rows(&book.nodes, now, candidates, self.settings.half_life);
 +        if let Some(order) = &candidates.order {
-+            // Once the entire ranked set is ejected, the first pick already
-+            // uses a last resort. Try its siblings before repeating that pick.
-+            let all_ejected = order
-+                .iter()
-+                .all(|&i| rows.get(i).is_some_and(|r| r.ejected));
++            // Ranked lists are bounded. Do not build scores for every group
++            // member just to check whether these few names were ejected.
++            let aligned = book.is_synced(candidates);
++            let ejected = |i| select::is_ejected(&book.nodes, aligned, i, candidates.name(i), now);
++            let all_ejected = order.iter().copied().all(ejected);
 +            return order
 +                .iter()
 +                .copied()
-+                .filter(|i| {
-+                    rows.get(*i)
-+                        .is_some_and(|r| (all_ejected || !r.ejected) && !exclude.contains(r.name))
++                .filter(|&i| {
++                    (all_ejected || !ejected(i))
++                        && candidates
++                            .name(i)
++                            .is_some_and(|name| !exclude.contains(name))
 +                })
 +                .collect();
 +        }
+         let rows = select::rows(&book.nodes, now, candidates, self.settings.half_life);
          let open = |row: &Row<'_>| !exclude.contains(row.name);
          let tolerance = f64::from(self.settings.tolerance_ms);
-         let first = select::default_of(&rows, book.default.as_deref(), tolerance, open);
 diff --git a/crates/group/src/smart/owner.rs b/crates/group/src/smart/owner.rs
-index 91eba00d..3034a7d0 100644
+index 4e128401..3f952456 100644
 --- a/crates/group/src/smart/owner.rs
 +++ b/crates/group/src/smart/owner.rs
-@@ -45,6 +45,7 @@ fn divide_delay(delay: Option<u16>, factor: f64) -> Option<f64> {
- /// Immutable, version-paired view of a smart group's members and pre-divided base scores.
+@@ -84,6 +84,8 @@ fn scores(
  pub(crate) struct CandidateView<'a> {
      members: &'a Members,
+     pub(super) base_scores: Arc<[Probe]>,
 +    pub(super) order: Option<Vec<usize>>,
-     base_scores: Arc<[Option<f64>]>,
++    pub(super) site: Option<Arc<str>>,
  }
  
-@@ -57,11 +58,15 @@ impl<'a> CandidateView<'a> {
-             .map(|(index, &delay)| divide_delay(delay, members.factor(index)))
-             .collect();
+ impl<'a> CandidateView<'a> {
+@@ -98,11 +100,16 @@ impl<'a> CandidateView<'a> {
+             })
+         });
          CandidateView {
++            site: None,
 +            order: None,
              members,
              base_scores,
@@ -1688,7 +1849,7 @@ index 91eba00d..3034a7d0 100644
      pub fn len(&self) -> usize {
          self.members.nodes().len()
      }
-@@ -146,9 +151,14 @@ impl Owner {
+@@ -203,9 +210,17 @@ impl Owner {
          host: Option<&str>,
          touch: Touch,
      ) -> usize {
@@ -1701,11 +1862,14 @@ index 91eba00d..3034a7d0 100644
 +            return index;
 +        }
 +        let candidates = self.ranked(group, members, flow, host, None);
-+        let site = Outbounds::smart_site(flow, host);
++        let site = candidates
++            .site
++            .clone()
++            .or_else(|| Outbounds::smart_site(flow, host));
          let touch = touch == Touch::Yes;
          let (index, actions) = self.state.pick(
              Stamp::now(),
-@@ -163,6 +173,28 @@ impl Owner {
+@@ -220,6 +235,28 @@ impl Owner {
          index
      }
  
@@ -1724,7 +1888,7 @@ index 91eba00d..3034a7d0 100644
 +                flow,
 +                host,
 +                &mut candidates,
-+                self.outbounds().as_deref(),
++                group.shared().outbounds().as_deref(),
 +                retry,
 +            );
 +        }
@@ -1734,27 +1898,38 @@ index 91eba00d..3034a7d0 100644
      /// See `SmartState::next_change`; for the member `Group::now` shows.
      pub fn next_change(&self, group: &Group) -> Option<Duration> {
          let members = group.members();
-@@ -185,6 +217,7 @@ impl Owner {
+@@ -242,6 +279,8 @@ impl Owner {
              && table.members_id == members_id
          {
              return CandidateView {
++                site: None,
 +                order: None,
                  members,
                  base_scores: Arc::clone(&table.base_scores),
              };
-@@ -218,6 +251,7 @@ impl Owner {
+@@ -267,6 +306,8 @@ impl Owner {
              });
          }
          CandidateView {
++            site: None,
 +            order: None,
              members,
              base_scores,
          }
+@@ -464,6 +505,8 @@ mod fixtures {
+                 health.get(index)?.delays_for(url)
+             });
+             CandidateView {
++                site: None,
++                order: None,
+                 members,
+                 base_scores,
+             }
 diff --git a/crates/group/src/tests/smart_wire.rs b/crates/group/src/tests/smart_wire.rs
-index e0ba677f..cce441df 100644
+index 4628a171..2c202be8 100644
 --- a/crates/group/src/tests/smart_wire.rs
 +++ b/crates/group/src/tests/smart_wire.rs
-@@ -349,7 +349,7 @@ async fn a_pinned_smart_group_does_not_redial() {
+@@ -365,7 +365,7 @@ async fn a_pinned_smart_group_does_not_redial() {
  }
  
  #[test]
@@ -1763,7 +1938,7 @@ index e0ba677f..cce441df 100644
      assert!(Outbounds::smart_retryable(&timed_out()));
      assert!(Outbounds::smart_retryable(&io::Error::from(
          io::ErrorKind::ConnectionRefused
-@@ -357,7 +357,7 @@ fn only_node_level_failures_are_worth_a_redial() {
+@@ -373,7 +373,7 @@ fn only_node_level_failures_are_worth_a_redial() {
      assert!(Outbounds::smart_retryable(&io::Error::from(
          io::ErrorKind::ConnectionReset
      )));
@@ -1773,10 +1948,10 @@ index e0ba677f..cce441df 100644
          CoreError::UdpUnsupported("a".into())
      )));
 diff --git a/crates/inbound/src/ctx.rs b/crates/inbound/src/ctx.rs
-index 5ddd5217..abcea372 100644
+index 8a010610..a89c8e5f 100644
 --- a/crates/inbound/src/ctx.rs
 +++ b/crates/inbound/src/ctx.rs
-@@ -227,6 +227,7 @@ impl ListenCtx {
+@@ -226,6 +226,7 @@ impl ListenCtx {
              user_agent: None,
              special: self.special.clone(),
              tcp_carried: false,
@@ -1785,10 +1960,10 @@ index 5ddd5217..abcea372 100644
      }
  
 diff --git a/crates/platform/src/lib.rs b/crates/platform/src/lib.rs
-index 289774c2..0e95ac4e 100644
+index a814edac..35b254b0 100644
 --- a/crates/platform/src/lib.rs
 +++ b/crates/platform/src/lib.rs
-@@ -29,6 +29,8 @@ mod process;
+@@ -30,6 +30,8 @@ mod process;
  mod sigmask;
  #[cfg(unix)]
  mod sigpipe;
@@ -1797,7 +1972,7 @@ index 289774c2..0e95ac4e 100644
  mod sockopt;
  mod sparse;
  #[cfg(any(target_os = "linux", target_os = "android"))]
-@@ -65,7 +67,7 @@ pub use identity::{SocketIdentity, with_same_socket};
+@@ -66,7 +68,7 @@ pub use identity::{SocketIdentity, with_same_socket};
  pub use limits::{FdPressure, fd_limit, fd_pressure_ceiling, open_fd_count, raise_fd_limit};
  pub use mem::{
      ProcessMemory, available_memory, disable_thp, process_memory, process_memory_footprint,
@@ -1984,11 +2159,24 @@ index 00000000..e5dc1992
 +        assert!(tap.window().unwrap().0 >= 64);
 +    }
 +}
+diff --git a/crates/proto/src/types/config.rs b/crates/proto/src/types/config.rs
+index 69cd7b83..287c38b7 100644
+--- a/crates/proto/src/types/config.rs
++++ b/crates/proto/src/types/config.rs
+@@ -212,6 +212,8 @@ dto! {
+ 
+     #[derive(Default)]
+     pub struct ComposeReport {
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        pub proxy_settings: Option<Json>,
+         /// Inbounds suppressed after the script whose settings the patch did not replace or delete.
+         pub inbounds: u64,
+         pub removed: Vec<String>,
 diff --git a/crates/rules/src/geo/mod.rs b/crates/rules/src/geo/mod.rs
-index 57ab9622..7455aeb5 100644
+index 704110e9..4fdc177d 100644
 --- a/crates/rules/src/geo/mod.rs
 +++ b/crates/rules/src/geo/mod.rs
-@@ -432,6 +432,12 @@ impl GeoStore {
+@@ -433,6 +433,12 @@ impl GeoStore {
          self.asn.load().as_ref().and_then(|db| db.lookup(ip))
      }
  
@@ -2019,10 +2207,10 @@ index 893c810c..8d841037 100644
          self.providers.upgrade()?.memory_usage()
      }
 diff --git a/crates/tunnel/src/dns_upstream.rs b/crates/tunnel/src/dns_upstream.rs
-index 44653bf9..1a498223 100644
+index 7d315957..2b392574 100644
 --- a/crates/tunnel/src/dns_upstream.rs
 +++ b/crates/tunnel/src/dns_upstream.rs
-@@ -175,6 +175,7 @@ impl UpstreamDialer for Dialing {
+@@ -193,6 +193,7 @@ impl UpstreamDialer for Dialing {
      }
  }
  
@@ -2031,27 +2219,27 @@ index 44653bf9..1a498223 100644
      pub lookup: &'a dyn UpstreamLookup,
      pub selected: Option<Address>,
 diff --git a/crates/tunnel/src/flow.rs b/crates/tunnel/src/flow.rs
-index 65d303e5..0a59038f 100644
+index 19e20bbb..4d5601f7 100644
 --- a/crates/tunnel/src/flow.rs
 +++ b/crates/tunnel/src/flow.rs
-@@ -49,6 +49,7 @@ pub(crate) struct FlowState {
+@@ -62,6 +62,7 @@ pub(crate) struct FlowState {
      pub resolved: Vec<IpAddr>,
      pub mesh_use: MeshUse,
      pub timing: ConnTiming,
 +    pub smart_dial_ms: Option<u64>,
      pub dns_queries: Vec<u64>,
- }
- 
-@@ -129,6 +130,7 @@ impl FlowState {
+     /// The walk may ask nobody: what it would have to ask for fails it.
+     pub cached_only: bool,
+@@ -146,6 +147,7 @@ impl FlowState {
              resolved: Vec::new(),
              mesh_use: MeshUse::Allowed,
              timing: ConnTiming::start(),
 +            smart_dial_ms: None,
              dns_queries: Vec::new(),
+             cached_only: false,
          }
-     }
 diff --git a/crates/tunnel/src/route.rs b/crates/tunnel/src/route.rs
-index 10879808..b513c090 100644
+index 3d8b2df1..5c8134c1 100644
 --- a/crates/tunnel/src/route.rs
 +++ b/crates/tunnel/src/route.rs
 @@ -66,6 +66,7 @@ fn rule_request(flow: &FlowState, state: &RouteState) -> RuleScriptRequest {
@@ -2078,7 +2266,7 @@ index 10879808..b513c090 100644
  pub(crate) struct Decision {
      pub target: String,
      pub leaf: Arc<dyn Outbound>,
-@@ -277,9 +280,23 @@ async fn decide(
+@@ -300,12 +303,26 @@ async fn decide(
      live: &LiveOptions,
      touch: Touch,
  ) -> io::Result<Decision> {
@@ -2097,12 +2285,15 @@ index 10879808..b513c090 100644
 +    }
      let host_key = flow.host.clone();
      let host_key = host_key.as_deref();
+     if runtime.refuses(flow.meta.inbound.kind) {
+         return resolve_named(runtime, flow, host_key, touch, "REJECT");
+     }
      if let Some(name) = flow.special_proxy.clone() {
 +        smart_target(runtime, flow, &name).await;
          return resolve_named(runtime, flow, host_key, touch, &name);
      }
  
-@@ -311,7 +328,10 @@ async fn decide(
+@@ -337,7 +354,10 @@ async fn decide(
  
      match live.mode {
          TunnelMode::Direct => return resolve_named(runtime, flow, host_key, touch, "DIRECT"),
@@ -2114,7 +2305,7 @@ index 10879808..b513c090 100644
          TunnelMode::Rule => {}
      }
  
-@@ -425,6 +445,17 @@ async fn walk_rules<'a>(
+@@ -455,6 +475,17 @@ async fn walk_rules<'a>(
      loop {
          match run.step(&flow.meta, &state, &ctx) {
              Step::Done => {
@@ -2132,7 +2323,7 @@ index 10879808..b513c090 100644
                  return resolve_named(runtime, flow, host_key, touch, "DIRECT");
              }
              Step::NeedIp => {
-@@ -446,6 +477,18 @@ async fn walk_rules<'a>(
+@@ -479,6 +510,18 @@ async fn walk_rules<'a>(
                  state.scripts.push((id, matched));
              }
              Step::Candidate { target, rule } => {
@@ -2151,7 +2342,7 @@ index 10879808..b513c090 100644
                  // A route that is taken is walked again below when the walk counts, so the
                  // chains of this one would be dropped.
                  let look = |name: &str| match touch {
-@@ -543,6 +586,49 @@ fn every(ips: &LookupIps) -> impl Iterator<Item = IpAddr> + '_ {
+@@ -576,6 +619,49 @@ fn every(ips: &LookupIps) -> impl Iterator<Item = IpAddr> + '_ {
      ips.v4.iter().chain(&ips.v6).copied()
  }
  
@@ -2198,32 +2389,41 @@ index 10879808..b513c090 100644
 +    }
 +}
 +
- async fn resolve_rule_ip(flow: &mut FlowState, runtime: &Runtime) {
+ async fn resolve_rule_ip(flow: &mut FlowState, runtime: &Runtime) -> io::Result<()> {
      flow.ip_resolved = true;
      let Some(host) = flow.host.clone() else {
 diff --git a/crates/tunnel/src/smart.rs b/crates/tunnel/src/smart.rs
-index 2832ef68..ce265ffd 100644
+index aa3778c6..4b5fcc8d 100644
 --- a/crates/tunnel/src/smart.rs
 +++ b/crates/tunnel/src/smart.rs
 @@ -5,7 +5,7 @@ use std::sync::Arc;
- use std::time::Duration;
+ use std::time::{Duration, SystemTime};
  
  use concord_common::{Address, BoxStream, Network, OutboundKind};
 -use concord_group::{FlowEnd, Outbounds, Resolved, SmartFlow};
 +use concord_group::{FlowEnd, Outbounds, Resolved, SmartFlow, SmartRetries};
  use concord_net::{Direction, Meter, RelayEnd, RelayOutcome};
+ use concord_platform::is_local_exhaustion;
  use tokio::time::{Instant, timeout_at};
- 
-@@ -16,8 +16,6 @@ use crate::runtime::{Inner, Runtime};
+@@ -17,8 +17,6 @@ use crate::runtime::{Inner, Runtime};
  use crate::table::Tracked;
- use crate::tcp::{DIAL_TIMEOUT, FailedDial, dial_once};
+ use crate::tcp::{DIAL_TIMEOUT, Dialed, FailedDial, dial_once};
  
 -/// The first attempt plus at most four more.
 -const MAX_ATTEMPTS: usize = 5;
  const TLS_RECORD: u8 = 0x16;
  
  pub(crate) struct SmartMeter<'a> {
-@@ -78,14 +76,7 @@ struct Attempt<'a> {
+@@ -77,7 +75,7 @@ fn budget_ran_out(err: &io::Error, deadline: Instant, overall: Instant, now: Ins
+ /// What a dial's failure is judged against, read as the dial begins.
+ #[derive(Clone, Copy)]
+ pub(crate) struct Before {
+-    epoch: u64,
++    pub(crate) epoch: u64,
+     proxied: u64,
+ }
+ 
+@@ -118,14 +116,7 @@ struct Attempt<'a> {
      inner: &'a Inner,
      runtime: &'a Runtime,
      site: Option<&'a str>,
@@ -2234,21 +2434,22 @@ index 2832ef68..ce265ffd 100644
 -    chain: Box<[Arc<str>]>,
 -    kind: OutboundKind,
 -    elapsed: Duration,
--    proxied_before: u64,
+-    before: Before,
 +    meta: concord_common::FlowMeta,
  }
  
  impl Attempt<'_> {
-@@ -115,141 +106,421 @@ impl Attempt<'_> {
+@@ -171,150 +162,467 @@ impl Attempt<'_> {
          corroborated: bool,
      ) {
          let outbounds = &self.runtime.outbounds;
-+        outbounds.smart_attempt_failed(chain, &self.meta, err, elapsed);
-         outbounds.smart_dial_failed(chain, self.site, err, elapsed, corroborated);
++        if before.epoch == outbounds.network_epoch() {
++            outbounds.smart_attempt_failed(chain, &self.meta, err, elapsed);
++        }
+         outbounds.smart_dial_failed(before.epoch, chain, self.site, err, elapsed, corroborated);
          outbounds.note_dial_failed(chain, kind, Network::Tcp, err);
      }
 +}
-+
 +pub(crate) fn next_route(
 +    out: &Outbounds,
 +    flow: &FlowState,
@@ -2277,6 +2478,8 @@ index 2832ef68..ce265ffd 100644
 +    };
 +    tried.push(member);
 +    Some(Decision {
++        direct: out.counts_direct(leaf.as_ref()),
++        carried: Default::default(),
 +        leaf,
 +        chain,
 +        provider_chain,
@@ -2284,7 +2487,21 @@ index 2832ef68..ce265ffd 100644
 +        ..initial.clone()
 +    })
 +}
-+
+ 
+-    /// A node that let its budget run out while another member then connected did not answer a network
+-    /// that works: a corroborated failure. When nothing connected, each stands on its own evidence.
+-    fn settle(&self, slow: Vec<Slow>, connected: bool) {
+-        let err = io::Error::from(io::ErrorKind::TimedOut);
+-        for held in slow {
+-            let corroborated = connected || held.before.corroborated(self.inner);
+-            self.report(
+-                &held.chain,
+-                held.kind,
+-                &err,
+-                held.elapsed,
+-                held.before,
+-                corroborated,
+-            );
 +/// Outer retry of the selected policy, bounded by the original tunnel
 +/// deadline. Never repeat a rule script, publish a second session or replay
 +/// bytes once a connection has been handed to the client.
@@ -2334,8 +2551,10 @@ index 2832ef68..ce265ffd 100644
 +        };
 +        if !out.has_smart(&chain) || (flow.meta.network == Network::Udp && !udp) {
 +            return None;
-+        }
+         }
 +        Some(Decision {
++            direct: out.counts_direct(leaf.as_ref()),
++            carried: Default::default(),
 +            leaf,
 +            chain,
 +            provider_chain,
@@ -2344,14 +2563,7 @@ index 2832ef68..ce265ffd 100644
 +        })
 +    }
 +}
- 
--    /// A node that let its budget run out while another member then connected did not answer a network
--    /// that works: a corroborated failure. When nothing connected, each stands on its own evidence.
--    fn settle(&self, slow: Vec<Slow>, connected: bool) {
--        let err = io::Error::from(io::ErrorKind::TimedOut);
--        for held in slow {
--            let corroborated = connected || self.inner.table.total(true).1 > held.proxied_before;
--            self.report(&held.chain, held.kind, &err, held.elapsed, corroborated);
++
 +/// Race association handshakes only. Poll them in this task so that a
 +/// successful NAT publication returns immediately, before another candidate
 +/// can publish or send. Dropping the other futures releases their slot guards.
@@ -2442,7 +2654,7 @@ index 2832ef68..ce265ffd 100644
 +        drop(pending);
 +        if let Some(err) = stop {
 +            return Err(err);
-         }
++        }
 +        out.smart_unpin(&first.chain, &flow.meta, host);
 +        let Some(next) = policy.next(out, flow, &first).await else {
 +            return Err(last.unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
@@ -2462,10 +2674,40 @@ index 2832ef68..ce265ffd 100644
 -    mut upstream: Option<Upstream<'_>>,
 +    dst: Address,
 +    upstream: Option<Upstream<'_>>,
- ) -> Result<(BoxStream, Decision), FailedDial> {
--    let outbounds = &runtime.outbounds;
+ ) -> Result<Dialed, FailedDial> {
+-    let site = Outbounds::smart_site(&flow.meta, flow.host.as_deref());
+-    let overall = Instant::now() + DIAL_TIMEOUT;
+-    let mut tried: Vec<_> = runtime
+-        .outbounds
+-        .smart_member(&decision.chain)
+-        .into_iter()
+-        .collect();
+-    let mut slow = Vec::new();
 +    let mut retry = TunnelRetry::new(DIAL_TIMEOUT);
-+    loop {
+     loop {
+-        let tap = site
+-            .as_ref()
+-            .and_then(|site| runtime.outbounds.smart_flow(&decision.chain, site));
+-        let started = Instant::now();
+-        let budget = if tried.len() < MAX_ATTEMPTS {
+-            runtime.outbounds.smart_attempt_budget(
+-                &decision.chain,
+-                &flow.meta,
+-                flow.host.as_deref(),
+-                &tried,
+-            )
+-        } else {
+-            None
+-        };
+-        let deadline = attempt_deadline(started, overall, budget);
+-        let mut before = None;
+-        let outcome = async {
+-            if tried.len() > 1
+-                && let Some(dns) = &mut upstream
+-            {
+-                dst = match dns.aim(runtime, flow, &decision) {
+-                    Some(target) => target,
+-                    None => timeout_at(deadline, dns.lookup.lookup(&flow.meta.dst)).await??,
 +        match dial_group(
 +            inner,
 +            runtime,
@@ -2484,10 +2726,23 @@ index 2832ef68..ce265ffd 100644
 +                }
 +                let Some(next) = retry.next(&runtime.outbounds, flow, &decision).await else {
 +                    return Err(failed);
-+                };
+                 };
 +                decision = next;
-+            }
-+        }
+             }
+-            before = Some(Before::now(inner, &runtime.outbounds));
+-            dial_once(runtime, flow, &mut decision, &dst, deadline).await
+         }
+-        .await;
+-        let elapsed = started.elapsed();
+-        let attempt = Attempt {
+-            inner,
+-            runtime,
+-            site: site.as_deref(),
+-        };
+-        let err = match outcome {
+-            Ok(remote) => {
+-                attempt.settle(slow, true);
+-                return Ok(attempt.connected(remote, decision, tap, elapsed));
 +    }
 +}
 +/// Stagger batches under one deadline. All dials are owned by this task,
@@ -2500,40 +2755,16 @@ index 2832ef68..ce265ffd 100644
 +    dst: Address,
 +    upstream: Option<Upstream<'_>>,
 +    overall: Instant,
-+) -> Result<(BoxStream, Decision), FailedDial> {
++) -> Result<Dialed, FailedDial> {
 +    let out = &runtime.outbounds;
-     let site = Outbounds::smart_site(&flow.meta, flow.host.as_deref());
++    let site = Outbounds::smart_site(&flow.meta, flow.host.as_deref());
 +    let host = flow.host.clone();
-     let attempt = Attempt {
-         inner,
-         runtime,
-         site: site.as_deref(),
++    let attempt = Attempt {
++        inner,
++        runtime,
++        site: site.as_deref(),
 +        meta: flow.meta.clone(),
-     };
--    let overall = Instant::now() + DIAL_TIMEOUT;
--    let mut tried: Vec<Arc<str>> = outbounds
--        .smart_member(&decision.chain)
--        .into_iter()
--        .collect();
--    let mut attempts = 1;
--    let mut slow = Vec::new();
--    loop {
--        let started = Instant::now();
--        let budget = if attempts < MAX_ATTEMPTS {
--            outbounds.smart_attempt_budget(
--                &decision.chain,
--                &flow.meta,
--                flow.host.as_deref(),
--                &tried,
--            )
--        } else {
--            None
--        };
--        let deadline = attempt_deadline(started, overall, budget);
--        let mut proxied_before = None;
--        let outcome = async {
--            if attempts > 1
--                && let Some(dns) = &mut upstream
++    };
 +    let mut tried: Vec<_> = out.smart_member(&decision.chain).into_iter().collect();
 +    // Internal callers have no outer retry to clear a cached winner
 +    // after an immediate refusal. Keep the first pick, but include its
@@ -2560,31 +2791,15 @@ index 2832ef68..ce265ffd 100644
 +            } else if let Some(d) = plan
 +                .as_ref()
 +                .and_then(|p| next_route(out, flow, &decision, p, &mut tried))
-             {
--                dst = match dns.aim(runtime, flow, &decision) {
--                    Some(target) => target,
--                    None => timeout_at(deadline, dns.lookup.lookup(&flow.meta.dst)).await??,
--                };
++            {
 +                routes.push(d)
 +            } else {
 +                more = false;
 +                break;
              }
--            proxied_before = Some(inner.table.total(true).1);
--            dial_once(runtime, flow, &mut decision, &dst, deadline).await
-         }
--        .await;
--        let elapsed = started.elapsed();
--        let err = match outcome {
--            Ok(remote) => {
--                attempt.settle(slow, true);
--                outbounds.smart_dial_succeeded(&decision.chain, elapsed);
--                let kind = decision.leaf.info().kind;
--                let remote = outbounds.watch_first_write(&decision.chain, kind, remote);
--                return Ok((remote, decision));
--            }
 -            Err(err) => err,
 -        };
++        }
 +        let start = Instant::now();
 +        if start >= overall || (routes.is_empty() && pending.is_empty()) {
 +            break;
@@ -2592,9 +2807,9 @@ index 2832ef68..ce265ffd 100644
  
 -        let now = Instant::now();
 -        let can_retry =
--            attempts < MAX_ATTEMPTS && now < overall && Outbounds::smart_retryable(&err);
+-            tried.len() < MAX_ATTEMPTS && now < overall && Outbounds::smart_retryable(&err);
 -        let mut quiet = None;
--        if let Some(before) = proxied_before {
+-        if let Some(before) = before {
 -            if can_retry && budget_ran_out(&err, deadline, overall, now) {
 -                quiet = Some(before);
 +        // A remembered winner can hide the rest of the group. Only look
@@ -2602,17 +2817,26 @@ index 2832ef68..ce265ffd 100644
 +        let cached = round == 0 && total == 1 && pinned && plan.is_some();
 +        // The estimate schedules the next batch. Keep slow dials alive until
 +        // a sibling succeeds or the original tunnel deadline expires.
++        let estimate = (more || cached)
++            .then(|| {
++                routes
++                    .iter()
++                    .filter_map(|d| {
++                        out.smart_timeout(&d.chain, &flow.meta, host.as_deref())
++                            .or_else(|| {
++                                out.smart_attempt_budget(
++                                    &d.chain,
++                                    &flow.meta,
++                                    host.as_deref(),
++                                    &tried,
++                                )
++                            })
++                    })
++                    .max()
++            })
++            .flatten();
 +        let budget = (more || cached).then(|| {
-+            let estimate = routes
-+                .iter()
-+                .filter_map(|d| {
-+                    out.smart_timeout(&d.chain, &flow.meta, host.as_deref())
-+                        .or_else(|| {
-+                            out.smart_attempt_budget(&d.chain, &flow.meta, host.as_deref(), &tried)
-+                        })
-+                })
-+                .max()
-+                .unwrap_or(Duration::from_secs(1));
++            let estimate = estimate.unwrap_or(Duration::from_secs(1));
 +            let rounds = (total.saturating_sub(tried.len()) + 1)
 +                .min(SmartRetries::MAX_ATTEMPTS - round)
 +                .max(2);
@@ -2620,33 +2844,53 @@ index 2832ef68..ce265ffd 100644
 +        });
 +        let mut wake = attempt_deadline(start, overall, budget);
 +        let mut outstanding = routes.len();
-+        for mut route in routes {
++        // Poll the newest batch first, preserving priority inside each batch.
++        // Older dials may still win if their replacements stall or fail.
++        for mut route in routes.into_iter().rev() {
 +            let mut state = flow.clone();
 +            let mut dns = upstream.clone();
 +            let mut dst = dst.clone();
 +            let retry = round > 0;
-+            pending.push(Box::pin(async move {
-+                let mut before = None;
-+                let result: io::Result<BoxStream> = async {
-+                    if retry && let Some(dns) = dns.as_mut() {
-+                        dst = match dns.aim(runtime, &mut state, &route) {
-+                            Some(t) => t,
-+                            None => {
-+                                timeout_at(overall, dns.lookup.lookup(&state.meta.dst)).await??
-+                            }
-+                        };
++            let tap = site
++                .as_ref()
++                .and_then(|site| out.smart_flow(&route.chain, site));
++            let mut before = (!retry || dns.is_none()).then(|| Before::now(inner, out));
++            // A speculative wake-up alone is not evidence against a node.
++            // Keep the original network epoch, and never blame a DNS lookup.
++            let slow = before.zip(estimate).map(|(before, limit)| {
++                (
++                    before,
++                    start,
++                    limit,
++                    route.chain.clone(),
++                    route.leaf.info().kind,
++                )
++            });
++            pending.push((
++                slow,
++                Box::pin(async move {
++                    let result: io::Result<BoxStream> = async {
++                        if retry && let Some(dns) = dns.as_mut() {
++                            dst = match dns.aim(runtime, &mut state, &route) {
++                                Some(t) => t,
++                                None => {
++                                    timeout_at(overall, dns.lookup.lookup(&state.meta.dst))
++                                        .await??
++                                }
++                            };
++                        }
++                        before.get_or_insert_with(|| Before::now(inner, out));
++                        dial_once(runtime, &mut state, &mut route, &dst, overall).await
 +                    }
-+                    before = Some(inner.table.total(true).1);
-+                    dial_once(runtime, &mut state, &mut route, &dst, overall).await
-+                }
-+                .await;
-+                (round, state, route, before, start.elapsed(), result)
-+            }));
++                    .await;
++                    (round, state, route, tap, before, start.elapsed(), result)
++                }),
++            ));
 +        }
 +        let mut stop = None;
 +        while !pending.is_empty() {
 +            let ready = std::future::poll_fn(|cx| {
-+                for (i, dial) in pending.iter_mut().enumerate() {
++                for (i, (_, dial)) in pending.iter_mut().enumerate().rev() {
 +                    if let std::task::Poll::Ready(v) = dial.as_mut().poll(cx) {
 +                        return std::task::Poll::Ready((i, v));
 +                    }
@@ -2659,7 +2903,7 @@ index 2832ef68..ce265ffd 100644
 -                attempt.report_failure(&decision, &err, elapsed, before);
 +                Ok(ready.await)
 +            };
-+            let (i, (batch, mut state, route, before, elapsed, result)) = match next {
++            let (i, (batch, mut state, route, tap, before, elapsed, result)) = match next {
 +                Ok(done) => done,
 +                Err(err) if budget_ran_out(&err, wake, overall, Instant::now()) => {
 +                    if cached {
@@ -2682,13 +2926,25 @@ index 2832ef68..ce265ffd 100644
 +            drop(pending.swap_remove(i));
 +            match result {
 +                Ok(remote) => {
-+                    drop(pending);
++                    // As in native Smart, an independently successful
++                    // sibling corroborates a dial that outlived its budget.
++                    for (slow, _) in pending {
++                        if let Some((before, started, limit, chain, kind)) = slow
++                            && started.elapsed() >= limit
++                        {
++                            attempt.report(
++                                &chain,
++                                kind,
++                                &io::ErrorKind::TimedOut.into(),
++                                started.elapsed(),
++                                before,
++                                true,
++                            );
++                        }
++                    }
 +                    state.smart_dial_ms = Some(elapsed.as_millis() as u64);
 +                    *flow = state;
-+                    out.smart_dial_succeeded(&route.chain, elapsed);
-+                    let remote =
-+                        out.watch_first_write(&route.chain, route.leaf.info().kind, remote);
-+                    return Ok((remote, route));
++                    return Ok(attempt.connected(remote, route, tap, elapsed));
 +                }
 +                Err(err) if !Outbounds::smart_retryable(&err) => stop = Some((route, err)),
 +                Err(err) => {
@@ -2710,7 +2966,9 @@ index 2832ef68..ce265ffd 100644
              }
          }
 -        let next = if can_retry {
--            outbounds.smart_retry(&decision.chain, &flow.meta, flow.host.as_deref(), &tried)
+-            runtime
+-                .outbounds
+-                .smart_retry(&decision.chain, &flow.meta, flow.host.as_deref(), &tried)
 -        } else {
 -            None
 -        };
@@ -2726,8 +2984,8 @@ index 2832ef68..ce265ffd 100644
 -        )) = next
 -        else {
 -            attempt.settle(slow, false);
--            if let Some(proxied_before) = quiet {
--                attempt.report_failure(&decision, &err, elapsed, proxied_before);
+-            if let Some(before) = quiet {
+-                attempt.report_failure(&decision, &err, elapsed, before);
 -            }
 -            return Err(FailedDial::logged(flow, decision, err));
 -        };
@@ -2736,14 +2994,14 @@ index 2832ef68..ce265ffd 100644
 -            flow.network_name(),
 -            decision.chain_text(),
 -            flow.remote_text(),
--            attempts + 1
+-            tried.len() + 1
 -        );
--        if let Some(proxied_before) = quiet {
+-        if let Some(before) = quiet {
 -            slow.push(Slow {
 -                chain: decision.chain.clone(),
 -                kind: decision.leaf.info().kind,
 -                elapsed,
--                proxied_before,
+-                before,
 -            });
 +        if let Some((route, err)) = stop {
 +            return Err(FailedDial::logged(flow, route, err));
@@ -2751,12 +3009,13 @@ index 2832ef68..ce265ffd 100644
 +        if pending.is_empty() && !more {
 +            break;
          }
+-        decision.direct = runtime.outbounds.counts_direct(leaf.as_ref());
+-        decision.carried.take();
 -        decision.leaf = leaf;
 -        decision.chain = chain;
 -        decision.provider_chain = provider_chain;
 -        decision.exit_group = exit_group;
 -        tried.push(member);
--        attempts += 1;
      }
 +    out.smart_unpin(&decision.chain, &flow.meta, host.as_deref());
 +    let (route, err) = last.unwrap_or_else(|| (decision, io::ErrorKind::TimedOut.into()));
@@ -2764,47 +3023,63 @@ index 2832ef68..ce265ffd 100644
  }
 -
  #[cfg(test)]
- mod tests {
-     use super::*;
+ pub(crate) mod tests {
+     mod attached;
 diff --git a/crates/tunnel/src/table.rs b/crates/tunnel/src/table.rs
-index 1c311045..c82bfd99 100644
+index 1c311045..a8a4444e 100644
 --- a/crates/tunnel/src/table.rs
 +++ b/crates/tunnel/src/table.rs
 @@ -113,6 +113,7 @@ use delivery::Delivery;
  /// Reporting state of one connection, kept beside the record so the data path
  /// touches two atomics and never a map.
  pub struct Tracked {
-+    metrics: std::sync::OnceLock<Box<concord_group::SmartMetrics>>,
++    metrics: std::sync::OnceLock<Box<SmartObservation>>,
      pub record: Arc<ConnRecord>,
      /// Set once the `Request` is queued; written only under `retired`.
      listed: AtomicBool,
-@@ -123,6 +124,9 @@ pub struct Tracked {
+@@ -121,8 +122,16 @@ pub struct Tracked {
+     table: Arc<ConnTable>,
+ }
  
++struct SmartObservation {
++    metrics: concord_group::SmartMetrics,
++    out: std::sync::Weak<concord_group::Outbounds>,
++}
++
  impl Tracked {
      pub fn uploaded(self: &Arc<Self>, bytes: u64) {
 +        if let Some(m) = self.metrics.get() {
-+            m.add(false, bytes);
++            m.metrics.add(false, bytes);
 +        }
          self.record.upload.fetch_add(bytes, Ordering::Relaxed);
          self.table
              .push(Direction::Upload, self.record.direct, bytes);
-@@ -130,6 +134,9 @@ impl Tracked {
+@@ -130,7 +139,18 @@ impl Tracked {
      }
  
      pub fn downloaded(self: &Arc<Self>, bytes: u64) {
+-        self.record.download.fetch_add(bytes, Ordering::Relaxed);
++        let previous = self.record.download.fetch_add(bytes, Ordering::Relaxed);
 +        if let Some(m) = self.metrics.get() {
-+            m.add(true, bytes);
++            m.metrics.add(true, bytes);
++            // A UDP association alone does not prove a working return path.
++            if previous == 0
++                && bytes > 0
++                && self.record.meta.network == concord_common::Network::Udp
++                && let Some(out) = m.out.upgrade()
++            {
++                out.smart_opened(&self.record);
++            }
 +        }
-         self.record.download.fetch_add(bytes, Ordering::Relaxed);
          self.table
              .push(Direction::Download, self.record.direct, bytes);
-@@ -155,10 +162,38 @@ impl Drop for Tracked {
+         self.mark_dirty();
+@@ -155,10 +175,41 @@ impl Drop for Tracked {
  /// Removes the connection from the table when the task that owns it ends, whichever
  /// way it ends, so a connection cannot leak out of `connection.list`.
  pub struct Registration {
 +    counters: Option<concord_platform::TcpCounters>,
 +    dial_ms: Option<u64>,
-+    smart: Option<std::sync::Weak<concord_group::Outbounds>>,
      tracked: Arc<Tracked>,
  }
  
@@ -2819,69 +3094,72 @@ index 1c311045..c82bfd99 100644
 +        dial_ms: Option<u64>,
 +    ) -> Self {
 +        self.dial_ms = dial_ms;
-+        if self.smart.is_some() {
++        if self.tracked.metrics.get().is_some() {
 +            self.counters = stream
 +                .tcp()
 +                .and_then(concord_platform::TcpCounters::capture);
 +        }
 +        self
 +    }
-+    pub(crate) fn observe(mut self, outbounds: &Arc<concord_group::Outbounds>) -> Self {
++    pub(crate) fn observe(self, outbounds: &Arc<concord_group::Outbounds>) -> Self {
 +        if outbounds.smart_learning() && outbounds.has_smart(&self.tracked.record.chains) {
-+            let _ = self.tracked.metrics.set(Box::default());
-+            outbounds.smart_opened(&self.tracked.record);
-+            self.smart = Some(Arc::downgrade(outbounds));
++            let _ = self.tracked.metrics.set(Box::new(SmartObservation {
++                metrics: Default::default(),
++                out: Arc::downgrade(outbounds),
++            }));
++            if self.tracked.record.meta.network == concord_common::Network::Tcp {
++                outbounds.smart_opened(&self.tracked.record);
++            }
 +        }
 +        self
 +    }
      pub fn tracked(&self) -> &Arc<Tracked> {
          &self.tracked
      }
-@@ -169,6 +204,17 @@ impl Drop for Registration {
+@@ -169,6 +220,17 @@ impl Drop for Registration {
          let table = &self.tracked.table;
          table.usage.leave(&self.tracked.record);
          self.tracked.record.settle_end();
-+        if let Some(outbounds) = self.smart.as_ref().and_then(std::sync::Weak::upgrade)
-+            && let Some(m) = self.tracked.metrics.get()
++        if let Some(m) = self.tracked.metrics.get()
++            && let Some(outbounds) = m.out.upgrade()
 +        {
 +            let window = self
 +                .counters
 +                .take()
 +                .and_then(concord_platform::TcpCounters::window);
-+            let mut measured = m.finish(window);
++            let mut measured = m.metrics.finish(window);
 +            measured.dial_ms = self.dial_ms;
 +            outbounds.smart_closed(&self.tracked.record, measured);
 +        }
          self.tracked.record.close();
          table.retire(&self.tracked);
          // A destructor may deliver events while its caller's panic is still unwinding.
-@@ -278,7 +324,11 @@ impl ConnTable {
+@@ -278,7 +340,10 @@ impl ConnTable {
          }
          self.usage.enter(&record);
          Registration {
 +            counters: None,
 +            dial_ms: None,
-+            smart: None,
              tracked: Arc::new(Tracked {
 +                metrics: Default::default(),
                  record,
                  listed: AtomicBool::new(false),
                  retired: Mutex::new(false),
 diff --git a/crates/tunnel/src/tcp.rs b/crates/tunnel/src/tcp.rs
-index 76e2a2ed..ea7cbf84 100644
+index 16e4488a..de3fccdd 100644
 --- a/crates/tunnel/src/tcp.rs
 +++ b/crates/tunnel/src/tcp.rs
-@@ -77,6 +77,9 @@ pub(crate) async fn handle(inner: Arc<Inner>, meta: FlowMeta, stream: BoxStream)
-     else {
+@@ -89,6 +89,9 @@ pub(crate) async fn handle(
+     let Some(registration) = inner.table.register_since(record, closes) else {
          return;
      };
 +    let registration = registration
 +        .observe(&runtime.outbounds)
 +        .tcp_counters(&remote, flow.smart_dial_ms);
      let tracked = registration.tracked();
-     let tap = smart::tap(&runtime, &flow, &decision, &head);
      drop(runtime);
-@@ -521,7 +524,9 @@ pub(crate) async fn dial_inner(
+     let tap = tap.map(|tap| smart::classify(tap, &head));
+@@ -510,7 +513,9 @@ async fn dial_own(
      tracing::info!("{}", decision.match_text(&flow, &own.live));
      let registration = inner
          .table
@@ -2889,10 +3167,10 @@ index 76e2a2ed..ea7cbf84 100644
 +        .register(record_of(&flow, &decision, &remote), 0)
 +        .observe(&runtime.outbounds)
 +        .tcp_counters(&remote, flow.smart_dial_ms);
-     Ok((
-         Box::new(MeteredStream::new(remote, registration)),
-         decision.chain,
-@@ -535,27 +540,54 @@ pub(crate) async fn associate_inner(
+     let stream = Box::new(MeteredStream::new(remote, registration));
+     Ok((stream, decision, flow))
+ }
+@@ -522,27 +527,54 @@ pub(crate) async fn associate_inner(
      own: Own<'_>,
  ) -> io::Result<Arc<dyn PacketSession>> {
      let mut flow = own.flow(Network::Udp, runtime)?;
@@ -2964,10 +3242,10 @@ index 76e2a2ed..ea7cbf84 100644
          inner: session,
          registration,
 diff --git a/crates/tunnel/src/udp/nat.rs b/crates/tunnel/src/udp/nat.rs
-index 4053fd7c..d56a82b2 100644
+index 4d086f17..fe44c390 100644
 --- a/crates/tunnel/src/udp/nat.rs
 +++ b/crates/tunnel/src/udp/nat.rs
-@@ -476,25 +476,73 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
+@@ -497,25 +497,73 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
              tracing::warn!("[UDP] Parse metadata failed: {err}");
          })?;
  
@@ -3061,10 +3339,10 @@ index 4053fd7c..d56a82b2 100644
  
  pub(super) async fn connect_and_flush(
 diff --git a/crates/tunnel/src/udp/session.rs b/crates/tunnel/src/udp/session.rs
-index 239ce724..5b49c1ef 100644
+index cb20230c..9fc6a835 100644
 --- a/crates/tunnel/src/udp/session.rs
 +++ b/crates/tunnel/src/udp/session.rs
-@@ -67,6 +67,14 @@ pub(super) async fn session_for(
+@@ -69,6 +69,14 @@ pub(super) async fn session_for(
      inner: &Arc<Inner>,
      runtime: &Arc<Runtime>,
      spec: &SessionSpec<'_>,
@@ -3079,18 +3357,12 @@ index 239ce724..5b49c1ef 100644
  ) -> io::Result<(Arc<Session>, UdpTarget)> {
      let keyed = Keyed::of(spec);
      let key = keyed.key();
-@@ -91,16 +99,18 @@ pub(super) async fn session_for(
-             .await
-             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
-     };
-+    let started = Instant::now();
-     let (associated, target) = match associate(inner, runtime, spec).await {
+@@ -102,12 +110,13 @@ pub(super) async fn session_for(
          Ok(session) => session,
          Err(AssociateError::PreDial(err)) => return Err(err),
          Err(AssociateError::Dial(err)) => {
--            report_dial_failed(inner, runtime, spec, &err);
 +            *retry = concord_group::Outbounds::smart_retryable(&err);
-+            report_dial_failed(inner, runtime, spec, &err, started.elapsed());
+             report_dial_failed(inner, runtime, spec, &err, started, before);
              return Err(err);
          }
      };
@@ -3100,7 +3372,7 @@ index 239ce724..5b49c1ef 100644
      start_receiving(inner, &session);
      #[cfg(test)]
      if let Some(hook) = lock(&inner.nat.before_plain_publish).take() {
-@@ -162,7 +172,13 @@ impl Drop for PendingWire {
+@@ -169,7 +178,13 @@ impl Drop for PendingWire {
      }
  }
  
@@ -3115,7 +3387,7 @@ index 239ce724..5b49c1ef 100644
      let Keyed { spec, key } = keyed;
      let (state, decision, reply) = (spec.state, spec.decision, spec.reply);
      let leaf = &decision.leaf;
-@@ -175,7 +191,11 @@ fn create(inner: &Arc<Inner>, keyed: Keyed<'_>, mut wire: PendingWire) -> Option
+@@ -182,7 +197,11 @@ fn create(inner: &Arc<Inner>, keyed: Keyed<'_>, mut wire: PendingWire) -> Option
          let record = Arc::get_mut(&mut record).expect("a new record has one owner");
          record.cancel = scope.child_token();
      }
@@ -3128,27 +3400,23 @@ index 239ce724..5b49c1ef 100644
      let reply = SessionReply::open(reply);
      let now = inner.nat.now();
      Some(Arc::new(Session {
-@@ -249,8 +269,17 @@ pub(super) async fn associate(
-     Ok((session, UdpTarget { addr, exit }))
- }
- 
--fn report_dial_failed(inner: &Inner, runtime: &Runtime, spec: &SessionSpec<'_>, err: &io::Error) {
-+fn report_dial_failed(
-+    inner: &Inner,
-+    runtime: &Runtime,
-+    spec: &SessionSpec<'_>,
-+    err: &io::Error,
-+    elapsed: std::time::Duration,
-+) {
+@@ -267,6 +286,14 @@ fn report_dial_failed(
+ ) {
      let (state, decision) = (spec.state, spec.decision);
-+    runtime
-+        .outbounds
-+        .smart_attempt_failed(&decision.chain, &state.meta, err, elapsed);
-     runtime.outbounds.note_dial_failed(
-         &decision.chain,
-         decision.leaf.info().kind,
+     if let Some(before) = before {
++        if before.epoch == runtime.outbounds.network_epoch() {
++            runtime.outbounds.smart_attempt_failed(
++                &decision.chain,
++                &state.meta,
++                err,
++                started.elapsed(),
++            );
++        }
+         before.report_to_smart(
+             inner,
+             &runtime.outbounds,
 diff --git a/crates/tunnel/src/upstream.rs b/crates/tunnel/src/upstream.rs
-index 68419eca..e318b42e 100644
+index 6c66782c..593301b6 100644
 --- a/crates/tunnel/src/upstream.rs
 +++ b/crates/tunnel/src/upstream.rs
 @@ -133,7 +133,7 @@ impl RoutePlan for Plan {
@@ -3169,28 +3437,28 @@ index 68419eca..e318b42e 100644
              stream: Box::new(MeteredStream::new(remote, registration)),
              conn: Some(conn),
 diff --git a/docs/compatibility.md b/docs/compatibility.md
-index ca927608..f86d9bfc 100644
+index 098bca89..16e265e1 100644
 --- a/docs/compatibility.md
 +++ b/docs/compatibility.md
-@@ -71,7 +71,7 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
- | `external-controller-tls`, `-unix`, `-pipe`, `external-ui` and `external-doh-server` | Opened | Never opened; the host opens listeners through the API |
- | `external-controller`, `secret` and `external-controller-cors` | Read from the profile | Read from the profile when Concord runs on its own (`concord run`). An app that embeds Concord sets them itself, and the profile's values are ignored, noted at `info` |
+@@ -87,7 +87,7 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
+ | `external-ui` taken out of the profile | The directory stays served until the process restarts | `/ui/` closes when the profile is reloaded with `SIGHUP`. A `PUT /configs` leaves it served, as in mihomo |
  | Dashboard changes in an app that embeds Concord | mihomo's embedded builds refuse `PUT`/`PATCH /configs`, `PATCH /rules/disable` and the geo update | Allowed, except `PUT /configs` and `tun` in `PATCH /configs`, which belong to the app; the app is told of every change so it stays in step |
--| Dial retries | Up to 10 per connection within 5 s | None: one dial per connection, as sing-box does; a failed dial fails the connection. A smart group is the exception: after a node-level failure it redials up to two more of its members within the same 5 s, unless a selection holds it on one member |
+ | TCP keep-alive with `keep-alive-idle` or `keep-alive-interval` unset or 0 | 15 s idle before the first probe and 15 s between probes, Go's defaults | 5 min idle and 75 s between probes, as in sing-box, on the connections Concord opens and those it accepts. Positive values the profile sets and `disable-keep-alive` are read as in mihomo, and on Android keep-alive stays off, as in mihomo |
+-| Dial retries | Up to 10 per connection within 5 s | One dial per connection, as in sing-box. After a node-level failure, an unpinned smart group can try up to four more members within the same 5 s (five attempts in all) |
 +| Dial retries | Up to 10 per connection within 5 s | Ordinary routes dial once. Smart uses up to five TCP rounds. An unpinned group with multiple candidates can race batches after the first three rounds. UDP may retry before association. |
  | Hysteria2 `open_bi` on a stale cached QUIC session | Returns the `OpenStream()` error without clearing the cached session or retrying (`metacubex/sing-quic` `hysteria2/client.go:581-594`, matching `sagernet/sing-quic` `hysteria2/client.go:627-643`) | Forgets only that closed session and retries once within the remaining dial deadline (matching mihomo's Hysteria v1 permanent-error retry); no request bytes were sent before `open_bi` failed, and if the retry fails or the deadline is already spent the underlying `open_bi` error is returned |
  | UDP routing | The first packet from a source decides the route for all its destinations | Each destination is routed by the rules; flows that reach one outbound share its session, so the external mapping stays endpoint-independent. Single-destination protocols such as plain VMess are the exception |
- | Streams a client holds open on a `tuic` or `hysteria2` listener | No limit | 1024 in each direction at once; only streams open at the same time count, so a client that closes its streams opens any number over time |
-@@ -126,7 +126,7 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
+ | How long an idle UDP flow is kept | 60 s for every session (`tunnel/tunnel.go:63`) | sing-box's default timeouts and port table: 30 s for a flow whose first datagram is a DTLS record or that the QUIC sniffer identifies, whatever its port; otherwise 10 s to ports 53, 123 and 3478 (DNS, NTP, STUN), 30 s to port 443 and 5 min to any other. Concord does not sniff DNS, NTP, STUN or BitTorrent to override the port as sing-box's `sniff` action can. An outbound session that flows share keeps the longest timeout of any flow bound to it since it was made. No key sets these; `tun.udp-timeout` still sets only the TUN stack's own UDP timeout |
+@@ -148,7 +148,7 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
  | Picking a dead `fallback` member | Stores the pick, then tests the member; a connection during the test drops the pick (`adapter/outboundgroup/fallback.go:105-145`) | Stores the pick, then tests the member; a connection during the test uses another member, and the pick stays until the test decides |
  | Hysteria2 port hopping | Changes only the destination port on the same local UDP socket (`metacubex/sing-quic` `hysteria2/client.go`) | Opens a new local UDP socket on each hop and keeps the previous socket readable until the next hop, matching the official Hysteria2 client and sing-box (and mihomo's Hysteria v1); if an idle connection stays silent across more than one hop before the 10 s keepalive fires, server packets sent to an already-closed port wait for the next client packet |
  | Hysteria v1 port hopping over `dialer-proxy` | Opens a new UDP association through `dialer-proxy` on each hop (`adapter/outbound/hysteria.go:73-79`, `:261`, `transport/hysteria/conns/udp/hop.go:144-181`) | Keeps the existing `dialer-proxy` UDP session and hops only the destination port; direct connections rotate the local UDP socket as mihomo does |
--| `type: smart` | Not a group type | Reads vernesong/mihomo's `smart` group without its model: a node's score is its probe delay plus the failures real flows met through it, decayed over the group's `interval`; `max-failed-times` failures in a row eject it for a while; each site (its registrable domain) keeps the node that served it for an hour and leaves it only when that node fails it. `policy-priority` (`pattern:factor` pairs separated by `;`, the first matching pair wins) divides a node's delay by its factor, so a factor above 1 prefers the node, the opposite direction to Surge's `policy-priority` |
+-| `type: smart` | Not a group type | Reads vernesong/mihomo's group settings and works without a model. Scores combine probe delay with failure penalties that decay over `interval`. Slow dials or TLS first responses on several sites, and URL tests that are often slow, can raise a member's delay, including for UDP selection. TCP remembers a member per site for an hour after each use. A failure can move the site, including a proxy error before the first response, as can two consecutive slow dials or TLS first responses. See [Smart Groups](usage.md#smart-groups) for thresholds and scope. Consecutive failures reaching `max-failed-times` temporarily eject a member. `policy-priority` divides the delay by the factor in the first matching `pattern:factor` pair (separate pairs with `;`). Factors above 1 prefer a member, the opposite direction to Surge |
 +| `type: smart` | Not a group type | Uses scoped TCP/UDP history, optional LightGBM, ASN grouping and CSV collection. Winners refresh asynchronously after 10 minutes. Health checks, node ejections, explicit selections and provider updates use Concord facilities. Smart can make additional DNS queries, HTTPS status requests to the target and exit checks through the node. |
  | Inbound TLS `ech-key` `retry_configs` | Leaves `SendAsRetry` false (`component/ech/key.go:91-108`) and sends no `retry_configs` on ECH rejection | Sends all configured ECH keys as `retry_configs` per RFC 9849 so clients that consume `retry_configs` (such as Concord and sing-box; mihomo does not) recover automatically from a stale ECH config |
  | Inbound TLS `ech-key` HPKE KEM | Accepts any HPKE KEM supported by `metacubex/hpke` (`GenECHConfig` generates X25519 `0x0020`) | Supports DHKEM(X25519, HKDF-SHA256) (`0x0020`) only; keys using other KEMs (such as P-256 `0x0010`) fail explicitly when loaded |
  | Listener `ech-key` without `certificate` and `private-key` | Silently ignores `ech-key` when no certificate is configured | Skips the listener with a `listener_skipped` warning (`ech-key requires certificate`), matching `client-auth` |
-@@ -301,9 +301,6 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
+@@ -349,9 +349,6 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
  - A rule provider's `path-in-bundle`: `BundleMRS.7z` is not read, so a provider whose local file is missing loads
    from its `url` or fails to load, as in mihomo when the home directory has no `BundleMRS.7z`. The key is ignored,
    noted at `info`.
@@ -3201,10 +3469,10 @@ index ca927608..f86d9bfc 100644
  - Shadowsocks ciphers that only `sing-shadowsocks2` has: `aes-192-gcm`, `aes-192-ccm`, `chacha8-ietf-poly1305`,
    `xchacha8-ietf-poly1305`, `rabbit128-poly1305`, `aegis-128l`, `aegis-256`, `aez-384`, `deoxys-ii-256-128`,
 diff --git a/schema/config-schema.json b/schema/config-schema.json
-index 7590318a..3981295c 100644
+index 0e3011ed..36c6ebe1 100644
 --- a/schema/config-schema.json
 +++ b/schema/config-schema.json
-@@ -30,6 +30,9 @@
+@@ -31,6 +31,9 @@
        "sniffer",
        "hosts",
        "geox-url",
@@ -3214,9 +3482,9 @@ index 7590318a..3981295c 100644
        "geo-auto-update",
        "geo-update-interval",
        "profile",
-@@ -72,10 +75,7 @@
+@@ -73,10 +76,7 @@
+       "external-controller-routing-mark",
        "external-ui-url",
-       "external-ui-name",
        "external-doh-server",
 -      "global-client-fingerprint",
 -      "lgbm-auto-update",
@@ -3226,7 +3494,7 @@ index 7590318a..3981295c 100644
      ],
      "inert": [
        "geodata-mode",
-@@ -442,12 +442,11 @@
+@@ -443,12 +443,11 @@
    "profile": {
      "t0": [
        "store-fake-ip",
@@ -3242,7 +3510,7 @@ index 7590318a..3981295c 100644
      "inert": [],
      "defaults": {
        "store-selected": true,
-@@ -554,6 +553,10 @@
+@@ -555,6 +554,10 @@
    ],
    "proxy-groups": {
      "t0": [
@@ -3253,7 +3521,7 @@ index 7590318a..3981295c 100644
        "name",
        "type",
        "proxies",
-@@ -585,11 +588,7 @@
+@@ -586,11 +589,7 @@
      "t2": [
        "routing-mark",
        "interface-name",

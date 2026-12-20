@@ -26,21 +26,29 @@ FlClash-Smart 在 [FlClash](https://github.com/concord-net/FlClash) 的 [Concord
 
 **主要变化是让真实连接的表现影响下一次选路。** 例如，两个节点测速接近，但其中一个访问某站点时首字节慢、经常失败。现在 Smart 可按目标学习这段历史，下一次重排候选时把它纳入评分。即使关闭 LightGBM，也会使用移植的传统评分。自动选择时，历史高分不能让不健康的节点优先。当所有节点都未通过探测时，内核按兜底顺序尝试连接。
 
-算法参考 [vernesong/mihomo Smart 的 Go 实现](https://github.com/vernesong/mihomo/tree/1348c4d2dee81f6941443b3d8b8a78a602b3d89c/component/smart) 和 [策略组的选路代码](https://github.com/vernesong/mihomo/blob/1348c4d2dee81f6941443b3d8b8a78a602b3d89c/adapter/outboundgroup/smart.go)。本仓库将计算逻辑[移植为 Rust](concord/smart)，通过 [Concord 集成补丁](concord/integration.patch) 接入实际 TCP 拨号、UDP 会话和连接统计。客户端继续使用 FlClash 锁定的 Concord 内核。
+算法参考 [iCyrene093/mihomo Smart 的 Go 实现](https://github.com/iCyrene093/mihomo/tree/8bd579896f77c7f4515eb0c2524ad0029c08a82c/component/smart) 和 [策略组的选路代码](https://github.com/iCyrene093/mihomo/blob/8bd579896f77c7f4515eb0c2524ad0029c08a82c/adapter/outboundgroup/smart.go)。本仓库将计算逻辑[移植为 Rust](concord/smart)，通过 [Concord 集成补丁](concord/integration.patch) 接入实际 TCP 拨号、UDP 会话和连接统计。客户端继续使用 FlClash 锁定的 Concord 内核。
 
 ### 与上游 Concord 的差别
 
-对照版本为 FlClash v0.9.6 锁定的 [Concord `1a5fa602`](https://github.com/concord-net/concord/blob/1a5fa60285bc2a864a5cd539c55a81f13b31eba0/docs/compatibility.md)。该版本已支持 Smart 基础选路，[配置解析器](https://github.com/concord-net/concord/blob/1a5fa60285bc2a864a5cd539c55a81f13b31eba0/crates/config/src/group.rs) 会忽略模型、采集和 ASN 开关。
+对照版本为 FlClash v0.9.7 锁定的 [Concord `75f4014f`](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/docs/compatibility.md)。该版本已支持 Smart 基础选路，[配置解析器](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/crates/config/src/group.rs) 会忽略模型、采集和 ASN 开关。
 
-| 能力 | 上游 Concord 原生 Smart | 本仓库 v0.9.6.1 |
+| 能力 | 上游 Concord 原生 Smart | 本仓库适配版 |
 | --- | --- | --- |
 | 节点排序 | 结合探测延迟、优先级和真实连接失败，按时间衰减 | 加入网页、交互、流媒体和传输四类传统评分。可启用 LightGBM，根据模型输出和优先级更新权重，再用指数移动平均平滑波动 |
 | 实际连接质量 | 记录拨号、转发故障并临时剔除异常节点 | 区分建连与首个下载事件，统计上下行流量、峰值速率、持续时间和可归属的重传，分别用于评分和故障判断 |
-| 目标与历史 | 按站点记忆可用节点 | 支持按规则、站点或 ASN 学习，共享网络可回退到站点。TCP、UDP 分开记忆和排序，重启后可恢复历史权重 |
+| 目标与历史 | 按站点记忆节点并评估建连延迟 | 支持按规则、站点或 ASN 学习，共享网络可回退到站点。TCP、UDP 分开记忆和排序，重启后可恢复历史权重 |
 | 故障恢复 | 节点级故障后尝试其他成员，支持手动选路 | TCP 先顺序尝试，再分批并发拨号。UDP 仅在建关联阶段重试。区分节点异常、站点拒绝和无响应，减少把局部问题扩大到整个规则的机会 |
 | 模型与采集 | 不加载 LightGBM，也不生成训练样本 | 支持模型校验、热加载、损坏回退与可选的本地 CSV 采样。使用预训练模型不需要开启采集 |
 
 **与 mihomo Smart 的对齐范围**　已移植特征编码、缩放、树推理、传统评分、权重更新、候选排序和故障反馈。Concord 继续使用自身的 DNS、协议栈、健康检查、任务调度及快照格式。并发获胜顺序、共享套接字统计和持久化细节可能不同。以上优势指相对该版 Concord 新增的选路依据和恢复能力，实际延迟和吞吐取决于节点与网络条件。
+
+### FlClash v0.9.7 适配说明
+
+[客户端 v0.9.7](https://github.com/concord-net/FlClash/releases/tag/v0.9.7) 由 Concord 合成配置。客户端保留订阅的入站信任限制，脚本、订阅限制和用户覆盖生效后再确定端口。应用成功后，客户端从内核的合成报告读取 HTTP 代理端口及资源设置。预览配置不会切换系统代理。
+
+- 客户端混合端口留空或为 0 表示跟随本地配置或已信任的订阅。未信任订阅的代理端口和局域网监听设置会被移除，客户端设置仍可生效。配置显式指定 `mixed-port: 0` 会关闭混合监听，此时可以使用独立的 HTTP `port`。如果两者均未设置，默认使用 7890，已被 SOCKS、redir 或 tproxy 占用时不会抢占。
+- TCP 和 UDP 的选路缓存按目标主机、规则、端口和网络类型区分。重试切换节点后按新出口计算直连状态。UDP 收到回复后正常过期不会被当成拨号失败。
+- 可运行 `python tests/parity/run.py` 对照固定提交的 Go 和 Rust 结果。`--benchmark` 额外测量模型推理耗时，无法据此判断端到端连接性能。
 
 ## 下载与升级
 
@@ -106,21 +114,21 @@ Smart 自动切换节点只影响新连接。手动指定节点后，即使连�
 
 ## 自动构建与发布
 
-1. 默认分支的 GitHub Actions 每天 UTC 00:00（北京时间 08:00）检查一次 FlClash 稳定版和 [vernesong/mihomo 的 Prerelease-Alpha](https://github.com/vernesong/mihomo/releases/tag/Prerelease-Alpha) 所指的提交。任一变化都会触发构建。单独发布 Rust 移植更新时递增 [`PORT_REVISION`](scripts/check_upstream.py)，同一客户端版本下依次生成第四段修订号。
+1. 默认分支的 GitHub Actions 每天 UTC 00:00（北京时间 08:00）检查一次 FlClash 稳定版和 [iCyrene093/mihomo 的 main-smart](https://github.com/iCyrene093/mihomo/tree/main-smart) 所指的提交。任一变化都会触发构建。单独发布 Rust 移植更新时递增 [`PORT_REVISION`](scripts/check_upstream.py)，同一客户端版本下依次生成第四段修订号。
 2. 构建使用客户端锁定的 Concord 子模块，应用 [集成补丁](concord/integration.patch) 和 [Smart 的 Rust 实现](concord/smart)。构建时从固定的 Smart 提交提取 ASN、域名、端口和地区分类表。Go 侧新增算法需要单独移植。
 3. 发布前核对 15 个安装包的名称、大小和 SHA-256，生成 `manifest.json` 和 `FlClash-<版本>-SHA256SUMS`。新版本产物未齐时保留为草稿。
 4. 手动运行工作流可选择平台或强制重建。补建时选择 `all`，在 `resume_run` 中填入运行 ID（多个 ID 用逗号分隔），即可复用同一分支、同一版本和相同源码的有效产物。macOS 默认使用 Intel 构建机生成 Intel 和 Apple Silicon 两种安装包。打包前会检查 Tailscale 的 Go 依赖，失败后最多重试两次。
 
 ## Smart 上游变更提醒
 
-每天北京时间 08:00，独立工作流会检查 vernesong/mihomo 的 `Prerelease-Alpha` 发布源码。Smart 推理、评分、统计、采集、隧道重试与退避实现或其他文件中的 Smart 配置相关代码发生变化时，会创建 GitHub Issue 并 @仓库所有者，提示人工评估及适配 Concord。提醒附带比较范围、目标提交和文件列表，同一目标提交仅提醒一次，关闭 Issue 后也不会重复提醒。
+每天北京时间 08:00，独立工作流会检查 iCyrene093/mihomo 的 `main-smart` 分支源码。Smart 推理、评分、统计、采集、隧道重试与退避实现或其他文件中的 Smart 配置相关代码发生变化时，会创建 GitHub Issue 并 @仓库所有者，提示人工评估及适配 Concord。提醒附带比较范围、目标提交和文件列表，同一目标提交仅提醒一次，关闭 Issue 后也不会重复提醒。
 
-v0.9.6.1 复核的 [Smart 适配基准](https://github.com/vernesong/mihomo/commit/1348c4d2dee81f6941443b3d8b8a78a602b3d89c) 是 `1348c4d2dee81f6941443b3d8b8a78a602b3d89c`。首次提醒以该提交为基准，后续从最近一次提醒的提交继续比较。分类表、注释或重构也可能触发提醒，需要人工判断是否影响算法。模型文件单独更新不在本提醒范围内。
+当前的 [Smart 适配基准](https://github.com/iCyrene093/mihomo/commit/8bd579896f77c7f4515eb0c2524ad0029c08a82c) 是 `8bd579896f77c7f4515eb0c2524ad0029c08a82c`。首次提醒以该提交为基准，后续从最近一次提醒的提交继续比较。分类表、注释或重构也可能触发提醒，需要人工判断是否影响算法。模型仍使用 vernesong 发布的 LightGBM-Model，模型文件单独更新不在本提醒范围内。
 
 默认通知 `@iCyrene093`。Fork 后默认通知 Fork 所有者，也可通过仓库 Actions 变量 `SMART_NOTIFY_USER` 指定接收提醒的 GitHub 用户。邮件或推送的送达方式取决于接收者的 GitHub 通知设置。
 
 ## 致谢与许可
 
-感谢 [FlClash](https://github.com/concord-net/FlClash)、[Concord](https://github.com/concord-net/concord)、[vernesong/mihomo](https://github.com/vernesong/mihomo) 和 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)。
+感谢 [FlClash](https://github.com/concord-net/FlClash)、[Concord](https://github.com/concord-net/concord)、[vernesong/mihomo](https://github.com/vernesong/mihomo)、[iCyrene093/mihomo](https://github.com/iCyrene093/mihomo) 和 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)。
 
-Smart 移植保留上游作者的版权，参见 [mihomo 的 GPLv3 许可](https://github.com/vernesong/mihomo/blob/1348c4d2dee81f6941443b3d8b8a78a602b3d89c/LICENSE) 和 [Concord 的许可](https://github.com/concord-net/concord/blob/1a5fa60285bc2a864a5cd539c55a81f13b31eba0/LICENSE)。排序实现参考 Go 标准库，版权和 BSD 三条款许可见 [stable.rs](concord/smart/stable.rs)，并随应用分发于 `assets/data/Smart-Go-LICENSE.txt`。
+Smart 移植保留上游作者的版权，参见 [mihomo 的 GPLv3 许可](https://github.com/iCyrene093/mihomo/blob/8bd579896f77c7f4515eb0c2524ad0029c08a82c/LICENSE) 和 [Concord 的许可](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/LICENSE)。排序实现参考 Go 标准库，版权和 BSD 三条款许可见 [stable.rs](concord/smart/stable.rs)，并随应用分发于 `assets/data/Smart-Go-LICENSE.txt`。

@@ -20,6 +20,43 @@ pub(super) const WEEK: u64 = 7 * 86400;
 type Registry = HashMap<PathBuf, Weak<State>>;
 static ACTIVE: LazyLock<Mutex<Registry>> = LazyLock::new(Mutex::default);
 
+// Scores are shared by target, but a successful socket proves reachability
+// only for its own destination, rule and transport.
+#[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) struct PinKey {
+    pub(super) target: String,
+    rule: String,
+    host: String,
+    port: u16,
+    udp: bool,
+}
+
+impl PinKey {
+    pub fn new(target: &str, sample: &super::features::Sample) -> Self {
+        let host = if sample.raw_host.is_empty() {
+            sample.ip.clone()
+        } else {
+            sample.raw_host.trim_end_matches('.').to_ascii_lowercase()
+        };
+        Self {
+            target: target.into(),
+            rule: sample.rule.clone(),
+            host,
+            port: sample.port,
+            udp: sample.udp,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test(target: &str, udp: bool) -> Self {
+        Self {
+            target: target.into(),
+            udp,
+            ..Default::default()
+        }
+    }
+}
+
 type PinNames = Arc<[Arc<str>]>;
 pub(super) struct Pin {
     names: PinNames,
@@ -55,7 +92,7 @@ pub struct Records {
     pub links: Links,
     pub exits: HashMap<Arc<str>, Label>,
     #[serde(skip)]
-    pub(super) winners: HashMap<(String, bool), Pin>,
+    pub(super) winners: HashMap<PinKey, Pin>,
     #[serde(skip)]
     pub flood: (u64, u32),
     #[serde(skip)]
@@ -200,22 +237,23 @@ impl Records {
         self.exclusions(site, key, udp, now)(node)
     }
     // A late failure or probe must not evict a different member's new win.
-    pub fn unpin_member(&mut self, key: &str, udp: bool, node: &str) {
-        if let std::collections::hash_map::Entry::Occupied(entry) =
-            self.winners.entry((key.to_owned(), udp))
-            && entry.get().names.first().is_some_and(|n| &**n == node)
+    pub fn unpin_member(&mut self, key: &PinKey, node: &str) {
+        if self
+            .winners
+            .get(key)
+            .is_some_and(|p| p.names.first().is_some_and(|n| &**n == node))
         {
-            entry.remove();
+            self.winners.remove(key);
         }
     }
-    pub fn unpin(&mut self, key: &str, udp: bool) {
-        self.winners.remove(&(key.to_owned(), udp));
+    pub fn unpin_target(&mut self, target: &str, udp: bool, node: &str) {
+        self.winners.retain(|k, p| {
+            k.udp != udp || k.target != target || !p.names.first().is_some_and(|n| &**n == node)
+        });
     }
     // Only corroborated exit restrictions span both networks (mihomo ExitWatcher).
-    pub fn drop_exit_pins(&mut self, key: &str) {
-        for u in [true, false] {
-            self.unpin(key, u);
-        }
+    pub fn drop_exit_pins(&mut self, target: &str) {
+        self.winners.retain(|k, _| k.target != target);
     }
     pub fn adjust(&mut self, usage: f64) -> usize {
         let change = (usage - self.memory).abs();
@@ -319,8 +357,8 @@ impl Records {
     }
     // Hits change LRU position but leave the expiry time intact. Serve stale
     // results until the background worker has recomputed the candidate list.
-    pub fn lookup(&mut self, key: &str, udp: bool, now: u64) -> (Option<PinNames>, bool) {
-        let Some(p) = self.winners.get_mut(&(key.to_owned(), udp)) else {
+    pub fn lookup(&mut self, key: &PinKey, now: u64) -> (Option<PinNames>, bool) {
+        let Some(p) = self.winners.get_mut(key) else {
             return (None, false);
         };
         self.tick = self.tick.wrapping_add(1);
@@ -328,12 +366,12 @@ impl Records {
         (Some(p.names.clone()), now.saturating_sub(p.written) >= 600)
     }
     #[cfg(test)]
-    pub fn pin(&mut self, key: String, udp: bool, node: &Arc<str>, now: u64) {
-        self.pin_open(key, udp, node, now, 0);
+    pub fn pin(&mut self, key: PinKey, node: &Arc<str>, now: u64) {
+        self.pin_open(key, node, now, 0);
     }
-    pub fn pin_open(&mut self, key: String, udp: bool, node: &Arc<str>, now: u64, sequence: u64) {
+    pub fn pin_open(&mut self, key: PinKey, node: &Arc<str>, now: u64, sequence: u64) {
         self.tick = self.tick.wrapping_add(1);
-        if let Some(p) = self.winners.get_mut(&(key.clone(), udp)) {
+        if let Some(p) = self.winners.get_mut(&key) {
             // Concurrent tasks can enqueue their opening events out of order.
             if sequence < p.sequence {
                 return;
@@ -345,7 +383,7 @@ impl Records {
             }
         }
         self.winners.insert(
-            (key, udp),
+            key,
             Pin {
                 names: Arc::from([node.clone()]),
                 written: now,
@@ -356,35 +394,36 @@ impl Records {
         );
         self.trim_pins();
     }
-    pub fn request_refresh(&mut self, key: &str, udp: bool, send: impl FnOnce() -> bool) {
-        if let Some(p) = self.winners.get_mut(&(key.into(), udp))
+    pub fn request_refresh(&mut self, key: &PinKey, send: impl FnOnce() -> bool) {
+        if let Some(p) = self.winners.get_mut(key)
             && !p.refreshing
         {
             p.refreshing = send();
         }
     }
-    pub fn refresh(&mut self, key: String, udp: bool, now: u64, member: impl Fn(&str) -> bool) {
-        let Some(p) = self.winners.get_mut(&(key.clone(), udp)) else {
+    pub fn refresh(&mut self, key: PinKey, now: u64, member: impl Fn(&str) -> bool) {
+        let Some(p) = self.winners.get_mut(&key) else {
             return;
         };
         if !std::mem::take(&mut p.refreshing) || now.saturating_sub(p.written) < 600 {
             return;
         }
-        let mut rows: Vec<_> = if let Some(pre) = self.prefetch.get(&Self::scope(&key, udp)) {
-            pre.iter().map(|(n, w)| (n, *w)).collect()
-        } else if let Some(nodes) = self.targets.get(&key) {
-            nodes
-                .iter()
-                .map(|(n, h)| {
-                    (
-                        n,
-                        h.protocol_weight(udp) * super::weight::decay(h.last, now, 0.4),
-                    )
-                })
-                .collect()
-        } else {
-            return;
-        };
+        let mut rows: Vec<_> =
+            if let Some(pre) = self.prefetch.get(&Self::scope(&key.target, key.udp)) {
+                pre.iter().map(|(n, w)| (n, *w)).collect()
+            } else if let Some(nodes) = self.targets.get(&key.target) {
+                nodes
+                    .iter()
+                    .map(|(n, h)| {
+                        (
+                            n,
+                            h.protocol_weight(key.udp) * super::weight::decay(h.last, now, 0.4),
+                        )
+                    })
+                    .collect()
+            } else {
+                return;
+            };
         rows.retain(|(n, w)| *w > 0. && member(n));
         if !rows.is_empty() {
             rows.sort_unstable_by(|(a, x), (b, y)| y.total_cmp(x).then_with(|| a.cmp(b)));
@@ -604,7 +643,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&s, &State::open(&other, &home, 101)));
         let mut rec = lock(s.groups.get("s").unwrap());
         assert!(rec.targets.is_empty());
-        rec.pin("site".into(), true, &"b".into(), 100);
+        rec.pin(PinKey::test("site", true), &"b".into(), 100);
         rec.targets.entry("site".into()).or_default().insert(
             "a".into(),
             History {
@@ -696,11 +735,17 @@ mod tests {
     #[test]
     fn late_feedback_cannot_replace_the_newer_exit() {
         let mut r = Records::default();
-        r.pin_open("site".into(), false, &"new".into(), 100, 10);
-        r.pin_open("site".into(), false, &"old".into(), 101, 9);
-        r.pin_open("site".into(), true, &"udp".into(), 101, 8);
-        assert_eq!(&*r.lookup("site", false, 102).0.unwrap()[0], "new");
-        assert_eq!(&*r.lookup("site", true, 102).0.unwrap()[0], "udp");
+        r.pin_open(PinKey::test("site", false), &"new".into(), 100, 10);
+        r.pin_open(PinKey::test("site", false), &"old".into(), 101, 9);
+        r.pin_open(PinKey::test("site", true), &"udp".into(), 101, 8);
+        assert_eq!(
+            &*r.lookup(&PinKey::test("site", false), 102).0.unwrap()[0],
+            "new"
+        );
+        assert_eq!(
+            &*r.lookup(&PinKey::test("site", true), 102).0.unwrap()[0],
+            "udp"
+        );
     }
     #[test]
     fn stale_refresh_keeps_new_winner_and_separates_networks() {
@@ -708,7 +753,7 @@ mod tests {
         assert_eq!(r.adjust(0.5), 112);
         assert_eq!(r.adjust(0.53), 112);
         assert_eq!(r.adjust(0.91), 50);
-        r.pin("site".into(), false, &"old".into(), 100);
+        r.pin(PinKey::test("site", false), &"old".into(), 100);
         for (name, w) in [("b", 2.), ("a", 1.), ("c", 2.)] {
             r.targets.entry("site".into()).or_default().insert(
                 name.into(),
@@ -722,19 +767,19 @@ mod tests {
         r.clean(700);
         r.prefetch(700, |_| true);
         assert!(!r.prefetch.contains_key("u/site"));
-        assert!(r.lookup("site", false, 700).1);
-        r.request_refresh("site", false, || true);
-        r.request_refresh("site", false, || panic!("duplicate"));
-        r.refresh("site".into(), false, 700, |_| true);
+        assert!(r.lookup(&PinKey::test("site", false), 700).1);
+        r.request_refresh(&PinKey::test("site", false), || true);
+        r.request_refresh(&PinKey::test("site", false), || panic!("duplicate"));
+        r.refresh(PinKey::test("site", false), 700, |_| true);
         assert_eq!(
-            &*r.lookup("site", false, 701).0.unwrap(),
+            &*r.lookup(&PinKey::test("site", false), 701).0.unwrap(),
             &[Arc::<str>::from("b"), "c".into(), "a".into()]
         );
-        r.request_refresh("site", false, || true);
-        r.pin("site".into(), false, &"a".into(), 1301);
-        r.refresh("site".into(), false, 1301, |_| true);
+        r.request_refresh(&PinKey::test("site", false), || true);
+        r.pin(PinKey::test("site", false), &"a".into(), 1301);
+        r.refresh(PinKey::test("site", false), 1301, |_| true);
         assert_eq!(
-            &*r.lookup("site", false, 1302).0.unwrap(),
+            &*r.lookup(&PinKey::test("site", false), 1302).0.unwrap(),
             &[Arc::<str>::from("a")]
         );
     }

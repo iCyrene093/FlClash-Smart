@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.check_upstream import SMART_BASELINE as MI
-CORE = "1a5fa60285bc2a864a5cd539c55a81f13b31eba0"
+CORE = "75f4014f32e149732979cf167485820199263400"
 MODEL = "23633022a815fb34e510befe1c176ba50af3ced48f08b172454f4cd6b8327788"
 
 
@@ -55,7 +55,7 @@ def main():
         print("mihomo", MI, "Concord", CORE, "Model SHA-256", digest, flush=True)
         if not opts.model and digest != MODEL:
             raise ValueError("Model.bin changed. Supply --model to explicitly compare a new revision.")
-        mi = source(cache, work, "vernesong/mihomo", MI)
+        mi = source(cache, work, "iCyrene093/mihomo", MI)
         core = source(cache, work, "concord-net/concord", CORE)
         env = dict(os.environ, TZ="UTC", SMART_COMMIT=MI, SMART_SOURCE=str(mi),
                    PARITY_DIR=str(work), PARITY_MODEL=str(model))

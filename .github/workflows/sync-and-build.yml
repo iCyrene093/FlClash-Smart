@@ -40,7 +40,7 @@ permissions:
 
 env:
   PYTHONUTF8: "1"
-  FLUTTER_VERSION: '3.50.2'
+  FLUTTER_VERSION: '3.50.3'
   GO_VERSION: '1.27.3'
   LLVM_MINGW_VERSION: '20261104'
   LLVM_MINGW_SHA256: 7d7f8387a8706639b0b47a629d6e23f8b3ef9acce67e9832b8cd4c5bb2816eab
@@ -294,9 +294,9 @@ jobs:
 
           ### 本仓库对 Smart 的算法移植
 
-          我们把 [mihomo Smart](https://github.com/vernesong/mihomo/tree/${{ needs.check.outputs.smart_baseline }}/component/smart) 的特征处理、树推理、传统评分、指数移动平均、候选排序与故障反馈移植为 Rust，接入 Concord 的实际 TCP 与 UDP 转发链路。
+          我们把 [mihomo Smart](https://github.com/iCyrene093/mihomo/tree/${{ needs.check.outputs.smart_baseline }}/component/smart) 的特征处理、树推理、传统评分、指数移动平均、候选排序与故障反馈移植为 Rust，接入 Concord 的实际 TCP 与 UDP 转发链路。
 
-          **相比 FlClash v0.9.6 锁定的[原生 Concord Smart](https://github.com/concord-net/concord/blob/1a5fa60285bc2a864a5cd539c55a81f13b31eba0/docs/compatibility.md)**，本仓库在延迟探测、失败剔除和站点记忆的基础上，增加了按目标学习连接质量、跨重启保存权重、可选的模型选路和训练采样。测速接近的节点，可以按其访问具体站点的历史表现重新排序。
+          **相比 FlClash v0.9.7 锁定的[原生 Concord Smart](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/docs/compatibility.md)**，本仓库在延迟探测、失败剔除和站点记忆的基础上，增加了按目标学习连接质量、跨重启保存权重、可选的模型选路和训练采样。测速接近的节点，可以按其访问具体站点的历史表现重新排序。
 
           - 在 `type: smart` 组内开启 `uselightgbm: true` 可使用内置模型。累计两次连接结果后，模型预测参与节点排序，模型不可用时回退到网页、交互、流媒体和传输场景的传统评分。
           - TCP、UDP 独立记忆候选和权重。支持按目标或 ASN 学习、顺序及并发拨号、失败重试和手动固定节点。自动换出口时保留现有连接，避免打断正在进行的传输。
@@ -304,7 +304,7 @@ jobs:
           - Smart 可能通过代理节点探测出口和目标站点。历史可包含域名、IP、规则和节点名。训练 CSV 默认关闭，关闭采集后仍会进行本地学习。
           - Rust 实现采用独立的存储格式。并发竞速、协议和系统计数器差异仍可能影响选路结果。多路复用连接不推算单流重传。
 
-          [配置与隐私说明](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/README.md#smart-配置与隐私) · [Smart 算法适配基准](https://github.com/vernesong/mihomo/commit/${{ needs.check.outputs.smart_baseline }}) · [本次分类表来源](https://github.com/vernesong/mihomo/commit/${{ needs.check.outputs.smart_commit }})
+          [配置与隐私说明](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/README.md#smart-配置与隐私) · [Smart 算法适配基准](https://github.com/iCyrene093/mihomo/commit/${{ needs.check.outputs.smart_baseline }}) · [本次分类表来源](https://github.com/iCyrene093/mihomo/commit/${{ needs.check.outputs.smart_commit }})
 
           ### 下载与升级
 

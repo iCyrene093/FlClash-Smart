@@ -1,4 +1,4 @@
-"""Notify the maintainer when released mihomo Smart sources need port review."""
+"""Notify the maintainer when mihomo Smart sources need port review."""
 import argparse
 import json
 import os
@@ -12,8 +12,8 @@ if __package__:
 else:
     from check_upstream import SMART_BASELINE as BASELINE, smart_commit
 
-UPSTREAM = "https://github.com/vernesong/mihomo"
-MARKER = re.compile(r"<!-- concord-smart-review: ([0-9a-f]{40}) -->")
+UPSTREAM = "https://github.com/iCyrene093/mihomo"
+MARKER = re.compile(r"<!-- concord-smart-review-iCyrene093: ([0-9a-f]{40}) -->")
 CONFIG_KEY = re.compile(r"smart|lightgbm|lgbm|collectdata|sample.rate|prefer.asn", re.I)
 
 
@@ -31,7 +31,7 @@ def watched(path):
 
 
 def changes(base, head):
-    # Compare complete trees, including force-moved release tags. GitHub's
+    # Compare complete trees, including rewritten branch history. GitHub's
     # compare API truncates large file lists and assumes an ancestor relation.
     with tempfile.TemporaryDirectory() as directory:
         def git(*args):
@@ -55,10 +55,10 @@ def changes(base, head):
 
 def review_body(owner, base, head, files):
     listing = "\n".join(f"- `{path}`" for path in files)
-    return f"""<!-- concord-smart-review: {head} -->
-@{owner}，mihomo Smart 发布源码发生变化，需要人工评估并适配 Concord 的 Rust 实现。
+    return f"""<!-- concord-smart-review-iCyrene093: {head} -->
+@{owner}，mihomo Smart 分支源码发生变化，需要人工评估并适配 Concord 的 Rust 实现。
 
-本次比较从 `{base}` 到 `{head}`，对应上游 `Prerelease-Alpha` 发布标签。
+本次比较从 `{base}` 到 `{head}`，对应上游 `main-smart` 分支。
 
 [查看完整差异]({UPSTREAM}/compare/{base}...{head}) · [查看目标提交]({UPSTREAM}/commit/{head})
 

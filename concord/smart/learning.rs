@@ -7,7 +7,7 @@ use super::{
     metrics::Measured,
     model::{LIMIT, Model},
     ranking::{self, Entry},
-    store::State,
+    store::{PinKey, State},
     target,
 };
 use crate::{Outbounds, priority::Priority, shared::Shared};
@@ -112,7 +112,29 @@ pub(super) fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+struct ColdOrder {
+    members: u64,
+    epoch: u64,
+    order: Vec<usize>,
+}
+
+// A burst to the same destination repeats two public-suffix searches
+// (Concord site and Smart wildcard). Cache only immutable derived keys,
+// never a health decision, an ASN lookup, or a member index.
+struct NamedTarget {
+    host: Arc<str>,
+    rule: Arc<str>,
+    payload: Arc<str>,
+    port: u16,
+    site: Option<Arc<str>>,
+    wildcard: String,
+    endpoint: PinKey,
+}
+
 struct Policy {
+    last: arc_swap::ArcSwapOption<NamedTarget>,
+    // Initial ranking and retry ranking differ when probes have failed.
+    cold: [Mutex<Option<ColdOrder>>; 2],
     model: bool,
     prefer: bool,
     rate: f64,
@@ -123,10 +145,10 @@ struct Policy {
 }
 enum Event {
     Probe(Box<ProbeResult>),
-    Refresh(Arc<str>, String, bool),
+    Refresh(Arc<str>, PinKey),
     Backfill(Arc<str>, String),
     Opened(Arc<ConnRecord>),
-    Closed(Arc<ConnRecord>, Measured),
+    Closed(Arc<ConnRecord>, Measured, bool),
     Failed(Arc<str>, Arc<str>, Box<Sample>),
 }
 pub(crate) struct Learning {
@@ -169,6 +191,17 @@ fn flow_target(flow: &FlowMeta, host: Option<&str>) -> Sample {
         ..Default::default()
     }
 }
+// NAT expiry is a normal end of a UDP session. The scanner uses
+// ConnEnd::new(Timeout), while transport errors use ConnEnd::of_error.
+fn close_sample(udp: bool, download: u64, end: Option<&concord_common::ConnEnd>) -> Option<bool> {
+    let failed = end.is_some_and(|e| match e.reason {
+        EndReason::Timeout => !udp || !e.message.is_empty(),
+        EndReason::Reset | EndReason::Error | EndReason::Failed => true,
+        _ => false,
+    });
+    (failed || !udp || download > 0).then_some(failed)
+}
+
 impl Learning {
     pub fn new(profile: &Profile, home: &HomeDir) -> Option<Arc<Self>> {
         let policies: HashMap<Arc<str>, Policy> = profile
@@ -179,6 +212,8 @@ impl Learning {
                 (
                     Arc::from(g.name.as_str()),
                     Policy {
+                        last: Default::default(),
+                        cold: Default::default(),
                         model: g.use_lightgbm,
                         prefer: g.prefer_asn,
                         rate: if g.collect_data {
@@ -261,7 +296,13 @@ impl Learning {
         self.enqueue(Event::Opened(r.clone()));
     }
     pub fn closed(&self, r: &Arc<ConnRecord>, m: Measured) {
-        self.enqueue(Event::Closed(r.clone(), m));
+        if let Some(failed) = close_sample(
+            r.meta.network == Network::Udp,
+            r.download.load(Ordering::Relaxed),
+            r.end(),
+        ) {
+            self.enqueue(Event::Closed(r.clone(), m, failed));
+        }
     }
     pub fn failed(&self, group: &Arc<str>, node: &Arc<str>, flow: &FlowMeta, elapsed: Duration) {
         let mut s = flow_target(flow, None);
@@ -289,11 +330,12 @@ impl Learning {
             .links
             .resolve(policy.prefer, &asn, &s.rule, &s.host, &s, false);
         let at = self.time();
+        let endpoint = PinKey::new(&key, &s);
         if forget {
-            r.unpin_member(&key, s.udp, member);
+            r.unpin_member(&endpoint, member);
             return None;
         }
-        let pin = r.lookup(&key, s.udp, at).0;
+        let pin = r.lookup(&endpoint, at).0;
         let budget = r
             .targets
             .get(&key)
@@ -305,7 +347,10 @@ impl Learning {
             })
             .filter(|&ms| ms > 0)
             .map(|ms| Duration::from_millis(ranking::timeout_ms(ms)).max(super::RTO_FLOOR));
-        Some((pin.is_some(), budget))
+        Some((
+            pin.is_some_and(|p| p.first().is_some_and(|n| &**n == member)),
+            budget,
+        ))
     }
     pub fn adjust(
         &self,
@@ -328,43 +373,62 @@ impl Learning {
         let Some(data) = self.state.groups.get(name) else {
             return;
         };
-        let s = flow_target(flow, host);
-        if !s.udp && s.host.is_empty() && s.rule.is_empty() {
-            return;
-        }
-        let asn = if p.prefer {
-            self.lookup(s.asn_ip.or_else(|| s.ip.parse().ok())).0
-        } else {
-            String::new()
-        };
-        let at = self.time();
-        let mut entries: Vec<_> = view
-            .members()
-            .nodes()
-            .iter()
-            .enumerate()
-            .map(|(i, n)| Entry {
-                name: n.name().clone(),
-                weight: 0.,
-                last: 0,
-                factor: view.members().factor(i),
-                delay: n.health().last_delay_for(group.url()),
-                live: n.health().alive_for(group.url()),
-                udp: !s.udp || out.is_none_or(|o| o.udp_for(n, flow, host)),
-                excluded: false,
-                deferred: false,
-                blocked: false,
+        let named = flow.inbound.smart_destination.as_deref().filter(|c| {
+            !p.prefer
+                && flow.network == Network::Tcp
+                && !c.host.is_empty()
+                && host.filter(|h| !h.is_empty()).or_else(|| flow.dst.domain()) == Some(&*c.host)
+        });
+        let cached = named.and_then(|c| {
+            p.last.load_full().filter(|last| {
+                last.host == c.host
+                    && last.rule == c.rule
+                    && last.payload == c.payload
+                    && last.port == flow.dst.port()
             })
-            .collect();
+        });
+        let fresh;
+        let (wildcard, endpoint) = if let Some(last) = &cached {
+            view.site = last.site.clone();
+            (&last.wildcard, &last.endpoint)
+        } else {
+            let s = flow_target(flow, host);
+            if !s.udp && s.host.is_empty() && s.rule.is_empty() {
+                return;
+            }
+            let key = if p.prefer {
+                let asn = self.lookup(s.asn_ip.or_else(|| s.ip.parse().ok())).0;
+                lock(data)
+                    .links
+                    .resolve(true, &asn, &s.rule, &s.host, &s, false)
+            } else {
+                target::key(false, "", &s.rule, &s.host, false, false)
+            };
+            let endpoint = PinKey::new(&key, &s);
+            if let Some(c) = named {
+                view.site = Outbounds::smart_site(flow, host);
+                p.last.store(Some(Arc::new(NamedTarget {
+                    host: c.host.clone(),
+                    rule: c.rule.clone(),
+                    payload: c.payload.clone(),
+                    port: s.port,
+                    site: view.site.clone(),
+                    wildcard: s.host.clone(),
+                    endpoint: endpoint.clone(),
+                })));
+            }
+            fresh = (s.host, endpoint);
+            (&fresh.0, &fresh.1)
+        };
+        let key = &endpoint.target;
+        let udp = flow.network == Network::Udp;
+        let at = self.time();
         let mut records = lock(data);
-        let key = records
-            .links
-            .resolve(p.prefer, &asn, &s.rule, &s.host, &s, false);
-        let (mut pin, expired) = records.lookup(&key, s.udp, at);
+        let (mut pin, expired) = records.lookup(endpoint, at);
         if expired {
-            records.request_refresh(&key, s.udp, || {
+            records.request_refresh(endpoint, || {
                 self.sender
-                    .try_send(Event::Refresh(name.clone(), key.clone(), s.udp))
+                    .try_send(Event::Refresh(name.clone(), endpoint.clone()))
                     .is_ok()
             });
         }
@@ -377,7 +441,84 @@ impl Learning {
         {
             pin = None;
         }
-        if s.udp
+        // A single healthy cached TCP winner needs no ranking or per-member
+        // allocation. Keep exit rechecks, exclusion and health semantics.
+        if !udp
+            && let Some([winner]) = pin.as_deref()
+            && !records.sites.contains_key(wildcard)
+            && (records.hosts.is_empty() || !records.status(wildcard, key, winner, false, at))
+            && !records
+                .stability
+                .get(winner)
+                .is_some_and(|(_, until)| *until > at)
+            && view.members().has_unique_names()
+            && let Some(i) = view.index_of(winner)
+            && view
+                .members()
+                .nodes()
+                .get(i)
+                .is_some_and(|n| n.health().alive_for(group.url()))
+        {
+            view.order = Some(vec![i]);
+            return;
+        }
+        // Reuse only the destination-independent TCP order. A probe or a
+        // provider replacement invalidates it. UDP capability can vary by target.
+        let cold = |r: &super::store::Records| {
+            !r.targets.contains_key(key)
+                && !r.sites.contains_key(wildcard)
+                && !r.stability.values().any(|(_, until)| *until > at)
+                && (r.hosts.is_empty()
+                    || (!r
+                        .hosts
+                        .contains_key(&super::store::Records::scope(wildcard, false))
+                        && !r
+                            .hosts
+                            .contains_key(&super::store::Records::scope(key, false))))
+                && (r.prefetch.is_empty()
+                    || !r
+                        .prefetch
+                        .contains_key(&super::store::Records::scope(key, false)))
+        };
+        let members = view.members().id();
+        let epoch = group.health_watch().epoch();
+        let [initial, redial] = &p.cold;
+        let slot = if retry.is_some() { redial } else { initial };
+        let mut cacheable = !udp && pin.is_none() && cold(&records);
+        if cacheable {
+            if flow.inbound.smart_destination.is_none() && p.priority.is_empty() {
+                return;
+            }
+            if let Some(hit) = lock(slot).as_ref()
+                && hit.members == members
+                && hit.epoch == epoch
+            {
+                view.order = Some(hit.order.clone());
+                return;
+            }
+        }
+        // UDP capability checks may recursively resolve a nested group.
+        drop(records);
+        let mut entries: Vec<_> = view
+            .members()
+            .nodes()
+            .iter()
+            .enumerate()
+            .map(|(i, n)| Entry {
+                name: n.name().clone(),
+                weight: 0.,
+                last: 0,
+                factor: view.members().factor(i),
+                delay: n.health().last_delay_for(group.url()),
+                live: n.health().alive_for(group.url()),
+                udp: !udp || out.is_none_or(|o| o.udp_for(n, flow, host)),
+                excluded: false,
+                deferred: false,
+                blocked: false,
+            })
+            .collect();
+        let mut records = lock(data);
+        if udp
             && pin
                 .as_deref()
                 .and_then(|n| n.first())
@@ -385,18 +526,19 @@ impl Learning {
         {
             pin = None;
         }
-        let known = records.targets.contains_key(&key);
+        cacheable = cacheable && cold(&records);
+        let known = records.targets.contains_key(key);
         let limit = (entries.len() / 3).max(2);
-        let blocked = records.blocked(&s.host, s.udp, limit, at);
-        if let Some(w) = records.sites.get_mut(&s.host)
+        let blocked = records.blocked(wildcard, udp, limit, at);
+        if let Some(w) = records.sites.get_mut(wildcard)
             && !w.host.is_empty()
             && at.saturating_sub(w.backfill) >= 2
         {
             w.backfill = at;
-            self.enqueue(Event::Backfill(name.clone(), s.host.clone()));
+            self.enqueue(Event::Backfill(name.clone(), wildcard.clone()));
         }
         {
-            let excluded = records.exclusions(&s.host, &key, s.udp, at);
+            let excluded = records.exclusions(wildcard, key, udp, at);
             for e in &mut entries {
                 e.blocked = records
                     .stability
@@ -406,25 +548,25 @@ impl Learning {
             }
         }
         let super::store::Records { sites, exits, .. } = &mut *records;
-        if let Some(w) = sites.get_mut(&s.host) {
+        if let Some(w) = sites.get_mut(wildcard) {
             for e in &mut entries {
                 e.deferred = w.defer(&e.name, exits.get(&e.name), p.prefer, at);
             }
         }
-        if let Some(nodes) = records.targets.get(&key) {
+        if let Some(nodes) = records.targets.get(key) {
             for e in &mut entries {
                 if let Some(h) = nodes
                     .get(&e.name)
                     .filter(|h| at.saturating_sub(h.last) <= super::store::WEEK)
                 {
                     e.last = h.last;
-                    e.weight = h.protocol_weight(s.udp);
+                    e.weight = h.protocol_weight(udp);
                 }
             }
         }
         if let Some(pre) = records
             .prefetch
-            .get(&super::store::Records::scope(&key, s.udp))
+            .get(&super::store::Records::scope(key, udp))
         {
             for e in &mut entries {
                 e.weight = pre.get(&e.name).copied().unwrap_or(0.);
@@ -432,7 +574,7 @@ impl Learning {
             }
         }
         drop(records);
-        if !s.udp
+        if !udp
             && !known
             && pin.is_none()
             && p.priority.is_empty()
@@ -447,7 +589,7 @@ impl Learning {
         {
             return;
         }
-        let mut order = ranking::order(&entries, at, s.udp, p.tolerance, pin.as_deref());
+        let mut order = ranking::order(&entries, at, udp, p.tolerance, pin.as_deref());
         if order.len() < 10 && pin.is_none() && entries.iter().any(|e| e.deferred) {
             let mut candidates: Vec<_> = entries
                 .iter()
@@ -469,7 +611,7 @@ impl Learning {
             });
             let mut r = lock(data);
             let super::store::Records { sites, exits, .. } = &mut *r;
-            if let Some(w) = sites.get_mut(&s.host) {
+            if let Some(w) = sites.get_mut(wildcard) {
                 for i in candidates {
                     if let Some(e) = entries.get(i)
                         && w.fallback(&e.name, exits.get(&e.name), p.prefer, at)
@@ -506,7 +648,7 @@ impl Learning {
             order.extend(backups.into_iter().take(10 - order.len()));
         }
         // Even the last resort (all exits deferred) must stay on UDP.
-        if s.udp && order.is_empty() {
+        if udp && order.is_empty() {
             order.extend(
                 entries
                     .iter()
@@ -517,6 +659,13 @@ impl Learning {
             );
         }
         if !order.is_empty() {
+            if cacheable && epoch == group.health_watch().epoch() {
+                *lock(slot) = Some(ColdOrder {
+                    members,
+                    epoch,
+                    order: order.clone(),
+                });
+            }
             view.order = Some(order);
         }
     }
@@ -777,7 +926,7 @@ impl Worker {
                     .insert(node.clone(), host.clone());
                 if r.status(key, key, node, false, at) {
                     // The HTTPS verdict belongs to the TCP scope above.
-                    r.unpin_member(key, false, node);
+                    r.unpin_target(key, false, node);
                 }
             }
             self.changes += 1;
@@ -1009,14 +1158,14 @@ impl Worker {
     }
     fn handle(&mut self, event: Event) {
         let (r, metrics) = match event {
-            Event::Refresh(name, key, udp) => {
+            Event::Refresh(name, key) => {
                 if let Some(m) = self.learning.state.groups.get(&name) {
                     let members = self
                         .out
                         .upgrade()
                         .and_then(|o| o.group(&name))
                         .map(|g| g.members());
-                    lock(m).refresh(key, udp, self.learning.time(), |node| {
+                    lock(m).refresh(key, self.learning.time(), |node| {
                         members.as_ref().is_some_and(|m| m.find(node).is_some())
                     });
                 }
@@ -1074,7 +1223,7 @@ impl Worker {
                 return;
             }
             Event::Opened(r) => (r, None),
-            Event::Closed(r, m) => (r, Some(m)),
+            Event::Closed(r, m, failed) => (r, Some((m, failed))),
             Event::Failed(g, n, s) => return self.observe(&g, &n, *s, false),
         };
         if r.end().is_some_and(|e| e.reason == EndReason::Core) {
@@ -1112,7 +1261,7 @@ impl Worker {
                 .unwrap_or_default(),
             ..Default::default()
         };
-        if let Some(m) = metrics {
+        if let Some((m, failed)) = metrics {
             s.peak = m.peak;
             s.latency_ms = m.latency;
             if !s.udp
@@ -1141,12 +1290,7 @@ impl Worker {
                 / 60000.;
             s.upload = r.upload.load(Ordering::Relaxed) as f64 / 1048576.;
             s.download = r.download.load(Ordering::Relaxed) as f64 / 1048576.;
-            s.failed = r.end().is_some_and(|e| {
-                matches!(
-                    e.reason,
-                    EndReason::Timeout | EndReason::Reset | EndReason::Error | EndReason::Failed
-                )
-            });
+            s.failed = failed;
         }
         for pair in r.chains.windows(2) {
             if let [node, group] = pair
@@ -1202,8 +1346,9 @@ impl Worker {
             return;
         }
         if opened {
+            let endpoint = PinKey::new(&key, &s);
             if let Some(previous) = records
-                .lookup(&key, s.udp, at)
+                .lookup(&endpoint, at)
                 .0
                 .and_then(|v| v.first().cloned())
                 && previous != *node
@@ -1216,7 +1361,7 @@ impl Worker {
             }
             // Only new dials follow an automatic exit change. A late success or a
             // low score on a sibling must not cancel a healthy in-flight TCP/UDP relay.
-            records.pin_open(key, s.udp, node, at, record.map_or(0, |r| r.seq));
+            records.pin_open(endpoint, node, at, record.map_or(0, |r| r.seq));
             return;
         }
         if s.failed {
@@ -1346,7 +1491,7 @@ impl Worker {
         let weight = if s.udp { udp } else { tcp };
         *weight = ranking::ema(*weight, score);
         if blocked || code == 4 || (probe_stalled && records.status(&key, &key, node, s.udp, at)) {
-            records.unpin_member(&key, s.udp, node);
+            records.unpin_member(&PinKey::new(&key, &s), node);
         }
         records.store_history(key, node.clone(), h, at);
         drop(records);
@@ -1381,6 +1526,20 @@ pub(super) mod tests {
 proxy-groups:
   - {name: s, type: smart, proxies: [a,b], url: 'https://probe.test', uselightgbm: true}
   - {name: outer, type: select, proxies: [s]}";
+    #[test]
+    fn udp_expiry_requires_a_reply_and_preserves_transport_errors() {
+        use concord_common::ConnEnd;
+        let idle = ConnEnd::new(EndReason::Timeout);
+        let timeout = ConnEnd::of_error(&std::io::ErrorKind::TimedOut.into());
+        assert_eq!(close_sample(true, 0, Some(&idle)), None);
+        assert_eq!(close_sample(true, 12, Some(&idle)), Some(false));
+        assert_eq!(close_sample(true, 0, Some(&timeout)), Some(true));
+        assert_eq!(
+            close_sample(true, 0, Some(&ConnEnd::new(EndReason::Local))),
+            None
+        );
+        assert_eq!(close_sample(false, 0, Some(&idle)), Some(true));
+    }
     #[test]
     fn only_commit_valid_current_non_cancelled_downloads() {
         let dir = tempfile::tempdir().unwrap();
@@ -1462,6 +1621,112 @@ proxy-groups:
         pub fn leaf(&self, host: &str) -> String {
             self.rig.leaf_at("outer", host)
         }
+    }
+    #[test]
+    fn socket_winners_do_not_leak_across_sibling_hosts_or_ports() {
+        let mut routed = Routed::new(None);
+        let mut sample = Sample {
+            raw_host: "a.test.org".into(),
+            host: "*.test.org".into(),
+            port: 443,
+            ..Default::default()
+        };
+        routed.observe("b", sample.clone(), true);
+        sample.raw_host = "b.test.org".into();
+        routed.observe("a", sample.clone(), true);
+        sample.raw_host = "a.test.org".into();
+        sample.port = 80;
+        routed.observe("a", sample, true);
+        assert_eq!(routed.leaf("a.test.org"), "b");
+        assert_eq!(routed.leaf("b.test.org"), "a");
+    }
+    use concord_common::{ConnEnd, ConnMeta, Host, InboundInfo, InboundKind};
+    fn udp_record() -> Arc<ConnRecord> {
+        Arc::new(ConnRecord::new(
+            ConnMeta {
+                network: Network::Udp,
+                inbound: InboundInfo::new(InboundKind::Socks5),
+                src: "127.0.0.1:1".parse().unwrap(),
+                dst_ip: Some("1.2.3.4".parse().unwrap()),
+                dst_port: 1,
+                host: Host::default(),
+                sniff_host: Host::default(),
+                dns_mode: None,
+                uid: None,
+                process: String::new(),
+                process_path: String::new(),
+                remote_destination: String::new(),
+                src_geoip: None,
+                dst_geoip: None,
+                src_asn: String::new(),
+                dst_asn: String::new(),
+                rematch_name: String::new(),
+                special_rules: String::new(),
+                special_proxy: String::new(),
+            },
+            Box::new([Arc::from("a"), Arc::from("s")]),
+            Box::new([]),
+            Arc::from("Match"),
+            Arc::from(""),
+            false,
+            0,
+        ))
+    }
+
+    #[test]
+    fn udp_expiry_regression() {
+        let mut routed = Routed::new(None);
+        let record = udp_record();
+        record.download.store(80, Ordering::Relaxed);
+        record.set_end(ConnEnd::new(EndReason::Timeout));
+        let rig = Rig::new(CONFIG);
+        let group = rig.out.group("s").unwrap();
+        let input = group.shared().learning.get().unwrap();
+        input.closed(&record, Measured::default());
+        let event = lock(&input.receiver).as_mut().unwrap().try_recv().unwrap();
+        routed.worker.handle(event);
+        let records = lock(&routed.worker.learning.state.groups["s"]);
+        let h = records.targets.values().next().unwrap().get("a").unwrap();
+        assert_eq!((h.success, h.failure), (1, 0));
+    }
+
+    #[test]
+    fn cold_order_rechecks_exclusions_and_health_epoch() {
+        let r = Routed::new(None);
+        let mut flow = Rig::flow("www.example.org");
+        flow.inbound.smart_destination = Some(Arc::new(concord_common::SmartDestination {
+            host: "www.example.org".into(),
+            ..Default::default()
+        }));
+        let group = r.rig.out.group("s").unwrap();
+        let pick = || {
+            group
+                .smart()
+                .unwrap()
+                .pick(&group, &group.members(), &flow, None, crate::Touch::Yes)
+        };
+        let a = pick();
+        let learning = &r.worker.learning;
+        let [initial, _] = &learning.policies["s"].cold;
+        let old_epoch = lock(initial).as_ref().unwrap().epoch;
+        assert_eq!(pick(), a);
+        group.health_watch().notify();
+        assert_eq!(pick(), a);
+        assert_ne!(lock(initial).as_ref().unwrap().epoch, old_epoch);
+        let node = group.members().nodes()[a].name().clone();
+        let mut data = lock(&learning.state.groups["s"]);
+        data.mark_failure(super::super::store::FailureEvent {
+            site: "*.example.org",
+            target: "*.example.org",
+            node: &node,
+            code: 4,
+            udp: false,
+            now: learning.time(),
+            max: 1,
+            limit: 2,
+        });
+        drop(data);
+        assert_ne!(pick(), a);
     }
     #[test]
     fn learned_target_respects_manual_selection_and_new_winner() {

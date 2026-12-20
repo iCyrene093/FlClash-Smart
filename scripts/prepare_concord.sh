@@ -13,7 +13,7 @@ for path in lightgbm/lightgbm.go target.go; do
     continue
   fi
   curl -fsSL --retry 3 -o "$tmp/$path" \
-    "https://raw.githubusercontent.com/vernesong/mihomo/$SMART_COMMIT/component/smart/$path"
+    "https://raw.githubusercontent.com/iCyrene093/mihomo/$SMART_COMMIT/component/smart/$path"
 done
 python "$root/scripts/smart_tables.py" "$tmp" "$tmp/tables.rs"
 git apply --check "$root/concord/integration.patch"

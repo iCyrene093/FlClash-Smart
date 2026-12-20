@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Run via tests/parity/run.py. Expected values only come from the Go process.
 
+use super::store::PinKey;
 use super::{
     collector, exits,
     features::{History, Sample},
@@ -327,9 +328,13 @@ fn against_mihomo() {
                 } else {
                     let mut pins = super::store::Records::default();
                     if boolean(&v[2]) {
-                        pins.pin("site".into(), false, &nodes.last().unwrap().name, 100);
+                        pins.pin(
+                            PinKey::test("site", false),
+                            &nodes.last().unwrap().name,
+                            100,
+                        );
                     }
-                    let (pin, _) = pins.lookup("site", false, 101);
+                    let (pin, _) = pins.lookup(&PinKey::test("site", false), 101);
                     let order = ranking::order(&nodes, 101, false, 0, pin.as_deref());
                     let mut batches = Vec::new();
                     for round in 0..SmartRetries::MAX_ATTEMPTS {
@@ -343,9 +348,11 @@ fn against_mihomo() {
                         batches.push(names);
                     }
                     assert_eq!(serde_json::json!(batches), v[3], "{v}");
-                    pins.unpin("site", false);
+                    pins.winners.remove(&PinKey::test("site", false));
                     assert_eq!(
-                        pins.lookup("site", false, 102).0.map_or(0, |p| p.len()),
+                        pins.lookup(&PinKey::test("site", false), 102)
+                            .0
+                            .map_or(0, |p| p.len()),
                         int(&v[4]) as usize
                     );
                 }
@@ -481,9 +488,9 @@ fn against_mihomo() {
                 let at = int(&v[1]);
                 let udp = boolean(&v[2]);
                 if boolean(&v[3]) {
-                    pins.pin("cache".into(), udp, &"a".into(), at);
+                    pins.pin(PinKey::test("cache", udp), &"a".into(), at);
                 }
-                let (names, expired) = pins.lookup("cache", udp, at);
+                let (names, expired) = pins.lookup(&PinKey::test("cache", udp), at);
                 assert_eq!(names.is_some() && !expired, boolean(&v[4]));
                 assert_eq!(serde_json::to_value(names).unwrap(), v[5]);
                 assert_eq!(expired, boolean(&v[6]));

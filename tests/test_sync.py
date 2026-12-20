@@ -19,11 +19,11 @@ class SyncTests(unittest.TestCase):
         ]):
             self.assertEqual(sync.client_release(), "v0.9.6")
 
-    def test_smart_release_tag(self):
+    def test_smart_branch(self):
         sha = "a" * 40
         with patch.object(sync, "api", return_value={"object": {"type": "commit", "sha": sha}}) as api:
             self.assertEqual(sync.smart_commit(), sha)
-            api.assert_called_once_with("vernesong/mihomo/git/ref/tags/Prerelease-Alpha")
+            api.assert_called_once_with("iCyrene093/mihomo/git/ref/heads/main-smart")
         with patch.object(sync, "api", return_value={"object": {"type": "commit", "sha": "invalid"}}):
             with self.assertRaises(ValueError):
                 sync.smart_commit()

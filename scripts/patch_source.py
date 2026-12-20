@@ -23,8 +23,7 @@ def apply_snippet_replacement(content: str, old_snippet: str, new_snippet: str, 
         print(f"  [+] Regex fallback applied: {desc}")
         return new_content
     else:
-        print(f"  [!] Warning: Failed to match snippet for: {desc}")
-        return content_norm
+        raise ValueError(f"FlClash source changed: {desc}")
 
 def patch_constant_dart(src_dir: str, target_repo: str):
     if not re.fullmatch(r"[\w-]+/[\w.-]+", target_repo, re.ASCII):
@@ -560,168 +559,162 @@ def patch_preferences_and_state(src_dir: str):
         with open(state_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
 
-def patch_task_dart(src_dir: str):
-    path = os.path.join(src_dir, "lib", "common", "task.dart")
-    if not os.path.exists(path):
-        print(f"[!] File not found: {path}")
-        return
-    with open(path, "r", encoding="utf-8", newline="") as f:
-        content = f.read()
+def patch_recipe(src_dir: str):
+    # From 0.9.7 the core composes the document after script and source
+    # restrictions. Let the same recipe drive preview, apply and replay.
+    path = Path(src_dir, "lib/common/recipe.dart")
+    content = path.read_text(encoding="utf-8")
+    def replace(old, new):
+        nonlocal content
+        content = apply_snippet_replacement(content, old, new, f"Recipe {old[:35]}")
 
-    print(f"[*] Patching non-intrusive config logic in {path}...")
+    replace("    this.hostEffects = true,", """    this.hostEffects = true,
+    this.defaultMixedPort,""")
+    replace("  final bool hostEffects;", """  final bool hostEffects;
+  final int? defaultMixedPort;""")
+    replace("    if (patch.isNotEmpty) 'patch':", """    'default-mixed-port': ?defaultMixedPort,
+    if (patch.isNotEmpty) 'patch':""")
+    replace("withPatch(List<PatchEntry> patch, {required bool hostEffects})",
+            "withPatch(List<PatchEntry> patch, {required bool hostEffects, int? defaultMixedPort})")
+    replace("        hostEffects: hostEffects,", """        hostEffects: hostEffects,
+        defaultMixedPort: defaultMixedPort,""")
+    for key, prop in (("mixed-port", "mixedPort"), ("port", "port"), ("socks-port", "socksPort")):
+        entry = f"  '{key}': config.{prop},"
+        replace(entry, f"  if (config.{prop} > 0){entry}")
+    replace("  'allow-lan': config.allowLan,", """  if (config.generalOverrideKeys.contains(GeneralOverrideKey.allowLan))
+    'allow-lan': config.allowLan,""")
+    replace("recipePatchOf(PatchInputs data)", "recipePatchOf(PatchInputs data, {String modelUrl = defaultSmartModelUrl})")
+    replace("""    const PatchEntry.replace(['profile', 'store-selected'], false),
+    PatchEntry.replace(['geox-url'], data.patchConfig.geoXUrl.raw),""", """    const PatchEntry.replace(['profile', 'store-selected'], false,
+      condition: PatchCondition.equals(['profile', 'store-selected'], null)),
+    if (data.patchConfig.generalOverrideKeys.contains(GeneralOverrideKey.geoXUrl)) ...[
+      PatchEntry.replace(['geox-url'], data.patchConfig.geoXUrl.raw),
+      PatchEntry.replace(['lgbm-url'], modelUrl),
+    ] else ...[
+      for (final empty in [null, const <String, Object?>{}])
+        PatchEntry.replace(['geox-url'], defaultGeoXUrl.map((k, v) => MapEntry(k.name, v)),
+          condition: PatchCondition.equals(['geox-url'], empty)),
+      for (final empty in [null, ''])
+        PatchEntry.replace(['lgbm-url'], defaultSmartModelUrl,
+          condition: PatchCondition.equals(['lgbm-url'], empty)),
+    ],""")
+    for key, prop in (("keep-alive-interval", "keepAliveInterval"), ("keep-alive-idle", "keepAliveIdle"),
+                      ("disable-keep-alive", "disableKeepAlive")):
+        entry = f"    PatchEntry.replace(['{key}'], config.{prop}),"
+        condition = ("config.generalOverrideKeys.contains(GeneralOverrideKey.disableKeepAlive)"
+                     if prop == "disableKeepAlive" else f"config.{prop} > 0")
+        replace(entry, f"    if ({condition})\n  {entry}")
+    for key, prop in (("geo-auto-update", "geoAutoUpdate"), ("geo-update-interval", "geoUpdateInterval")):
+        replace(f"    PatchEntry.replace(['{key}'], config.{prop}),",
+                f"    PatchEntry.replace(['{key}'], config.{prop}, condition: const PatchCondition.equals(['{key}'], null)),")
+    path.write_text(content, encoding="utf-8")
 
-    content = apply_snippet_replacement(
-        content, "typedef RealProfile = ({", """typedef RealProfile = ({
-  bool allowLan,
-  int? mixedPort,
-  Map<String, String>? geoXUrl,
-  String? lgbmUrl,""", "RealProfile definition with state fields"
-    )
-    # Concord owns its hosted controller. Preserve subscription sanitization,
-    # platform restrictions and authentication on all inbound overrides.
-    content = content.replace("  'mixed-port': config.mixedPort,", "  if (config.mixedPort > 0) 'mixed-port': config.mixedPort,")
-    content = content.replace("  'port': config.port,", "  if (config.port > 0) 'port': config.port,")
-    content = content.replace("  'socks-port': config.socksPort,", "  if (config.socksPort > 0) 'socks-port': config.socksPort,")
-    content = content.replace("  'allow-lan': config.allowLan,", "  if (config.generalOverrideKeys.contains(GeneralOverrideKey.allowLan)) 'allow-lan': config.allowLan,")
-    old_ports = """  rawConfig['keep-alive-interval'] = realPatchConfig.keepAliveInterval;
-  rawConfig['keep-alive-idle'] = realPatchConfig.keepAliveIdle;
-  rawConfig['disable-keep-alive'] = realPatchConfig.disableKeepAlive;"""
-    new_ports = """  if (realPatchConfig.generalOverrideKeys.contains(GeneralOverrideKey.disableKeepAlive)) {
-    rawConfig['disable-keep-alive'] = realPatchConfig.disableKeepAlive;
-  }
-  if (realPatchConfig.keepAliveInterval > 0) {
-    rawConfig['keep-alive-interval'] = realPatchConfig.keepAliveInterval;
-  }
-  if (realPatchConfig.keepAliveIdle > 0) {
-    rawConfig['keep-alive-idle'] = realPatchConfig.keepAliveIdle;
-  }
-"""
-    content = apply_snippet_replacement(content, old_ports, new_ports, "Preserve profile ports and allow-lan")
+    path = Path(src_dir, "lib/providers/actions/setup_profile.dart")
+    content = path.read_text(encoding="utf-8")
+    # Concord strips custom listeners from untrusted subscriptions. The
+    # standard inbound keys were always overwritten by the stock client.
+    replace("""    return source.withPatch(
+      recipePatchOf(""", """    return source.withPatch([
+      if (!source.inbounds)
+        for (final key in ['port', 'mixed-port', 'socks-port', 'allow-lan', 'bind-address'])
+          PatchEntry.delete([key]),
+      ...recipePatchOf(""")
+    replace("""        ),
+      ),
+      hostEffects:""", """        ),
+        modelUrl: await preferences.getSmartModelUrl(),
+      ),
+    ],
+      defaultMixedPort: 7890,
+      hostEffects:""")
+    path.write_text(content, encoding="utf-8")
 
-    # 4. store-selected, geox-url and lgbm-url:
-    old_geo = """  rawConfig['profile']['store-selected'] = false;
-  rawConfig['geox-url'] = realPatchConfig.geoXUrl.raw;"""
+    path = Path(src_dir, "lib/core/api/dto.dart")
+    content = path.read_text(encoding="utf-8")
+    replace("class ComposeReport {", """class ComposeReport {
+  final JsonMap? proxySettings;""")
+    replace("  const ComposeReport({", """  const ComposeReport({
+    this.proxySettings,""")
+    replace("  factory ComposeReport.fromJson(JsonMap json) => ComposeReport(", """  factory ComposeReport.fromJson(JsonMap json) => ComposeReport(
+    proxySettings: _optionalMap(json['proxySettings']),""")
+    path.write_text(content, encoding="utf-8")
 
-    new_geo = """  // [FlClash-Smart] Preserve store-selected, geox-url, and lgbm-url from profile
-  if (rawConfig['profile']?['store-selected'] == null) {
-    rawConfig['profile']['store-selected'] = false;
-  }
-  if (realPatchConfig.generalOverrideKeys.contains(GeneralOverrideKey.geoXUrl)) {
-    rawConfig['geox-url'] = realPatchConfig.geoXUrl.raw;
-  } else {
-    if (rawConfig['geox-url'] == null ||
-        (rawConfig['geox-url'] is Map && (rawConfig['geox-url'] as Map).isEmpty)) {
-      rawConfig['geox-url'] = defaultGeoXUrl.map((k, v) => MapEntry(k.name, v));
+    path = Path(src_dir, "lib/providers/actions/setup_apply.dart")
+    content = path.read_text(encoding="utf-8")
+    replace("  /// Returns what the Core took,", """  void _publishSettings(ComposeReport? report) {
+    final settings = report?.proxySettings;
+    final value = settings?['httpPort'];
+    final port = value is int && value > 0 && value <= 65535 ? value : null;
+    final lan = settings?['allowLan'];
+    globalState.runningAllowLan.value = lan == true || lan == 'true';
+    final geo = settings?['geoxUrl'];
+    globalState.profileGeoXUrl.value = geo is Map
+        ? geo.map((k, v) => MapEntry(k.toString(), v.toString())) : null;
+    final model = settings?['lgbmUrl'];
+    globalState.profileLgbmUrl.value = model is String ? model : null;
+    if (globalState.runningMixedPort.value != port) {
+      globalState.runningMixedPort.value = port;
+      _ref.invalidate(proxyStateProvider);
+      _ref.invalidate(trayStateProvider);
+      _ref.invalidate(vpnOptionsProvider);
     }
-    if (rawConfig['lgbm-url'] == null ||
-        (rawConfig['lgbm-url'] is String && (rawConfig['lgbm-url'] as String).isEmpty)) {
-      rawConfig['lgbm-url'] = defaultSmartModelUrl;
+  }
+
+  /// Returns what the Core took,""")
+    replace("      return pushed;", """      _publishSettings(pushed.result.compose);
+      return pushed;""")
+    replace("      recordConfig(const AppliedFallback());", """      _publishSettings(null);
+      recordConfig(const AppliedFallback());""")
+    path.write_text(content, encoding="utf-8")
+
+
+def patch_live_settings(src_dir: str):
+    # Zero is a preference sentinel, never a live instruction to stop listening.
+    replacements = {
+        "manager/core_manager.dart": [
+            ("    _watchEdits();\n    ref.listenManual(setupPatchProvider", """    _watchEdits();
+    // A live patch cannot restore a profile value previously overridden.
+    ref.listenManual(
+      patchClashConfigProvider.select((state) => state.mixedPort),
+      (prev, next) {
+        if (next == 0 && prev != null && prev != 0) {
+          ref.read(setupActionProvider.notifier).applyProfileDebounce(silence: true, force: true);
+        }
+      },
+    );
+    ref.listenManual(setupPatchProvider"""),
+        ],
+        "providers/config.dart": [
+            ("if (isUsableMixedPort(value.mixedPort))", "if (value.mixedPort == 0 || isUsableMixedPort(value.mixedPort))"),
+        ],
+        "providers/actions/core_general.dart": [
+            ("if (!refusedPort && mixedPort != keptPort)", "if (keptPort != 0 && !refusedPort && mixedPort != keptPort)"),
+            ("mixedPort: refusedPort ? state.mixedPort : mixedPort,", "mixedPort: refusedPort || state.mixedPort == 0 ? state.mixedPort : mixedPort,"),
+            ("if (refusedPort) {", "if (refusedPort && keptPort != 0) {"),
+        ],
+        "core/api/mapping.dart": [
+            ("mixedPort: config.mixedPort,", "mixedPort: config.mixedPort == 0 ? null : config.mixedPort,"),
+            ("allowLan: config.allowLan,", "allowLan: picked(GeneralOverrideKey.allowLan, config.allowLan),"),
+            ("geoxUrl: config.geoXUrl.raw,", "geoxUrl: picked(GeneralOverrideKey.geoXUrl, config.geoXUrl.raw),"),
+        ],
     }
-  }"""
-    content = apply_snippet_replacement(content, old_geo, new_geo, "Preserve geox-url & lgbm-url")
+    for name, edits in replacements.items():
+        path = Path(src_dir, "lib", name)
+        content = path.read_text(encoding="utf-8")
+        for old, new in edits:
+            content = apply_snippet_replacement(content, old, new, name)
+        path.write_text(content, encoding="utf-8")
 
-    # 5. geo-auto-update & interval:
-    old_geo_update = """  rawConfig['geo-auto-update'] = realPatchConfig.geoAutoUpdate;
-  rawConfig['geo-update-interval'] = realPatchConfig.geoUpdateInterval;"""
-
-    new_geo_update = """  if (rawConfig['geo-auto-update'] == null) {
-    rawConfig['geo-auto-update'] = realPatchConfig.geoAutoUpdate;
-  }
-  if (rawConfig['geo-update-interval'] == null) {
-    rawConfig['geo-update-interval'] = realPatchConfig.geoUpdateInterval;
-  }"""
-    content = apply_snippet_replacement(content, old_geo_update, new_geo_update, "Preserve geo-auto-update")
-
-    # 6. Return allowLan, mixedPort, geoXUrl, lgbmUrl in _makeRealProfileTask
-    old_return = """  final yaml = await _encodeYaml(Map<String, dynamic>.from(rawConfig));
-  return (
-    yaml: yaml,
-    md5: yaml.toMd5(),
-    via: via,
-    counts: configCountsOf(rawConfig),"""
-
-    new_return = """  final yaml = await _encodeYaml(Map<String, dynamic>.from(rawConfig));
-  int? runningPort;
-  if (rawConfig['mixed-port'] is int && rawConfig['mixed-port'] > 0) {
-    runningPort = rawConfig['mixed-port'];
-  } else if (rawConfig['port'] is int && rawConfig['port'] > 0) {
-    runningPort = rawConfig['port'];
-  }
-  Map<String, String>? pGeoX;
-  if (rawConfig['geox-url'] is Map) {
-    pGeoX = Map<String, String>.from((rawConfig['geox-url'] as Map).map((k, v) => MapEntry(k.toString(), v.toString())));
-  }
-  String? pLgbm;
-  if (rawConfig['lgbm-url'] is String) {
-    pLgbm = rawConfig['lgbm-url'];
-  }
-  return (
-    yaml: yaml,
-    md5: yaml.toMd5(),
-    counts: configCountsOf(rawConfig),
-    allowLan: rawConfig['allow-lan'] == true,
-    mixedPort: runningPort,
-    geoXUrl: pGeoX,
-    lgbmUrl: pLgbm,
-    via: via,"""
-    content = apply_snippet_replacement(content, old_return, new_return, "Return state fields in RealProfile")
-
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write(content)
-
-def patch_setup_dart(src_dir: str):
-    path = os.path.join(src_dir, "lib", "providers", "actions", "setup_profile.dart")
-    with open(path, encoding="utf-8") as f:
-        content = f.read()
-    # Get preferences on the UI isolate before handing the map to compute.
-    content = apply_snippet_replacement(content,
-        "    final res = await makeRealProfileTask(",
-        """    final modelUrl = await preferences.getSmartModelUrl();
-    if (inputs.patchConfig.generalOverrideKeys.contains(GeneralOverrideKey.geoXUrl)) {
-      rawConfig = {...rawConfig, 'lgbm-url': modelUrl};
-    }
-    final res = await makeRealProfileTask(""", "Pass model URL to profile worker")
-    old_snippet = "    final base = profileBase?.base;"
-    new_snippet = """    globalState.runningAllowLan.value = res.allowLan;
-    globalState.runningMixedPort.value = res.mixedPort;
-    globalState.profileGeoXUrl.value = res.geoXUrl;
-    globalState.profileLgbmUrl.value = res.lgbmUrl;
-    final base = profileBase?.base;"""
-    content = apply_snippet_replacement(content, old_snippet, new_snippet, "Update globalState notifiers in getProfile")
-
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write(content)
 
 def patch_proxy_helpers(src_dir: str):
-    # 1. lib/common/http.dart
-    http_path = os.path.join(src_dir, "lib", "common", "http.dart")
-    if os.path.exists(http_path):
-        with open(http_path, "r", encoding="utf-8", newline="") as f:
-            content = f.read()
-        if "package:fl_clash/state.dart" not in content:
-            content = "import 'package:fl_clash/state.dart';\n" + content
-        old_http = """    final mixedPort = read(
-      patchClashConfigProvider.select((state) => state.mixedPort),
-    );
-    final authentication = read(
-      networkSettingProvider.select((state) => state.authentication),
-    );
-    final credentials = authentication.credentials;
-    final userInfo = credentials.isNotEmpty ? '${credentials.first}@' : '';
-    return 'PROXY ${userInfo}localhost:$mixedPort';"""
-        new_http = """    final mixedPort = read(
-      patchClashConfigProvider.select((state) => state.mixedPort),
-    );
-    final effectivePort = mixedPort != 0 ? mixedPort : (globalState.runningMixedPort.value ?? 7890);
-    final authentication = read(
-      networkSettingProvider.select((state) => state.authentication),
-    );
-    final credentials = authentication.credentials;
-    final userInfo = credentials.isNotEmpty ? '${credentials.first}@' : '';
-    return 'PROXY ${userInfo}localhost:$effectivePort';"""
-        content = apply_snippet_replacement(content, old_http, new_http, "http.dart effective port fallback")
-        with open(http_path, "w", encoding="utf-8", newline="") as f:
-            f.write(content)
+    http_path = Path(src_dir, "lib/providers/http.dart")
+    content = http_path.read_text(encoding="utf-8")
+    content = apply_snippet_replacement(content,
+        "    return 'PROXY ${userInfo}localhost:$mixedPort';",
+        """    final port = mixedPort > 0 ? mixedPort : globalState.runningMixedPort.value;
+    if (port == null) throw const HttpException('No active HTTP proxy port');
+    return 'PROXY ${userInfo}localhost:$port';""", "HTTP proxy uses active port")
+    http_path.write_text("import 'package:fl_clash/state.dart';\n" + content, encoding="utf-8")
 
     # 2. lib/providers/state.dart (imports package:fl_clash/state.dart so proxies.dart & system.dart have globalState)
     state_hub_path = os.path.join(src_dir, "lib", "providers", "state.dart")
@@ -739,6 +732,9 @@ def patch_proxy_helpers(src_dir: str):
         with open(proxies_path, "r", encoding="utf-8", newline="") as f:
             content = f.read()
         old_prox = "    port: mixedPort,"
+        content = apply_snippet_replacement(content, "    systemProxy: systemProxySelector.systemProxy,",
+            "    systemProxy: systemProxySelector.systemProxy && (mixedPort > 0 || globalState.runningMixedPort.value != null),",
+            "Skip disabled system proxy")
         new_prox = "    port: mixedPort != 0 ? mixedPort : (globalState.runningMixedPort.value ?? 7890),"
         content = apply_snippet_replacement(content, old_prox, new_prox, "proxies.dart ProxyState effective port")
         with open(proxies_path, "w", encoding="utf-8", newline="") as f:
@@ -759,10 +755,15 @@ def patch_proxy_helpers(src_dir: str):
         content = apply_snippet_replacement(content, old_tray, new_tray, "system.dart TrayState effective port")
 
         old_vpn = """    systemProxy:
-        vpnSetting.systemProxy && !networkSetting.authenticated && !safeMode,
+        vpnSetting.systemProxy &&
+        !networkSetting.authenticated &&
+        !developerBuild,
     port: clashConfig.mixedPort,"""
         new_vpn = """    systemProxy:
-        vpnSetting.systemProxy && !networkSetting.authenticated && !safeMode,
+        vpnSetting.systemProxy &&
+        !networkSetting.authenticated &&
+        !developerBuild &&
+        (clashConfig.mixedPort > 0 || globalState.runningMixedPort.value != null),
     port: clashConfig.mixedPort != 0 ? clashConfig.mixedPort : (globalState.runningMixedPort.value ?? 7890),"""
         content = apply_snippet_replacement(content, old_vpn, new_vpn, "system.dart VpnOptions effective port")
         with open(sys_path, "w", encoding="utf-8", newline="") as f:
@@ -785,7 +786,8 @@ def patch_proxy_helpers(src_dir: str):
     final port = ref.read(
       patchClashConfigProvider.select((state) => state.mixedPort),
     );
-    final effectivePort = port != 0 ? port : (globalState.runningMixedPort.value ?? 7890);
+    final effectivePort = port != 0 ? port : globalState.runningMixedPort.value;
+    if (effectivePort == null) return;
     await Clipboard.setData(
       ClipboardData(text: proxyEnvCommand(effectivePort, isWindows: system.isWindows)),
     );
@@ -2210,8 +2212,8 @@ def main():
     patch_defaults(src_dir)
     patch_enum_dart(src_dir)
     patch_preferences_and_state(src_dir)
-    patch_task_dart(src_dir)
-    patch_setup_dart(src_dir)
+    patch_recipe(src_dir)
+    patch_live_settings(src_dir)
     patch_proxy_helpers(src_dir)
     patch_general_views(src_dir)
     patch_network_views(src_dir)

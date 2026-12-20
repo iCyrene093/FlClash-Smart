@@ -207,7 +207,7 @@ func TestConcordParity(t *testing.T) {
 			} else if err == nil || err.Error() != "no best node with enough weight" || len(names) > 0 {
 				t.Fatal("unexpected cold ordering", names, err)
 			}
-			result, _ := s.filterProxies(meta, meta.WildcardTarget, names, weights, all, 10, udp)
+			result, _ := s.filterProxies(meta, meta.WildcardTarget, nil, names, weights, all, 10, udp)
 			chosen := []string{}
 			for _, p := range result {
 				chosen = append(chosen, p.Name())
@@ -234,6 +234,8 @@ func TestConcordParity(t *testing.T) {
 				if n%4 == 1 && m.NetWork == C.TCP {
 					window = &tcpstats.Stats{SegsOut: 300, RetransSegs: uint64(n % 25)}
 				}
+				s.membership++
+				s.providerProxies = []C.Proxy{p}
 				s.recordConnectionStats(m, p, ct, lt, up, down, ur, dr, dur, window, window, e)
 				k := smart.FormatDBKey(smart.KeyTypeStats, s.configName, s.Name(), m.SmartTarget, p.Name())
 				record := store.GetOrCreateAtomicRecord(k, s.Name(), s.configName, m.SmartTarget, p.Name()).CreateStatsSnapshot(k)
@@ -247,11 +249,23 @@ func TestConcordParity(t *testing.T) {
 			emit("restore", time.Now().Unix(), use, store.ParityRestore("*.test.org", name))
 		}
 		for _, udp := range []bool{false, true} {
-			key := smart.NetScopedTarget("cache", udp)
-			store.StoreUnwrapResult("g", "config", key, []C.Proxy{parityNode{nil, "a", 1, true, true}})
+			key := smart.PinKey{Group: "g", Config: "config", Host: "cache", Network: C.TCP}
+			if udp {
+				key.Network = C.UDP
+			}
+			gen := smart.PinGeneration{Target: "cache", Membership: 1}
+			pins := store.Pins()
+			if !pins.Publish(pins.Begin(key, gen, 1, time.Now()), 1, time.Now()) {
+				t.Fatal("cache publish")
+			}
 			for _, gap := range []int{0, 300, 299, 1, 1} {
 				time.Sleep(time.Duration(gap) * time.Second)
-				names, expired := store.GetUnwrapResult("g", "config", key)
+				pin := pins.Peek(key, gen, time.Now())
+				var names []string
+				if pin.Winner == 1 {
+					names = []string{"a"}
+				}
+				expired := pin.Expired
 				emit("cache", time.Now().Unix(), udp, gap == 0, len(names) > 0 && !expired, names, expired)
 			}
 		}
@@ -274,6 +288,8 @@ func TestConcordParity(t *testing.T) {
 					p := parityNode{nil, []string{"a", "b"}[j], 65535, true, true}
 					all = append(all, p)
 					for k := 0; k < 2; k++ {
+						s.membership++
+						s.providerProxies = []C.Proxy{p}
 						s.recordConnectionStats(meta, p, x[0], x[1], x[2], x[3], x[4], x[5], x[6], nil, nil, nil)
 					}
 					id := smart.FormatDBKey(smart.KeyTypeStats, s.configName, s.Name(), key, p.Name())
@@ -284,7 +300,7 @@ func TestConcordParity(t *testing.T) {
 				}
 				names, weights, err := store.ParityRank(key, stats, false)
 				check(err)
-				selected, _ := s.filterProxies(meta, key, names, weights, all, 10, false)
+				selected, _ := s.filterProxies(meta, key, nil, names, weights, all, 10, false)
 				emit("route", use, host, inputs, selected[0].Name(), time.Now().Unix())
 			}
 		}
@@ -367,7 +383,7 @@ func TestConcordParity(t *testing.T) {
 				all = append(all, p)
 				rows = append(rows, []any{p, 0, now, s.getPriorityFactor(p.N)})
 			}
-			result, _ := s.filterProxies(md, md.WildcardTarget, nil, nil, all, 10, udp)
+			result, _ := s.filterProxies(md, md.WildcardTarget, nil, nil, nil, all, 10, udp)
 			chosen := []string{}
 			for _, p := range result {
 				chosen = append(chosen, p.Name())
@@ -475,6 +491,7 @@ func TestConcordParity(t *testing.T) {
 			}
 		}
 		for _, n := range []int{1, 2, 3, 5, 9, 10, 11, 20} {
+			s.membership++
 			s.providerProxies = nil
 			attempts := []string{}
 			for i := 0; i < n; i++ {
@@ -491,15 +508,19 @@ func TestConcordParity(t *testing.T) {
 
 		for _, n := range []int{1, 2, 3, 4, 5, 8, 9, 10, 11, 20} {
 			for _, pinned := range []bool{false, true} {
+				s.membership++
 				s.providerProxies = nil
 				attempts := make(chan tcpStart, 128)
 				for i := 0; i < n; i++ {
 					s.providerProxies = append(s.providerProxies, failedTCP{parityNode{nil, fmt.Sprintf("fail%d", i), uint16(1 + i*50), true, true}, attempts})
 				}
 				md := &C.Metadata{Host: fmt.Sprintf("tcp%d%v.org", n, pinned), DstPort: 443, NetWork: C.TCP}
-				key := smart.GetEffectiveTarget(md.Host, "")
+
 				if pinned {
-					store.StoreUnwrapResult(s.Name(), s.configName, key, s.providerProxies[n-1:])
+					plan := s.selectProxies(md, false)
+					if !store.Pins().Publish(plan.pin, uint32(n), time.Now()) {
+						t.Fatal("tcp publish")
+					}
 				}
 				_, err := s.DialContext(context.Background(), md)
 				if err == nil {
@@ -521,8 +542,8 @@ func TestConcordParity(t *testing.T) {
 				for _, batch := range batches {
 					sort.Strings(batch)
 				}
-				left, _ := store.GetUnwrapResult(s.Name(), s.configName, key)
-				emit("tcp", n, pinned, batches, len(left))
+				left := s.planProxies(md, false, false).pin.Winner
+				emit("tcp", n, pinned, batches, left)
 			}
 		}
 

@@ -9,13 +9,15 @@ pub type Features = [f64; 32];
 
 // Keep the common numeric path compact. Category ranges live in a
 // side table, indexed only when the decision has its categorical flag set.
+// Children range from -65536 through 65534. Their low five bits after
+// shifting hold the feature slot or decision flags, keeping a split at
+// 16 bytes. Categorical splits use the threshold slot for the range ID.
+const SHIFT: u32 = 5;
+const MASK: i32 = (1 << SHIFT) - 1;
 struct Split {
-    decision: u8,
-    feature: u16,
     threshold: f64,
     left: i32,
     right: i32,
-    category: u32,
 }
 struct Tree {
     splits: Vec<Split>,
@@ -104,12 +106,13 @@ impl Tree {
                 0
             };
             splits.push(Split {
-                decision: kind[i],
-                feature: u16::try_from(feature[i]).ok()?,
-                threshold: threshold[i],
-                left: left[i],
-                right: right[i],
-                category,
+                left: (left[i] << SHIFT) | feature[i] as i32,
+                right: (right[i] << SHIFT) | i32::from(kind[i]),
+                threshold: if kind[i] & 1 != 0 {
+                    f64::from(category)
+                } else {
+                    threshold[i]
+                },
             });
         }
         Some(Self {
@@ -132,11 +135,12 @@ impl Tree {
         while idx >= 0 {
             let split = &self.splits[idx as usize];
             // parse verifies every split references a supplied input.
-            let mut value = features[usize::from(split.feature)];
-            let missing = split.decision & 12;
-            let default_left = split.decision & 2 != 0;
-            let left = if split.decision & 1 != 0 {
-                let range = &self.categories[split.category as usize];
+            let mut value = features[(split.left & MASK) as usize];
+            let decision = split.right & MASK;
+            let missing = decision & 12;
+            let default_left = decision & 2 != 0;
+            let left = if decision & 1 != 0 {
+                let range = &self.categories[split.threshold as usize];
                 // Rust casts finite floats towards zero. Negative fractions
                 // greater than -1 truncate to bucket zero, NaN never matches.
                 let category = value as usize;
@@ -158,7 +162,7 @@ impl Tree {
                     value <= split.threshold
                 }
             };
-            idx = if left { split.left } else { split.right };
+            idx = (if left { split.left } else { split.right }) >> SHIFT;
         }
         self.leaves[(!idx) as usize]
     }

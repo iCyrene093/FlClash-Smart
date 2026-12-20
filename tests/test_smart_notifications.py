@@ -27,7 +27,7 @@ class NotificationTests(unittest.TestCase):
 
     def test_closed_issue_deduplicates_same_revision(self):
         issue = dict(user={'login': 'github-actions[bot]'}, state='closed',
-                     body=f'<!-- concord-smart-review: {"a" * 40} -->')
+                     body=f'<!-- concord-smart-review-iCyrene093: {"a" * 40} -->')
         changed, gh = self.run_notify([issue], ['component/smart/stats.go'])
         changed.assert_not_called()
         self.assertEqual(gh.call_count, 1)
@@ -38,13 +38,13 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(gh.call_count, 1)
 
     def test_new_revision_uses_previous_notification(self):
-        issue = dict(user={'login': 'owner'}, body=f'<!-- concord-smart-review: {"b" * 40} -->')
+        issue = dict(user={'login': 'owner'}, body=f'<!-- concord-smart-review-iCyrene093: {"b" * 40} -->')
         changed, gh = self.run_notify([issue], ['component/smart/stats.go'])
         changed.assert_called_once_with('b' * 40, 'a' * 40)
         self.assertEqual(gh.call_args.args[:2], ('issue', 'create'))
 
     def test_untrusted_issue_cannot_advance_baseline(self):
-        issue = dict(user={'login': 'visitor'}, body=f'<!-- concord-smart-review: {"b" * 40} -->')
+        issue = dict(user={'login': 'visitor'}, body=f'<!-- concord-smart-review-iCyrene093: {"b" * 40} -->')
         changed, gh = self.run_notify([issue], ['component/smart/stats.go'])
         changed.assert_called_once_with(notify.BASELINE, 'a' * 40)
         self.assertEqual(gh.call_count, 2)

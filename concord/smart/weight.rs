@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Native port of vernesong/mihomo component/smart/weight.go (1348c4d2).
+//! Native port of iCyrene093/mihomo component/smart/weight.go (8bd57989).
 use super::features::{History, Sample};
 
 pub const ALLOWED: f64 = 0.4;
