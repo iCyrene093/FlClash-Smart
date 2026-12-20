@@ -1,11 +1,32 @@
 // Copy to test/common in a prepared FlClash checkout and set CONCORD_BIN.
 import 'package:fl_clash/enum/enum.dart';
+import 'package:fl_clash/features/editor/clash_schema.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../helpers/core_compose.dart';
 
 void main() {
+  test('the editor offers Smart keys in their own sections', () {
+    final top = clashConfigSchema.fields;
+    expect(
+      top.keys,
+      containsAll(['lgbm-auto-update', 'lgbm-update-interval', 'lgbm-url']),
+    );
+    expect(top['profile']!.fields, contains('smart-collector-size'));
+    final group = top['proxy-groups']!.entry!;
+    for (final key in [
+      'uselightgbm',
+      'collectdata',
+      'sample-rate',
+      'prefer-asn',
+    ]) {
+      expect(group.variants['smart'], contains(key));
+      expect(group.fields, isNot(contains(key)));
+      expect(group.variants['url-test'], isNot(contains(key)));
+    }
+  });
+
   const source = {'allow-lan': true, 'mixed-port': 9876};
   composedTest(
     'fresh settings keep the LAN closed and inherit the port',

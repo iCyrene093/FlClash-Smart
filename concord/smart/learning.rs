@@ -143,6 +143,34 @@ struct Policy {
     priority: Priority,
     test_host: OnceLock<String>,
 }
+
+impl Policy {
+    fn named_target<'a>(
+        &self,
+        flow: &'a FlowMeta,
+        host: Option<&str>,
+    ) -> (
+        Option<&'a concord_common::SmartDestination>,
+        Option<Arc<NamedTarget>>,
+    ) {
+        let named = flow.inbound.smart_destination.as_deref().filter(|c| {
+            !self.prefer
+                && flow.network == Network::Tcp
+                && !c.host.is_empty()
+                && host.filter(|h| !h.is_empty()).or_else(|| flow.dst.domain()) == Some(&*c.host)
+        });
+        let cached = named.and_then(|c| {
+            self.last.load_full().filter(|last| {
+                last.host == c.host
+                    && last.rule == c.rule
+                    && last.payload == c.payload
+                    && last.port == flow.dst.port()
+            })
+        });
+        (named, cached)
+    }
+}
+
 enum Event {
     Probe(Box<ProbeResult>),
     Refresh(Arc<str>, PinKey),
@@ -319,31 +347,47 @@ impl Learning {
         forget: bool,
     ) -> Option<(bool, Option<Duration>)> {
         let policy = self.policies.get(group)?;
-        let s = flow_target(flow, host);
-        let asn = if policy.prefer {
-            self.lookup(s.asn_ip.or_else(|| s.ip.parse().ok())).0
+        let data = self.state.groups.get(group)?;
+        // Reuse only the key derived by adjust. Pins and dial budgets can
+        // change between ranking a member and starting its dial.
+        let (_, cached) = policy.named_target(flow, host);
+        let fresh;
+        let mut r;
+        let endpoint = if let Some(last) = &cached {
+            r = lock(data);
+            &last.endpoint
         } else {
-            String::new()
+            let s = flow_target(flow, host);
+            let asn = if policy.prefer {
+                self.lookup(s.asn_ip.or_else(|| s.ip.parse().ok())).0
+            } else {
+                String::new()
+            };
+            r = lock(data);
+            let key = r
+                .links
+                .resolve(policy.prefer, &asn, &s.rule, &s.host, &s, false);
+            fresh = PinKey::new(&key, &s);
+            &fresh
         };
-        let mut r = lock(self.state.groups.get(group)?);
-        let key = r
-            .links
-            .resolve(policy.prefer, &asn, &s.rule, &s.host, &s, false);
         let at = self.time();
-        let endpoint = PinKey::new(&key, &s);
         if forget {
-            r.unpin_member(&endpoint, member);
+            r.unpin_member(endpoint, member);
             return None;
         }
-        let pin = r.lookup(&endpoint, at).0;
+        let pin = r.lookup(endpoint, at).0;
         let budget = r
             .targets
-            .get(&key)
+            .get(&endpoint.target)
             .and_then(|m| m.get(member))
             .filter(|h| at.saturating_sub(h.last) <= super::store::WEEK)
             .map(|h| {
                 let [tcp, udp] = h.dial_ms;
-                if s.udp { udp } else { tcp }
+                if flow.network == Network::Udp {
+                    udp
+                } else {
+                    tcp
+                }
             })
             .filter(|&ms| ms > 0)
             .map(|ms| Duration::from_millis(ranking::timeout_ms(ms)).max(super::RTO_FLOOR));
@@ -373,20 +417,7 @@ impl Learning {
         let Some(data) = self.state.groups.get(name) else {
             return;
         };
-        let named = flow.inbound.smart_destination.as_deref().filter(|c| {
-            !p.prefer
-                && flow.network == Network::Tcp
-                && !c.host.is_empty()
-                && host.filter(|h| !h.is_empty()).or_else(|| flow.dst.domain()) == Some(&*c.host)
-        });
-        let cached = named.and_then(|c| {
-            p.last.load_full().filter(|last| {
-                last.host == c.host
-                    && last.rule == c.rule
-                    && last.payload == c.payload
-                    && last.port == flow.dst.port()
-            })
-        });
+        let (named, cached) = p.named_target(flow, host);
         let fresh;
         let (wildcard, endpoint) = if let Some(last) = &cached {
             view.site = last.site.clone();
@@ -1688,6 +1719,63 @@ proxy-groups:
         let records = lock(&routed.worker.learning.state.groups["s"]);
         let h = records.targets.values().next().unwrap().get("a").unwrap();
         assert_eq!((h.success, h.failure), (1, 0));
+    }
+
+    #[test]
+    fn retry_lookup_reuses_only_the_matching_tcp_key_and_reads_live_state() {
+        let mut r = Routed::new(None);
+        let mut flow = Rig::flow("www.example.org");
+        flow.inbound.smart_destination = Some(Arc::new(concord_common::SmartDestination {
+            host: "www.example.org".into(),
+            rule: "DomainSuffix".into(),
+            payload: "example.org".into(),
+            ..Default::default()
+        }));
+        let sample = flow_target(&flow, None);
+        r.observe("b", sample.clone(), true);
+        let group = r.rig.out.group("s").unwrap();
+        group
+            .smart()
+            .unwrap()
+            .pick(&group, &group.members(), &flow, None, crate::Touch::Yes);
+        let learning = &r.worker.learning;
+        let policy = &learning.policies["s"];
+        let query = |meta: &FlowMeta| learning.route_info("s", "b", meta, None, false).unwrap();
+        assert!(policy.named_target(&flow, None).1.is_some());
+        assert!(query(&flow).0);
+        let mut other = flow.clone();
+        other.network = Network::Udp;
+        assert!(!query(&other).0);
+        other.network = Network::Tcp;
+        other.dst = concord_common::Address::new("www.example.org", 80);
+        assert!(!query(&other).0);
+        other.dst = flow.dst.clone();
+        Arc::make_mut(other.inbound.smart_destination.as_mut().unwrap()).payload = "org".into();
+        assert!(!query(&other).0);
+        let mut sibling = Rig::flow("api.example.org");
+        sibling.inbound.smart_destination = Some(Arc::new(concord_common::SmartDestination {
+            host: "api.example.org".into(),
+            ..flow.inbound.smart_destination.as_deref().unwrap().clone()
+        }));
+        assert!(!query(&sibling).0);
+        assert_eq!(query(&flow).1, None);
+        let at = learning.time();
+        lock(&learning.state.groups["s"]).store_history(
+            sample.rule,
+            "b".into(),
+            super::super::features::History {
+                last: at,
+                dial_ms: [1000, 0],
+                ..Default::default()
+            },
+            at,
+        );
+        assert!(query(&flow).1.is_some());
+        learning.route_info("s", "b", &flow, None, true);
+        assert!(!query(&flow).0);
+        let live = query(&flow);
+        policy.last.store(None);
+        assert_eq!(query(&flow), live);
     }
 
     #[test]

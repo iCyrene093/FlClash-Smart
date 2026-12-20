@@ -672,6 +672,29 @@ def patch_recipe(src_dir: str):
     path.write_text(content, encoding="utf-8")
 
 
+def patch_editor(src_dir: str):
+    path = Path(src_dir, "lib/features/editor/clash_schema.dart")
+    content = path.read_text(encoding="utf-8")
+    for old, new in (
+        ("  'smart': {'tolerance': _str, 'policy-priority': _str},", """  'smart': {
+    'tolerance': _str,
+    'policy-priority': _str,
+    'uselightgbm': _bool,
+    'collectdata': _bool,
+    'sample-rate': _str,
+    'prefer-asn': _bool,
+  },"""),
+        ("    'store-fake-ip': _bool,", """    'store-fake-ip': _bool,
+    'smart-collector-size': _str,"""),
+        ("  'geo-auto-update': _bool,", """  'lgbm-url': _str,
+  'lgbm-auto-update': _bool,
+  'lgbm-update-interval': _str,
+  'geo-auto-update': _bool,"""),
+    ):
+        content = apply_snippet_replacement(content, old, new, "Smart editor fields")
+    path.write_text(content, encoding="utf-8", newline="")
+
+
 def patch_live_settings(src_dir: str):
     # Zero is a preference sentinel, never a live instruction to stop listening.
     replacements = {
@@ -2217,6 +2240,7 @@ def main():
     patch_enum_dart(src_dir)
     patch_preferences_and_state(src_dir)
     patch_recipe(src_dir)
+    patch_editor(src_dir)
     patch_live_settings(src_dir)
     patch_proxy_helpers(src_dir)
     patch_general_views(src_dir)
