@@ -312,8 +312,12 @@ const defaultSmartModelUrl =
                                   "@JsonKey(name: 'geo-update-interval') this.geoUpdateInterval = 168,")
         content = content.replace("@JsonKey(name: 'keep-alive-idle') this.keepAliveIdle = 15,",
                                   "@JsonKey(name: 'keep-alive-idle') this.keepAliveIdle = 0,")
-        content = content.replace("Set<GeneralOverrideKey> generalOverrideKeys = const {}}",
-                                  "Set<GeneralOverrideKey> generalOverrideKeys = const {GeneralOverrideKey.allowLan}}")
+        content = apply_snippet_replacement(
+            content,
+            "Set<GeneralOverrideKey> generalOverrideKeys = const {}",
+            "Set<GeneralOverrideKey> generalOverrideKeys = const {GeneralOverrideKey.allowLan}",
+            "Default LAN override in the generated PatchClashConfig constructor",
+        )
         content = content.replace("class _Tun implements Tun {\n  const _Tun({this.enable = false,",
                                   "class _Tun implements Tun {\n  const _Tun({this.enable = true,")
         with open(clash_freezed_path, "w", encoding="utf-8", newline="") as f:

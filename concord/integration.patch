@@ -737,7 +737,7 @@ index ff7716af..f2ad6752 100644
 +    }
 +}
 diff --git a/crates/engine/tests/e2e/smart.rs b/crates/engine/tests/e2e/smart.rs
-index 2e15c512..4c9ae963 100644
+index 2e15c512..8908a895 100644
 --- a/crates/engine/tests/e2e/smart.rs
 +++ b/crates/engine/tests/e2e/smart.rs
 @@ -117,9 +117,13 @@ async fn a_smart_group_redials_its_next_member_when_the_first_refuses() {
@@ -863,7 +863,7 @@ index 2e15c512..4c9ae963 100644
                      };
                      let mut remote = TcpStream::connect(to).await.ok()?;
                      client
-@@ -430,3 +462,373 @@ async fn now_is_the_member_a_new_site_dials_first_while_a_redial_takes_another()
+@@ -430,3 +462,379 @@ async fn now_is_the_member_a_new_site_dials_first_while_a_redial_takes_another()
      );
      rig.engine.shutdown().await;
  }
@@ -1136,6 +1136,12 @@ index 2e15c512..4c9ae963 100644
 +        drop(stream);
 +        assert!(eventually(|| rig.engine.connection_count() == 0).await);
 +    }
++    // An inbound reset is not a failure of the selected proxy.
++    let stream = socks_connect_name(rig.mixed, host).await.unwrap();
++    assert!(eventually(|| rig.engine.connection_count() == 1).await);
++    stream.set_zero_linger().unwrap();
++    drop(stream);
++    assert!(eventually(|| rig.engine.connection_count() == 0).await);
 +    rig.engine.shutdown().await;
 +    let file = std::fs::read_dir(rig.home.path())
 +        .unwrap()
@@ -1959,6 +1965,106 @@ index 8a010610..a89c8e5f 100644
          }
      }
  
+diff --git a/crates/net/src/relay.rs b/crates/net/src/relay.rs
+index 5f0a2a4c..640a63d8 100644
+--- a/crates/net/src/relay.rs
++++ b/crates/net/src/relay.rs
+@@ -27,6 +27,9 @@ pub trait Meter: Send + Sync {
+     fn on_upload(&self, bytes: u64);
+     fn on_download(&self, bytes: u64);
+ 
++    /// Only a fault attributable to the first stream, never an ambiguous copy error.
++    fn on_first_error(&self) {}
++
+     /// The increase in the stack's download total. The time of the first byte is unknown.
+     fn on_reported_download(&self, bytes: u64) {
+         self.on_download(bytes);
+@@ -87,12 +90,16 @@ impl From<io::ErrorKind> for Fault {
+ }
+ 
+ impl Fault {
+-    fn end(self, direction: Direction, up: &Half) -> RelayEnd {
++    fn end(self, direction: Direction, up: &Half, meter: &dyn Meter) -> RelayEnd {
+         let (err, second) = match (self, direction) {
+             (Fault::Sink(err), Direction::Upload) | (Fault::Source(err), Direction::Download) => {
+                 (err, true)
+             }
+-            (Fault::Source(err) | Fault::Sink(err) | Fault::Unknown(err), _) => (err, false),
++            (Fault::Source(err), Direction::Upload) | (Fault::Sink(err), Direction::Download) => {
++                meter.on_first_error();
++                (err, false)
++            }
++            (Fault::Unknown(err), _) => (err, false),
+         };
+         if second && matches!(up.phase, Phase::Reading) {
+             RelayEnd::SecondFailed(err)
+@@ -719,7 +726,7 @@ pub async fn relay(
+             if !up.finished() {
+                 match up.poll(cx, &mut *a, &mut *b, &on_upload) {
+                     Poll::Ready(Err(fault)) => {
+-                        return Poll::Ready(fault.end(Direction::Upload, &up));
++                        return Poll::Ready(fault.end(Direction::Upload, &up, meter));
+                     }
+                     Poll::Ready(Ok(Step::Progress)) => progressed = true,
+                     Poll::Ready(Ok(Step::Finished)) => {
+@@ -731,7 +738,7 @@ pub async fn relay(
+             if !down.finished() {
+                 match down.poll(cx, &mut *b, &mut *a, &on_download) {
+                     Poll::Ready(Err(fault)) => {
+-                        return Poll::Ready(fault.end(Direction::Download, &up));
++                        return Poll::Ready(fault.end(Direction::Download, &up, meter));
+                     }
+                     Poll::Ready(Ok(Step::Progress)) => progressed = true,
+                     Poll::Ready(Ok(Step::Finished)) => {
+diff --git a/crates/net/src/relay/tests.rs b/crates/net/src/relay/tests.rs
+index e2559b6f..7c3de7fd 100644
+--- a/crates/net/src/relay/tests.rs
++++ b/crates/net/src/relay/tests.rs
+@@ -16,11 +16,16 @@ impl Fault {
+ 
+ #[derive(Default)]
+ struct Counters {
++    first_errors: AtomicU64,
+     up: AtomicU64,
+     down: AtomicU64,
+ }
+ 
+ impl Meter for Counters {
++    fn on_first_error(&self) {
++        self.first_errors.fetch_add(1, Ordering::Relaxed);
++    }
++
+     fn on_upload(&self, bytes: u64) {
+         self.up.fetch_add(bytes, Ordering::Relaxed);
+     }
+@@ -30,6 +35,27 @@ impl Meter for Counters {
+     }
+ }
+ 
++#[test]
++fn only_faults_on_the_first_stream_notify_its_observer() {
++    for (fault, direction, expected) in [
++        (
++            Fault::Source as fn(io::Error) -> Fault,
++            Direction::Upload,
++            1,
++        ),
++        (Fault::Sink, Direction::Download, 1),
++        (Fault::Source, Direction::Download, 0),
++        (Fault::Sink, Direction::Upload, 0),
++        (Fault::Unknown, Direction::Upload, 0),
++        (Fault::Unknown, Direction::Download, 0),
++    ] {
++        let meter = Counters::default();
++        let err = fault(io::ErrorKind::ConnectionReset.into());
++        let _ = err.end(direction, &Half::new(), &meter);
++        assert_eq!(meter.first_errors.load(Ordering::Relaxed), expected);
++    }
++}
++
+ fn pair(capacity: usize) -> (BoxStream, DuplexStream) {
+     let (near, far) = duplex(capacity);
+     (Box::new(near), far)
 diff --git a/crates/platform/src/lib.rs b/crates/platform/src/lib.rs
 index a814edac..35b254b0 100644
 --- a/crates/platform/src/lib.rs
@@ -2393,7 +2499,7 @@ index 3d8b2df1..5c8134c1 100644
      flow.ip_resolved = true;
      let Some(host) = flow.host.clone() else {
 diff --git a/crates/tunnel/src/smart.rs b/crates/tunnel/src/smart.rs
-index aa3778c6..4b5fcc8d 100644
+index aa3778c6..508f1d3d 100644
 --- a/crates/tunnel/src/smart.rs
 +++ b/crates/tunnel/src/smart.rs
 @@ -5,7 +5,7 @@ use std::sync::Arc;
@@ -2414,7 +2520,18 @@ index aa3778c6..4b5fcc8d 100644
  const TLS_RECORD: u8 = 0x16;
  
  pub(crate) struct SmartMeter<'a> {
-@@ -77,7 +75,7 @@ fn budget_ran_out(err: &io::Error, deadline: Instant, overall: Instant, now: Ins
+@@ -27,6 +25,10 @@ pub(crate) struct SmartMeter<'a> {
+ }
+ 
+ impl Meter for SmartMeter<'_> {
++    fn on_first_error(&self) {
++        self.tracked.client_failed();
++    }
++
+     fn on_upload(&self, bytes: u64) {
+         self.tracked.uploaded(bytes);
+         self.flow.on_upload();
+@@ -77,7 +79,7 @@ fn budget_ran_out(err: &io::Error, deadline: Instant, overall: Instant, now: Ins
  /// What a dial's failure is judged against, read as the dial begins.
  #[derive(Clone, Copy)]
  pub(crate) struct Before {
@@ -2423,7 +2540,7 @@ index aa3778c6..4b5fcc8d 100644
      proxied: u64,
  }
  
-@@ -118,14 +116,7 @@ struct Attempt<'a> {
+@@ -118,14 +120,7 @@ struct Attempt<'a> {
      inner: &'a Inner,
      runtime: &'a Runtime,
      site: Option<&'a str>,
@@ -2439,7 +2556,7 @@ index aa3778c6..4b5fcc8d 100644
  }
  
  impl Attempt<'_> {
-@@ -171,150 +162,467 @@ impl Attempt<'_> {
+@@ -171,150 +166,467 @@ impl Attempt<'_> {
          corroborated: bool,
      ) {
          let outbounds = &self.runtime.outbounds;
@@ -2514,8 +2631,8 @@ index aa3778c6..4b5fcc8d 100644
 +        Self {
 +            deadline: Instant::now() + limit,
 +            round: 0,
-+        }
-+    }
+         }
+     }
 +    pub(crate) async fn next(
 +        &mut self,
 +        out: &Outbounds,
@@ -2551,7 +2668,7 @@ index aa3778c6..4b5fcc8d 100644
 +        };
 +        if !out.has_smart(&chain) || (flow.meta.network == Network::Udp && !udp) {
 +            return None;
-         }
++        }
 +        Some(Decision {
 +            direct: out.counts_direct(leaf.as_ref()),
 +            carried: Default::default(),
@@ -2660,7 +2777,7 @@ index aa3778c6..4b5fcc8d 100644
 +            return Err(last.unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
 +        };
 +        first = next;
-     }
++    }
  }
  
 -/// Dials a flow whose chain has a smart group, redialling the group's next member after a
@@ -3026,7 +3143,7 @@ index aa3778c6..4b5fcc8d 100644
  pub(crate) mod tests {
      mod attached;
 diff --git a/crates/tunnel/src/table.rs b/crates/tunnel/src/table.rs
-index 1c311045..a8a4444e 100644
+index 1c311045..86752b26 100644
 --- a/crates/tunnel/src/table.rs
 +++ b/crates/tunnel/src/table.rs
 @@ -113,6 +113,7 @@ use delivery::Delivery;
@@ -3037,16 +3154,23 @@ index 1c311045..a8a4444e 100644
      pub record: Arc<ConnRecord>,
      /// Set once the `Request` is queued; written only under `retired`.
      listed: AtomicBool,
-@@ -121,8 +122,16 @@ pub struct Tracked {
+@@ -121,8 +122,23 @@ pub struct Tracked {
      table: Arc<ConnTable>,
  }
  
 +struct SmartObservation {
++    client_failed: AtomicBool,
 +    metrics: concord_group::SmartMetrics,
 +    out: std::sync::Weak<concord_group::Outbounds>,
 +}
 +
  impl Tracked {
++    pub(crate) fn client_failed(&self) {
++        if let Some(m) = self.metrics.get() {
++            m.client_failed.store(true, Ordering::Relaxed);
++        }
++    }
++
      pub fn uploaded(self: &Arc<Self>, bytes: u64) {
 +        if let Some(m) = self.metrics.get() {
 +            m.metrics.add(false, bytes);
@@ -3054,7 +3178,7 @@ index 1c311045..a8a4444e 100644
          self.record.upload.fetch_add(bytes, Ordering::Relaxed);
          self.table
              .push(Direction::Upload, self.record.direct, bytes);
-@@ -130,7 +139,18 @@ impl Tracked {
+@@ -130,7 +146,18 @@ impl Tracked {
      }
  
      pub fn downloaded(self: &Arc<Self>, bytes: u64) {
@@ -3074,7 +3198,7 @@ index 1c311045..a8a4444e 100644
          self.table
              .push(Direction::Download, self.record.direct, bytes);
          self.mark_dirty();
-@@ -155,10 +175,41 @@ impl Drop for Tracked {
+@@ -155,10 +182,42 @@ impl Drop for Tracked {
  /// Removes the connection from the table when the task that owns it ends, whichever
  /// way it ends, so a connection cannot leak out of `connection.list`.
  pub struct Registration {
@@ -3104,6 +3228,7 @@ index 1c311045..a8a4444e 100644
 +    pub(crate) fn observe(self, outbounds: &Arc<concord_group::Outbounds>) -> Self {
 +        if outbounds.smart_learning() && outbounds.has_smart(&self.tracked.record.chains) {
 +            let _ = self.tracked.metrics.set(Box::new(SmartObservation {
++                client_failed: AtomicBool::new(false),
 +                metrics: Default::default(),
 +                out: Arc::downgrade(outbounds),
 +            }));
@@ -3116,11 +3241,12 @@ index 1c311045..a8a4444e 100644
      pub fn tracked(&self) -> &Arc<Tracked> {
          &self.tracked
      }
-@@ -169,6 +220,17 @@ impl Drop for Registration {
+@@ -169,6 +228,18 @@ impl Drop for Registration {
          let table = &self.tracked.table;
          table.usage.leave(&self.tracked.record);
          self.tracked.record.settle_end();
 +        if let Some(m) = self.tracked.metrics.get()
++            && !m.client_failed.load(Ordering::Relaxed)
 +            && let Some(outbounds) = m.out.upgrade()
 +        {
 +            let window = self
@@ -3134,7 +3260,7 @@ index 1c311045..a8a4444e 100644
          self.tracked.record.close();
          table.retire(&self.tracked);
          // A destructor may deliver events while its caller's panic is still unwinding.
-@@ -278,7 +340,10 @@ impl ConnTable {
+@@ -278,7 +349,10 @@ impl ConnTable {
          }
          self.usage.enter(&record);
          Registration {
@@ -3146,10 +3272,21 @@ index 1c311045..a8a4444e 100644
                  listed: AtomicBool::new(false),
                  retired: Mutex::new(false),
 diff --git a/crates/tunnel/src/tcp.rs b/crates/tunnel/src/tcp.rs
-index 16e4488a..de3fccdd 100644
+index 16e4488a..e9e6e90a 100644
 --- a/crates/tunnel/src/tcp.rs
 +++ b/crates/tunnel/src/tcp.rs
-@@ -89,6 +89,9 @@ pub(crate) async fn handle(
+@@ -45,6 +45,10 @@ const FIRST_BYTES_MAX: usize = 4 * 1024;
+ pub(crate) struct TrackedMeter<'a>(pub(crate) &'a Arc<Tracked>);
+ 
+ impl Meter for TrackedMeter<'_> {
++    fn on_first_error(&self) {
++        self.0.client_failed();
++    }
++
+     fn on_upload(&self, bytes: u64) {
+         self.0.uploaded(bytes);
+     }
+@@ -89,6 +93,9 @@ pub(crate) async fn handle(
      let Some(registration) = inner.table.register_since(record, closes) else {
          return;
      };
@@ -3159,7 +3296,7 @@ index 16e4488a..de3fccdd 100644
      let tracked = registration.tracked();
      drop(runtime);
      let tap = tap.map(|tap| smart::classify(tap, &head));
-@@ -510,7 +513,9 @@ async fn dial_own(
+@@ -510,7 +517,9 @@ async fn dial_own(
      tracing::info!("{}", decision.match_text(&flow, &own.live));
      let registration = inner
          .table
@@ -3170,7 +3307,7 @@ index 16e4488a..de3fccdd 100644
      let stream = Box::new(MeteredStream::new(remote, registration));
      Ok((stream, decision, flow))
  }
-@@ -522,27 +527,54 @@ pub(crate) async fn associate_inner(
+@@ -522,27 +531,54 @@ pub(crate) async fn associate_inner(
      own: Own<'_>,
  ) -> io::Result<Arc<dyn PacketSession>> {
      let mut flow = own.flow(Network::Udp, runtime)?;

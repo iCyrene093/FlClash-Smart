@@ -16,6 +16,8 @@ for path in lightgbm/lightgbm.go target.go; do
     "https://raw.githubusercontent.com/iCyrene093/mihomo/$SMART_COMMIT/component/smart/$path"
 done
 python "$root/scripts/smart_tables.py" "$tmp" "$tmp/tables.rs"
+# An extracted core under a client checkout must not inherit its Git prefix.
+export GIT_CEILING_DIRECTORIES="$(dirname "$(pwd -P)")"
 git apply --check "$root/concord/integration.patch"
 git apply "$root/concord/integration.patch"
 cp "$root"/concord/smart/*.rs "$tmp/tables.rs" crates/group/src/smart/
