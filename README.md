@@ -49,6 +49,7 @@ FlClash-Smart 在 [FlClash](https://github.com/concord-net/FlClash) 的 [Concord
 - 客户端混合端口留空或为 0 表示跟随本地配置或已信任的订阅。未信任订阅的代理端口和局域网监听设置会被移除，客户端设置仍可生效。配置显式指定 `mixed-port: 0` 会关闭混合监听，此时可以使用独立的 HTTP `port`。如果两者均未设置，默认使用 7890，已被 SOCKS、redir 或 tproxy 占用时不会抢占。
 - TCP 和 UDP 的选路缓存按目标主机、规则、端口和网络类型区分。重试切换节点后按新出口计算直连状态。UDP 收到回复后正常过期不会被当成拨号失败。
 - 可运行 `python tests/parity/run.py` 对照固定提交的 Go 和 Rust 结果。`--benchmark` 额外测量模型推理耗时，无法据此判断端到端连接性能。
+- [连接回归与性能实测](docs/smart-validation.md)列出了三方内核对照、修改前后数据和平台验证范围。
 
 ## 下载与升级
 
