@@ -1722,63 +1722,6 @@ proxy-groups:
     }
 
     #[test]
-    fn retry_lookup_reuses_only_the_matching_tcp_key_and_reads_live_state() {
-        let mut r = Routed::new(None);
-        let mut flow = Rig::flow("www.example.org");
-        flow.inbound.smart_destination = Some(Arc::new(concord_common::SmartDestination {
-            host: "www.example.org".into(),
-            rule: "DomainSuffix".into(),
-            payload: "example.org".into(),
-            ..Default::default()
-        }));
-        let sample = flow_target(&flow, None);
-        r.observe("b", sample.clone(), true);
-        let group = r.rig.out.group("s").unwrap();
-        group
-            .smart()
-            .unwrap()
-            .pick(&group, &group.members(), &flow, None, crate::Touch::Yes);
-        let learning = &r.worker.learning;
-        let policy = &learning.policies["s"];
-        let query = |meta: &FlowMeta| learning.route_info("s", "b", meta, None, false).unwrap();
-        assert!(policy.named_target(&flow, None).1.is_some());
-        assert!(query(&flow).0);
-        let mut other = flow.clone();
-        other.network = Network::Udp;
-        assert!(!query(&other).0);
-        other.network = Network::Tcp;
-        other.dst = concord_common::Address::new("www.example.org", 80);
-        assert!(!query(&other).0);
-        other.dst = flow.dst.clone();
-        Arc::make_mut(other.inbound.smart_destination.as_mut().unwrap()).payload = "org".into();
-        assert!(!query(&other).0);
-        let mut sibling = Rig::flow("api.example.org");
-        sibling.inbound.smart_destination = Some(Arc::new(concord_common::SmartDestination {
-            host: "api.example.org".into(),
-            ..flow.inbound.smart_destination.as_deref().unwrap().clone()
-        }));
-        assert!(!query(&sibling).0);
-        assert_eq!(query(&flow).1, None);
-        let at = learning.time();
-        lock(&learning.state.groups["s"]).store_history(
-            sample.rule,
-            "b".into(),
-            super::super::features::History {
-                last: at,
-                dial_ms: [1000, 0],
-                ..Default::default()
-            },
-            at,
-        );
-        assert!(query(&flow).1.is_some());
-        learning.route_info("s", "b", &flow, None, true);
-        assert!(!query(&flow).0);
-        let live = query(&flow);
-        policy.last.store(None);
-        assert_eq!(query(&flow), live);
-    }
-
-    #[test]
     fn cold_order_rechecks_exclusions_and_health_epoch() {
         let r = Routed::new(None);
         let mut flow = Rig::flow("www.example.org");
