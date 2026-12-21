@@ -1,12 +1,65 @@
 // Copy to test/common in a prepared FlClash checkout and set CONCORD_BIN.
+import 'package:fl_clash/core/core.dart' show GeneralSettings;
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/features/editor/clash_schema.dart';
 import 'package:fl_clash/models/models.dart';
+import 'package:fl_clash/providers/action.dart';
+import 'package:fl_clash/providers/config.dart';
+import 'package:fl_clash/providers/database.dart';
+import 'package:fl_clash/providers/state.dart';
+import 'package:fl_clash/state.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:riverpod/riverpod.dart';
 
 import '../helpers/core_compose.dart';
+import '../helpers/test_profiles.dart';
 
 void main() {
+  test(
+    'controller changes update inherited ports without saving an override',
+    () {
+      final container = ProviderContainer(
+        overrides: [profilesProvider.overrideWith(TestProfiles.new)],
+      );
+      addTearDown(container.dispose);
+      final saved = globalState.runningMixedPort.value;
+      addTearDown(() => globalState.runningMixedPort.value = saved);
+      globalState.runningMixedPort.value = 9876;
+      container
+          .read(networkSettingProvider.notifier)
+          .update((s) => s.copyWith(systemProxy: true));
+      final general = container.read(coreGeneralActionProvider.notifier);
+      void change(int mixed, int? http) {
+        general.adopt(
+          GeneralSettings.fromJson({
+            'mode': 'rule',
+            'logLevel': 'error',
+            'allowLan': false,
+            'ipv6': false,
+            'mixedPort': mixed,
+            'port': ?http,
+            'tcpConcurrent': true,
+            'findProcessMode': 'strict',
+          }),
+        );
+        expect(container.read(patchClashConfigProvider).mixedPort, 0);
+      }
+
+      expect(container.read(proxyStateProvider).port, 9876);
+      change(8888, 8118);
+      expect(container.read(proxyStateProvider).port, 8888);
+      change(0, 8118);
+      expect(container.read(proxyStateProvider).port, 8118);
+      change(0, null);
+      expect(container.read(proxyStateProvider).port, 8118);
+      change(0, 0);
+      expect(container.read(proxyStateProvider).systemProxy, isFalse);
+      change(9889, 0);
+      expect(container.read(proxyStateProvider).systemProxy, isTrue);
+      expect(container.read(proxyStateProvider).port, 9889);
+    },
+  );
+
   test('the editor offers Smart keys in their own sections', () {
     final top = clashConfigSchema.fields;
     expect(

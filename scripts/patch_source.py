@@ -645,6 +645,15 @@ def patch_recipe(src_dir: str):
 
     path = Path(src_dir, "lib/providers/actions/setup_apply.dart")
     content = path.read_text(encoding="utf-8")
+    replace("class SetupConfigApplier {", """void publishHttpPort(Ref ref, int? port) {
+  if (globalState.runningMixedPort.value == port) return;
+  globalState.runningMixedPort.value = port;
+  ref.invalidate(proxyStateProvider);
+  ref.invalidate(trayStateProvider);
+  ref.invalidate(vpnOptionsProvider);
+}
+
+class SetupConfigApplier {""")
     replace("  /// Returns what the Core took,", """  void _publishSettings(ComposeReport? report) {
     final settings = report?.proxySettings;
     final value = settings?['httpPort'];
@@ -656,12 +665,7 @@ def patch_recipe(src_dir: str):
         ? geo.map((k, v) => MapEntry(k.toString(), v.toString())) : null;
     final model = settings?['lgbmUrl'];
     globalState.profileLgbmUrl.value = model is String ? model : null;
-    if (globalState.runningMixedPort.value != port) {
-      globalState.runningMixedPort.value = port;
-      _ref.invalidate(proxyStateProvider);
-      _ref.invalidate(trayStateProvider);
-      _ref.invalidate(vpnOptionsProvider);
-    }
+    publishHttpPort(_ref, port);
   }
 
   /// Returns what the Core took,""")
@@ -714,7 +718,21 @@ def patch_live_settings(src_dir: str):
         "providers/config.dart": [
             ("if (isUsableMixedPort(value.mixedPort))", "if (value.mixedPort == 0 || isUsableMixedPort(value.mixedPort))"),
         ],
+        "core/api/event_dto.dart": [
+            ("  final int mixedPort;", "  final int mixedPort;\n  final int? httpPort;"),
+            ("    required this.mixedPort,", "    required this.mixedPort,\n    this.httpPort,"),
+            ("    mixedPort: json['mixedPort'] as int,", "    mixedPort: json['mixedPort'] as int,\n    httpPort: json['port'] as int?,"),
+        ],
         "providers/actions/core_general.dart": [
+            ("    final lookupForced =", """    // A controller can move or close listeners without applying a profile.
+    // Keep the zero preference and publish only the Core's reported port.
+    if (keptPort == 0) {
+      final port = mixedPort == 0 ? general.httpPort : mixedPort;
+      if (port != null && (port == 0 || isUsableMixedPort(port))) {
+        publishHttpPort(ref, port == 0 ? null : port);
+      }
+    }
+    final lookupForced ="""),
             ("if (!refusedPort && mixedPort != keptPort)", "if (keptPort != 0 && !refusedPort && mixedPort != keptPort)"),
             ("mixedPort: refusedPort ? state.mixedPort : mixedPort,", "mixedPort: refusedPort || state.mixedPort == 0 ? state.mixedPort : mixedPort,"),
             ("if (refusedPort) {", "if (refusedPort && keptPort != 0) {"),
