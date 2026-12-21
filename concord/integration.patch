@@ -1728,7 +1728,7 @@ index 9665f6c6..5f90e83c 100644
          let mut table: HashMap<Arc<str>, Entry> = HashMap::new();
          let mut node_order: Vec<Arc<str>> = Vec::new();
 diff --git a/crates/group/src/outbounds/smart.rs b/crates/group/src/outbounds/smart.rs
-index af3a415a..77fc37dd 100644
+index af3a415a..f4e39474 100644
 --- a/crates/group/src/outbounds/smart.rs
 +++ b/crates/group/src/outbounds/smart.rs
 @@ -45,8 +45,7 @@ fn fail_kind(err: &io::Error) -> Option<FailKind> {
@@ -1741,7 +1741,7 @@ index af3a415a..77fc37dd 100644
  fn pinned(group: &Group, members: &Members) -> bool {
      group
          .shared()
-@@ -55,7 +54,131 @@ fn pinned(group: &Group, members: &Members) -> bool {
+@@ -55,7 +54,137 @@ fn pinned(group: &Group, members: &Members) -> bool {
          .is_some_and(|pin| members.find(&pin).is_some())
  }
  
@@ -1814,13 +1814,19 @@ index af3a415a..77fc37dd 100644
 +        self.shared
 +            .learning
 +            .get()?
-+            .route_info(on.group.name(), on.member, meta, host, false)?
++            .route_info(on.group.name(), on.member, meta, host, None)?
 +            .1
 +    }
-+    pub fn smart_unpin(&self, chain: &[Arc<str>], meta: &FlowMeta, host: Option<&str>) {
++    pub fn smart_unpin(
++        &self,
++        epoch: u64,
++        chain: &[Arc<str>],
++        meta: &FlowMeta,
++        host: Option<&str>,
++    ) {
 +        if let Some(l) = self.shared.learning.get() {
 +            for on in self.smart_on(chain) {
-+                l.route_info(on.group.name(), on.member, meta, host, true);
++                l.route_info(on.group.name(), on.member, meta, host, Some(epoch));
 +            }
 +        }
 +    }
@@ -1873,7 +1879,7 @@ index af3a415a..77fc37dd 100644
      /// Smart groups on `chain`, innermost first.
      fn smart_on<'a>(&'a self, chain: &'a [Arc<str>]) -> impl Iterator<Item = OnChain<'a>> {
          chain
-@@ -87,6 +210,22 @@ impl Outbounds {
+@@ -87,6 +216,22 @@ impl Outbounds {
          self.smart_on(chain).next().is_some()
      }
  
@@ -1896,7 +1902,7 @@ index af3a415a..77fc37dd 100644
      pub fn network_epoch(&self) -> u64 {
          self.shared.network.current()
      }
-@@ -185,7 +324,10 @@ impl Outbounds {
+@@ -185,7 +330,10 @@ impl Outbounds {
  
      pub fn network_changed(&self) {
          let now = Stamp::now();
@@ -1908,7 +1914,7 @@ index af3a415a..77fc37dd 100644
              self.groups
                  .iter()
                  .filter_map(|group| Some((group, group.smart()?.state().reset_network(now))))
-@@ -197,9 +339,15 @@ impl Outbounds {
+@@ -197,9 +345,15 @@ impl Outbounds {
      }
  
      pub fn smart_retryable(err: &io::Error) -> bool {
@@ -1925,7 +1931,7 @@ index af3a415a..77fc37dd 100644
          )
      }
  
-@@ -235,6 +383,58 @@ impl Outbounds {
+@@ -235,6 +389,58 @@ impl Outbounds {
          self.smart_on(chain).next().map(|on| on.member.clone())
      }
  
@@ -1957,7 +1963,7 @@ index af3a415a..77fc37dd 100644
 +                    .shared
 +                    .learning
 +                    .get()
-+                    .and_then(|l| l.route_info(on.group.name(), on.member, meta, host, false))
++                    .and_then(|l| l.route_info(on.group.name(), on.member, meta, host, None))
 +                    .is_some_and(|v| v.0);
 +            let mut order = on
 +                .owner
@@ -1984,7 +1990,7 @@ index af3a415a..77fc37dd 100644
      pub fn smart_retry(
          &self,
          chain: &[Arc<str>],
-@@ -242,17 +442,50 @@ impl Outbounds {
+@@ -242,17 +448,50 @@ impl Outbounds {
          host: Option<&str>,
          tried: &[Arc<str>],
      ) -> Option<(Resolved, Arc<str>)> {
@@ -2045,7 +2051,7 @@ index af3a415a..77fc37dd 100644
      }
  
      fn has_route(
-@@ -265,7 +498,7 @@ impl Outbounds {
+@@ -265,7 +504,7 @@ impl Outbounds {
          order.iter().any(|&index| {
              members.nodes().get(index).is_some_and(|node| {
                  matches!(
@@ -2054,7 +2060,7 @@ index af3a415a..77fc37dd 100644
                      Resolved::Route { .. }
                  )
              })
-@@ -277,7 +510,7 @@ impl Outbounds {
+@@ -277,7 +516,7 @@ impl Outbounds {
          &self,
          on: &OnChain<'_>,
          members: &Members,
@@ -2063,7 +2069,7 @@ index af3a415a..77fc37dd 100644
          meta: &FlowMeta,
          host: Option<&str>,
          touch: Touch,
-@@ -293,7 +526,7 @@ impl Outbounds {
+@@ -293,7 +532,7 @@ impl Outbounds {
                  provider_chain: walked_providers,
                  exit_group,
                  udp,
@@ -2072,7 +2078,7 @@ index af3a415a..77fc37dd 100644
              else {
                  continue;
              };
-@@ -303,9 +536,16 @@ impl Outbounds {
+@@ -303,9 +542,16 @@ impl Outbounds {
                  .find(|group| group.is_load_balance())
                  .map(|group| group.name().clone())
                  .or(exit_group);
@@ -2953,7 +2959,7 @@ index 3d8b2df1..5c8134c1 100644
      flow.ip_resolved = true;
      let Some(host) = flow.host.clone() else {
 diff --git a/crates/tunnel/src/smart.rs b/crates/tunnel/src/smart.rs
-index aa3778c6..d1109ac4 100644
+index aa3778c6..4ff626a0 100644
 --- a/crates/tunnel/src/smart.rs
 +++ b/crates/tunnel/src/smart.rs
 @@ -5,7 +5,7 @@ use std::sync::Arc;
@@ -3010,7 +3016,7 @@ index aa3778c6..d1109ac4 100644
  }
  
  impl Attempt<'_> {
-@@ -171,150 +166,475 @@ impl Attempt<'_> {
+@@ -171,150 +166,477 @@ impl Attempt<'_> {
          corroborated: bool,
      ) {
          let outbounds = &self.runtime.outbounds;
@@ -3151,6 +3157,7 @@ index aa3778c6..d1109ac4 100644
 +    let mut policy = TunnelRetry::new(limit);
 +    let host = flow.host.as_deref();
 +    loop {
++        let epoch = out.network_epoch();
 +        let mut tried: Vec<_> = out.smart_member(&first.chain).into_iter().collect();
 +        // The first pick already honored the cache. Rank alternatives for
 +        // this flow without evicting that winner or overriding a manual pin.
@@ -3233,7 +3240,7 @@ index aa3778c6..d1109ac4 100644
 +        if let Some(err) = stop {
 +            return Err(err);
 +        }
-+        out.smart_unpin(&first.chain, &flow.meta, host);
++        out.smart_unpin(epoch, &first.chain, &flow.meta, host);
 +        let Some(next) = policy.next(out, flow, &first).await else {
 +            return Err(last.unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
 +        };
@@ -3335,6 +3342,7 @@ index aa3778c6..d1109ac4 100644
 +    overall: Instant,
 +) -> Result<Dialed, FailedDial> {
 +    let out = &runtime.outbounds;
++    let epoch = out.network_epoch();
 +    let site = Outbounds::smart_site(&flow.meta, flow.host.as_deref());
 +    let host = flow.host.clone();
 +    let attempt = Attempt {
@@ -3596,7 +3604,7 @@ index aa3778c6..d1109ac4 100644
 -        decision.exit_group = exit_group;
 -        tried.push(member);
      }
-+    out.smart_unpin(&decision.chain, &flow.meta, host.as_deref());
++    out.smart_unpin(epoch, &decision.chain, &flow.meta, host.as_deref());
 +    let (route, err) = last.unwrap_or_else(|| (decision, io::ErrorKind::TimedOut.into()));
 +    Err(FailedDial::logged(flow, route, err))
  }

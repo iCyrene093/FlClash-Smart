@@ -370,7 +370,7 @@ impl Learning {
         member: &str,
         flow: &FlowMeta,
         host: Option<&str>,
-        forget: bool,
+        forget_on: Option<u64>,
     ) -> Option<(bool, Option<Duration>)> {
         let policy = self.policies.get(group)?;
         let data = self.state.groups.get(group)?;
@@ -397,8 +397,12 @@ impl Learning {
             &fresh
         };
         let at = self.time();
-        if forget {
-            r.unpin_member(endpoint, member);
+        if let Some(epoch) = forget_on {
+            // Check while holding the same group lock used to clear winners
+            // on a network change. A later dial can pick the same member.
+            if epoch == self.epoch.load(Ordering::Relaxed) {
+                r.unpin_member(endpoint, member);
+            }
             return None;
         }
         let pin = r.lookup(endpoint, at).0;
