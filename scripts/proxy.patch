@@ -86,7 +86,7 @@ index 34a3d577..56c17a01 100644
          try {
              if (client.engineRunning()) client.call("engine.stop")
 diff --git a/lib/common/proxy.dart b/lib/common/proxy.dart
-index f4bd6472..477bf7be 100644
+index f4bd6472..2ecd388f 100644
 --- a/lib/common/proxy.dart
 +++ b/lib/common/proxy.dart
 @@ -171,7 +171,7 @@ class SystemProxyQueue {
@@ -109,6 +109,13 @@ index f4bd6472..477bf7be 100644
            state.bassDomain,
            state.pacScript,
          );
+@@ -233,5 +235,5 @@ class SystemProxyQueue {
+ 
+ String proxyEnvCommand(int port, {required bool isWindows}) {
+   final url = 'http://127.0.0.1:$port';
+-  return isWindows ? 'set \$env:all_proxy=$url' : 'export all_proxy=$url';
++  return isWindows ? "\$env:all_proxy = '$url'" : 'export all_proxy=$url';
+ }
 diff --git a/lib/manager/proxy_manager.dart b/lib/manager/proxy_manager.dart
 index af3e64a8..8f885497 100644
 --- a/lib/manager/proxy_manager.dart
