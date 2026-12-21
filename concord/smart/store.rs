@@ -11,7 +11,7 @@ use std::{
     collections::HashMap,
     io,
     path::PathBuf,
-    sync::{Arc, LazyLock, Mutex, Weak},
+    sync::{Arc, LazyLock, Mutex, Weak, atomic::AtomicU64},
 };
 
 const LIMIT: usize = 4096;
@@ -531,6 +531,8 @@ pub struct State {
     file: String,
     // Serializes only feedback from overlapping generations, never the relay.
     pub update: Mutex<()>,
+    // Only a network change retires feedback from earlier profile loads.
+    pub min_generation: AtomicU64,
     writer: Mutex<()>,
 }
 fn identity(profile: &Profile) -> String {
@@ -603,6 +605,7 @@ impl State {
             groups,
             file,
             update: Mutex::new(()),
+            min_generation: AtomicU64::new(0),
             writer: Mutex::new(()),
         });
         active.insert(key, Arc::downgrade(&state));

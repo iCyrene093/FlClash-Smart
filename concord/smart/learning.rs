@@ -182,6 +182,7 @@ enum Event {
 pub(crate) struct Learning {
     policies: HashMap<Arc<str>, Policy>,
     state: Arc<State>,
+    generation: u64,
     geo: OnceLock<Geo>,
     sender: mpsc::Sender<Event>,
     receiver: Mutex<Option<mpsc::Receiver<Event>>>,
@@ -267,8 +268,10 @@ impl Learning {
         }
         let (sender, receiver) = mpsc::channel(1024);
         let url = profile.general.lgbm_url.trim();
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         Some(Arc::new(Self {
             state: State::open(profile, home, now()),
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             any_asn: policies.values().any(|p| p.prefer),
             policies,
             geo: OnceLock::new(),
@@ -317,10 +320,24 @@ impl Learning {
             .map(|(ip, g)| g(ip))
             .unwrap_or_default()
     }
+    // Epochs restart at zero on reload, but the retiring worker can still
+    // drain into the same State. Check both under the update or group lock.
+    fn current_generation(&self) -> bool {
+        self.generation >= self.state.min_generation.load(Ordering::Relaxed)
+    }
+    fn accepts(&self, epoch: u64) -> bool {
+        self.current_generation() && epoch == self.epoch.load(Ordering::Relaxed)
+    }
     pub fn network_changed(&self, epoch: u64) {
         // Serialize with queued observations. Keep history and user choices,
         // but do not let an old connection restore its automatic binding.
         let _guard = lock(&self.state.update);
+        if !self.current_generation() {
+            return;
+        }
+        self.state
+            .min_generation
+            .store(self.generation, Ordering::Relaxed);
         self.epoch.store(epoch, Ordering::Relaxed);
         for data in self.state.groups.values() {
             let mut records = lock(data);
@@ -400,7 +417,7 @@ impl Learning {
         if let Some(epoch) = forget_on {
             // Check while holding the same group lock used to clear winners
             // on a network change. A later dial can pick the same member.
-            if epoch == self.epoch.load(Ordering::Relaxed) {
+            if self.accepts(epoch) {
                 r.unpin_member(endpoint, member);
             }
             return None;
@@ -486,7 +503,7 @@ impl Learning {
         let at = self.time();
         let mut records = lock(data);
         let (mut pin, expired) = records.lookup(endpoint, at);
-        if expired {
+        if expired && self.current_generation() {
             records.request_refresh(endpoint, || {
                 self.sender
                     .try_send(Event::Refresh(name.clone(), endpoint.clone()))
@@ -594,6 +611,7 @@ impl Learning {
         if let Some(w) = records.sites.get_mut(wildcard)
             && !w.host.is_empty()
             && at.saturating_sub(w.backfill) >= 2
+            && self.current_generation()
         {
             w.backfill = at;
             self.enqueue(Event::Backfill(name.clone(), wildcard.clone()));
@@ -943,7 +961,7 @@ impl Worker {
             return;
         };
         let _guard = lock(&self.learning.state.update);
-        if epoch != self.learning.epoch.load(Ordering::Relaxed) {
+        if !self.learning.accepts(epoch) {
             return;
         }
         let mut r = lock(m);
@@ -1083,6 +1101,9 @@ impl Worker {
             };
             let members = group.members();
             let mut r = lock(mutex);
+            if !self.learning.current_generation() {
+                return;
+            }
             if at >= r.next_cleanup {
                 r.clean(at);
             }
@@ -1232,7 +1253,11 @@ impl Worker {
                         .upgrade()
                         .and_then(|o| o.group(&name))
                         .map(|g| g.members());
-                    lock(m).refresh(key, self.learning.time(), |node| {
+                    let mut records = lock(m);
+                    if !self.learning.current_generation() {
+                        return;
+                    }
+                    records.refresh(key, self.learning.time(), |node| {
                         members.as_ref().is_some_and(|m| m.find(node).is_some())
                     });
                 }
@@ -1245,6 +1270,9 @@ impl Worker {
                     && let Some(jobs) = self.probes.as_mut()
                 {
                     let mut r = lock(m);
+                    if !self.learning.current_generation() {
+                        return;
+                    }
                     let at = self.learning.time();
                     let mut remaining = 4096usize
                         .saturating_sub(r.sites.values().map(|s| s.labels.len()).sum::<usize>());
@@ -1406,7 +1434,7 @@ impl Worker {
         }
         let at = self.learning.time();
         let update = lock(&self.learning.state.update);
-        if epoch != self.learning.epoch.load(Ordering::Relaxed) {
+        if !self.learning.accepts(epoch) {
             return;
         }
         let mut records = lock(data);
@@ -1699,6 +1727,56 @@ proxy-groups:
         pub fn leaf(&self, host: &str) -> String {
             self.rig.leaf_at("outer", host)
         }
+    }
+    #[test]
+    fn reload_then_network_change_rejects_retiring_feedback() {
+        let mut old = Routed::new(None);
+        let next = Learning::new(&crate::tests::profile(CONFIG), &old.worker.home).unwrap();
+        assert!(Arc::ptr_eq(&old.worker.learning.state, &next.state));
+        let sample = Sample {
+            raw_host: "a.test.org".into(),
+            host: "*.test.org".into(),
+            port: 443,
+            ..Default::default()
+        };
+        let data = &next.state.groups["s"];
+        old.observe("b", sample.clone(), true);
+        assert_eq!(lock(data).winners.len(), 1);
+        next.network_changed(1);
+        assert!(lock(data).winners.is_empty());
+        old.observe("b", sample, true);
+        assert!(
+            lock(data).winners.is_empty(),
+            "late open restored the previous network's winner"
+        );
+    }
+    #[test]
+    fn reload_then_network_change_rejects_retiring_unpin() {
+        let mut old = Routed::new(None);
+        let next = Learning::new(&crate::tests::profile(CONFIG), &old.worker.home).unwrap();
+        let host = "a.test.org";
+        let sample = Sample {
+            raw_host: host.into(),
+            host: "*.test.org".into(),
+            port: 443,
+            ..Default::default()
+        };
+        next.network_changed(1);
+        let prev = std::mem::replace(&mut old.worker.learning, next.clone());
+        old.worker
+            .record(1, &"s".into(), &"b".into(), sample, true, None);
+        let data = &next.state.groups["s"];
+        assert_eq!(lock(data).winners.len(), 1);
+        prev.route_info("s", "b", &Rig::flow(host), Some(host), Some(0));
+        assert_eq!(
+            lock(data).winners.len(),
+            1,
+            "retiring retry cleared the new winner"
+        );
+        prev.network_changed(2);
+        assert_eq!(lock(data).winners.len(), 1);
+        next.route_info("s", "b", &Rig::flow(host), Some(host), Some(1));
+        assert!(lock(data).winners.is_empty());
     }
     #[test]
     fn socket_winners_do_not_leak_across_sibling_hosts_or_ports() {
