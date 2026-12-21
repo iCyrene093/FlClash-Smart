@@ -5,6 +5,10 @@ on:
     - cron: '0 0 * * *'
   workflow_dispatch:
     inputs:
+      notes_tag:
+        description: '仅更新指定版本的发布说明（如 v0.9.7.1），留空按正常流程构建'
+        type: string
+        required: false
       force_build:
         description: '是否强制重新构建（即使该版本 Release 已存在）'
         type: boolean
@@ -47,7 +51,32 @@ env:
   NDK_VERSION: r28c
 
 jobs:
+  update-notes:
+    if: github.event_name == 'workflow_dispatch' && inputs.notes_tag != ''
+    name: Update release notes for ${{ inputs.notes_tag }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update only the release description
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.notes_tag }}
+        shell: bash
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
+          notes=".github/release-notes/$TAG.md"
+          test -s "$notes"
+          # Keep the build marker so the daily check recognises this release.
+          gh api "repos/{owner}/{repo}/releases/tags/$TAG" > current.json
+          id=$(jq -er '.id' current.json)
+          jq -er '.body' current.json | tr -d '\r' | grep -E '^<!-- smart: .* -->$' > release.md
+          cat "$notes" >> release.md
+          gh api --method PATCH "repos/{owner}/{repo}/releases/$id" -F body=@release.md --silent
+
   check:
+    if: inputs.notes_tag == ''
     name: Check Upstream Updates
     # GitHub only lists draft releases for tokens with push access.
     permissions:
@@ -288,39 +317,15 @@ jobs:
               echo "Another build already created $TAG"
               exit 0
             fi
-            cat > release.md <<'EOF'
-          ${{ needs.check.outputs.marker }}
-          ## FlClash Smart ${{ needs.check.outputs.target_tag }}
-
-          基于 [FlClash ${{ needs.check.outputs.upstream_tag }}](https://github.com/concord-net/FlClash/releases/tag/${{ needs.check.outputs.upstream_tag }}) 及其锁定的 [Concord 内核](https://github.com/concord-net/concord)。
-
-          ### 连接与代理端口
-
-          - 修复重载配置后切换网络时，旧连接的迟到反馈可能恢复旧出口、重试失败可能清除新出口的问题。切换网络会保留历史权重和手动选择。
-          - Smart 重试次数耗尽或剩余时间不足以再次拨号时，立即返回错误。单层 Smart 组减少了学习样本的复制。
-          - 修正 Windows 上复制的 PowerShell 代理命令中环境变量的赋值方式。
-          - 系统代理使用内核实际绑定的本机端口，独立 HTTP 端口不再兼作 SOCKS 端口。没有可用的本机 HTTP 端口时，应用内订阅和资源请求通过需要认证的临时回环入口访问内核。
-
-          ### 本仓库对 Smart 的算法移植
-
-          我们把 [mihomo Smart](https://github.com/iCyrene093/mihomo/tree/${{ needs.check.outputs.smart_baseline }}/component/smart) 的特征处理、树推理、传统评分、指数移动平均、候选排序与故障反馈移植为 Rust，接入 Concord 的实际 TCP 与 UDP 转发链路。
-
-          **相比 FlClash v0.9.7 锁定的[原生 Concord Smart](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/docs/compatibility.md)**，本仓库在延迟探测、失败剔除和站点记忆的基础上，增加了按目标学习连接质量、跨重启保存权重、可选的模型选路和训练采样。测速接近的节点，可以按其访问具体站点的历史表现重新排序。
-
-          - 在 `type: smart` 组内开启 `uselightgbm: true` 可使用内置模型。累计两次连接结果后，模型预测参与节点排序，模型不可用时回退到网页、交互、流媒体和传输场景的传统评分。
-          - TCP、UDP 独立记忆候选和权重。支持按目标或 ASN 学习、顺序及并发拨号、失败重试和手动固定节点。自动换出口时保留现有连接，避免打断正在进行的传输。
-          - 按实际建连、首个下载事件、流量和可归属的 TCP 重传更新历史。重启后恢复本地快照，模型损坏时尝试恢复最近一次有效版本。
-          - Smart 可能通过代理节点探测出口和目标站点。历史可包含域名、IP、规则和节点名。训练 CSV 默认关闭，关闭采集后仍会进行本地学习。
-          - Rust 实现采用独立的存储格式。并发竞速、协议和系统计数器差异仍可能影响选路结果。多路复用连接不推算单流重传。
-
-          [配置与隐私说明](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/README.md#smart-配置与隐私) · [Smart 算法适配基准](https://github.com/iCyrene093/mihomo/commit/${{ needs.check.outputs.smart_baseline }}) · [本次分类表来源](https://github.com/iCyrene093/mihomo/commit/${{ needs.check.outputs.smart_commit }})
-
-          ### 下载与升级
-
-          Android 提供 arm64、armv7 和 amd64 APK。Windows、macOS 和 Linux 均提供 amd64 和 arm64 安装包。Windows 请使用完整安装包或便携包，内核与配套组件需要一起升级。
-
-          应用内检查更新指向[本仓库](https://github.com/${{ github.repository }}/releases)。下载后可对照 `FlClash-<版本>-SHA256SUMS` 核验文件。
-          EOF
+            echo '${{ needs.check.outputs.marker }}' > release.md
+            # Each version describes only changes since its predecessor.
+            notes=".github/release-notes/$TAG.md"
+            if [[ -s "$notes" ]]; then
+              cat "$notes" >> release.md
+            else
+              echo '基于 [FlClash ${{ needs.check.outputs.upstream_tag }}](https://github.com/concord-net/FlClash/releases/tag/${{ needs.check.outputs.upstream_tag }}) 构建。' >> release.md
+              echo '[下载与升级说明](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/README.md#下载与升级)' >> release.md
+            fi
             gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "FlClash Smart $TAG" --notes-file release.md
           fi
           gh release upload "$TAG" --clobber dist/*
