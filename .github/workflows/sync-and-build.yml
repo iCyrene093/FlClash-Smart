@@ -91,6 +91,8 @@ jobs:
       run:
         shell: bash
     env:
+      CARGO_HTTP_TIMEOUT: "120"
+      CARGO_NET_RETRY: "5"
       UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
       SMART_COMMIT: ${{ needs.check.outputs.smart_commit }}
       TARGET_TAG: ${{ needs.check.outputs.target_tag }}
@@ -291,6 +293,11 @@ jobs:
           ## FlClash Smart ${{ needs.check.outputs.target_tag }}
 
           基于 [FlClash ${{ needs.check.outputs.upstream_tag }}](https://github.com/concord-net/FlClash/releases/tag/${{ needs.check.outputs.upstream_tag }}) 及其锁定的 [Concord 内核](https://github.com/concord-net/concord)。
+
+          ### 连接与代理端口
+
+          - 嵌套 Smart 组可在内层失败后尝试外层备选，UDP 选路检查负载均衡组的实际出口。切换网络后清除自动固定的出口并保留历史权重。
+          - 系统代理使用内核实际绑定的本机端口，独立 HTTP 端口不再兼作 SOCKS 端口。没有可用的本机 HTTP 端口时，应用内订阅和资源请求通过需要认证的临时回环入口访问内核。
 
           ### 本仓库对 Smart 的算法移植
 

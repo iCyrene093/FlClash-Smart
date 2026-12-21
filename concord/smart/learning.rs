@@ -172,12 +172,12 @@ impl Policy {
 }
 
 enum Event {
-    Probe(Box<ProbeResult>),
+    Probe(u64, Box<ProbeResult>),
     Refresh(Arc<str>, PinKey),
     Backfill(Arc<str>, String),
-    Opened(Arc<ConnRecord>),
-    Closed(Arc<ConnRecord>, Measured, bool),
-    Failed(Arc<str>, Arc<str>, Box<Sample>),
+    Opened(u64, Arc<ConnRecord>),
+    Closed(u64, Arc<ConnRecord>, Measured, bool),
+    Failed(u64, Arc<str>, Arc<str>, Box<Sample>),
 }
 pub(crate) struct Learning {
     policies: HashMap<Arc<str>, Policy>,
@@ -187,6 +187,7 @@ pub(crate) struct Learning {
     receiver: Mutex<Option<mpsc::Receiver<Event>>>,
     #[cfg(test)]
     fixed_time: OnceLock<u64>,
+    epoch: Arc<AtomicU64>,
     active: AtomicBool,
     pub(crate) any_asn: bool,
     dropped: AtomicU64,
@@ -275,6 +276,7 @@ impl Learning {
             receiver: Mutex::new(Some(receiver)),
             #[cfg(test)]
             fixed_time: OnceLock::new(),
+            epoch: Arc::default(),
             active: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
             limit: profile.smart_collector_bytes,
@@ -315,28 +317,52 @@ impl Learning {
             .map(|(ip, g)| g(ip))
             .unwrap_or_default()
     }
+    pub fn network_changed(&self, epoch: u64) {
+        // Serialize with queued observations. Keep history and user choices,
+        // but do not let an old connection restore its automatic binding.
+        let _guard = lock(&self.state.update);
+        self.epoch.store(epoch, Ordering::Relaxed);
+        for data in self.state.groups.values() {
+            let mut records = lock(data);
+            records.winners.clear();
+            records.throttle = Default::default();
+            records.flood = (0, 0);
+        }
+    }
     fn enqueue(&self, event: Event) {
         if self.sender.try_send(event).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
-    pub fn opened(&self, r: &Arc<ConnRecord>) {
-        self.enqueue(Event::Opened(r.clone()));
+    pub fn opened(&self, epoch: u64, r: &Arc<ConnRecord>) {
+        self.enqueue(Event::Opened(epoch, r.clone()));
     }
-    pub fn closed(&self, r: &Arc<ConnRecord>, m: Measured) {
+    pub fn closed(&self, epoch: u64, r: &Arc<ConnRecord>, m: Measured) {
         if let Some(failed) = close_sample(
             r.meta.network == Network::Udp,
             r.download.load(Ordering::Relaxed),
             r.end(),
         ) {
-            self.enqueue(Event::Closed(r.clone(), m, failed));
+            self.enqueue(Event::Closed(epoch, r.clone(), m, failed));
         }
     }
-    pub fn failed(&self, group: &Arc<str>, node: &Arc<str>, flow: &FlowMeta, elapsed: Duration) {
+    pub fn failed(
+        &self,
+        epoch: u64,
+        group: &Arc<str>,
+        node: &Arc<str>,
+        flow: &FlowMeta,
+        elapsed: Duration,
+    ) {
         let mut s = flow_target(flow, None);
         s.failed = true;
         s.connect_ms = elapsed.as_millis() as u64;
-        self.enqueue(Event::Failed(group.clone(), node.clone(), Box::new(s)));
+        self.enqueue(Event::Failed(
+            epoch,
+            group.clone(),
+            node.clone(),
+            Box::new(s),
+        ));
     }
     pub fn route_info(
         &self,
@@ -809,6 +835,7 @@ impl Learning {
 
 type ProbeResult = (exits::Subject, exits::Kind, exits::Answer);
 struct Jobs {
+    epoch: Arc<AtomicU64>,
     tasks: concord_common::Tasks,
     stop: CancellationToken,
     fetcher: Arc<dyn concord_download::Fetcher>,
@@ -826,6 +853,7 @@ impl Jobs {
             fetcher: shared.fetcher.clone(),
             geo: learning.geo.get().cloned(),
             sender: learning.sender.clone(),
+            epoch: learning.epoch.clone(),
             responses: Arc::new(tokio::sync::Semaphore::new(4)),
             traces: Arc::new(tokio::sync::Semaphore::new(2)),
             bucket: Default::default(),
@@ -854,6 +882,7 @@ impl Jobs {
         {
             return false;
         }
+        let epoch = self.epoch.load(Ordering::Relaxed);
         let subject = subject.clone();
         let stop = self.stop.clone();
         let sender = self.sender.clone();
@@ -875,7 +904,7 @@ impl Jobs {
                 }
             };
             let _ = sender
-                .send(Event::Probe(Box::new((subject, kind, answer))))
+                .send(Event::Probe(epoch, Box::new((subject, kind, answer))))
                 .await;
         });
         true
@@ -892,7 +921,7 @@ struct Worker {
     selections: Arc<crate::selection::SelectionStore>,
 }
 impl Worker {
-    fn answer(&mut self, (sub, kind, answer): ProbeResult) {
+    fn answer(&mut self, epoch: u64, (sub, kind, answer): ProbeResult) {
         use super::{response::Action, store::Records};
         let exits::Subject {
             group: g,
@@ -910,6 +939,9 @@ impl Worker {
             return;
         };
         let _guard = lock(&self.learning.state.update);
+        if epoch != self.learning.epoch.load(Ordering::Relaxed) {
+            return;
+        }
         let mut r = lock(m);
         let at = self.learning.time();
         let limit = (members.nodes().len() / 3).max(2);
@@ -1188,7 +1220,7 @@ impl Worker {
         }
     }
     fn handle(&mut self, event: Event) {
-        let (r, metrics) = match event {
+        let (epoch, r, metrics) = match event {
             Event::Refresh(name, key) => {
                 if let Some(m) = self.learning.state.groups.get(&name) {
                     let members = self
@@ -1202,7 +1234,7 @@ impl Worker {
                 }
                 return;
             }
-            Event::Probe(answer) => return self.answer(*answer),
+            Event::Probe(epoch, answer) => return self.answer(epoch, *answer),
             Event::Backfill(name, site) => {
                 if let Some(group) = self.out.upgrade().and_then(|o| o.group(&name))
                     && let Some(m) = self.learning.state.groups.get(&name)
@@ -1253,9 +1285,9 @@ impl Worker {
                 }
                 return;
             }
-            Event::Opened(r) => (r, None),
-            Event::Closed(r, m, failed) => (r, Some((m, failed))),
-            Event::Failed(g, n, s) => return self.observe(&g, &n, *s, false),
+            Event::Opened(epoch, r) => (epoch, r, None),
+            Event::Closed(epoch, r, m, failed) => (epoch, r, Some((m, failed))),
+            Event::Failed(epoch, g, n, s) => return self.record(epoch, &g, &n, *s, false, None),
         };
         if r.end().is_some_and(|e| e.reason == EndReason::Core) {
             return;
@@ -1327,15 +1359,13 @@ impl Worker {
             if let [node, group] = pair
                 && self.learning.policies.contains_key(group)
             {
-                self.record(group, node, s.clone(), metrics.is_none(), Some(&r));
+                self.record(epoch, group, node, s.clone(), metrics.is_none(), Some(&r));
             }
         }
     }
-    fn observe(&mut self, g: &Arc<str>, node: &Arc<str>, s: Sample, opened: bool) {
-        self.record(g, node, s, opened, None)
-    }
     fn record(
         &mut self,
+        epoch: u64,
         g: &Arc<str>,
         node: &Arc<str>,
         mut s: Sample,
@@ -1369,6 +1399,9 @@ impl Worker {
         }
         let at = self.learning.time();
         let update = lock(&self.learning.state.update);
+        if epoch != self.learning.epoch.load(Ordering::Relaxed) {
+            return;
+        }
         let mut records = lock(data);
         let key = records
             .links
@@ -1647,7 +1680,14 @@ proxy-groups:
             assert_eq!(*self.worker.learning.fixed_time.get_or_init(|| at), at);
         }
         pub fn observe(&mut self, node: &str, s: Sample, open: bool) {
-            self.worker.observe(&"s".into(), &node.into(), s, open);
+            self.worker.record(
+                self.rig.out.network_epoch(),
+                &"s".into(),
+                &node.into(),
+                s,
+                open,
+                None,
+            );
         }
         pub fn leaf(&self, host: &str) -> String {
             self.rig.leaf_at("outer", host)
@@ -1713,7 +1753,7 @@ proxy-groups:
         let rig = Rig::new(CONFIG);
         let group = rig.out.group("s").unwrap();
         let input = group.shared().learning.get().unwrap();
-        input.closed(&record, Measured::default());
+        input.closed(0, &record, Measured::default());
         let event = lock(&input.receiver).as_mut().unwrap().try_recv().unwrap();
         routed.worker.handle(event);
         let records = lock(&routed.worker.learning.state.groups["s"]);
@@ -1843,8 +1883,10 @@ proxy-groups:
             b"",
             now(),
         );
-        r.worker
-            .answer((sub, exits::Kind::Status, exits::Answer::Verdict(verdict)));
+        r.worker.answer(
+            0,
+            (sub, exits::Kind::Status, exits::Answer::Verdict(verdict)),
+        );
         assert_eq!(r.leaf(host), "a");
     }
 }

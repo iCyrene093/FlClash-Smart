@@ -1,0 +1,334 @@
+diff --git a/android/app/src/main/kotlin/com/follow/clash/ServiceController.kt b/android/app/src/main/kotlin/com/follow/clash/ServiceController.kt
+index 6a8ef8f7..22804698 100644
+--- a/android/app/src/main/kotlin/com/follow/clash/ServiceController.kt
++++ b/android/app/src/main/kotlin/com/follow/clash/ServiceController.kt
+@@ -63,6 +63,8 @@ private fun createAndroidServiceSystem(): ServiceSystem = object : ServiceSystem
+ 
+     override fun startListener(): Result<Unit> = Core.startListener()
+ 
++    override fun boundHttpPort(): Int? = Core.boundHttpPort()
++
+     override fun stopListener() = Core.stopListener()
+ }
+ 
+diff --git a/android/app/src/main/kotlin/com/follow/clash/ServiceRunner.kt b/android/app/src/main/kotlin/com/follow/clash/ServiceRunner.kt
+index eda4678b..9bf80593 100644
+--- a/android/app/src/main/kotlin/com/follow/clash/ServiceRunner.kt
++++ b/android/app/src/main/kotlin/com/follow/clash/ServiceRunner.kt
+@@ -23,6 +23,8 @@ internal interface ServiceSystem {
+ 
+     fun startListener(): Result<Unit>
+ 
++    fun boundHttpPort(): Int? = null
++
+     fun stopListener()
+ }
+ 
+@@ -64,7 +66,7 @@ internal class ServiceRunner(
+     suspend fun start(
+         options: VpnOptions,
+         admitted: () -> Boolean,
+-        commit: (RunId) -> Boolean,
++        commit: (RunId, VpnOptions) -> Boolean,
+     ): Boolean {
+         val mode = ServiceMode.of(options)
+         val reusable = bound?.takeUnless { it.lost || it.mode != mode }
+@@ -75,9 +77,16 @@ internal class ServiceRunner(
+             val service = requireNotNull(owner.binding).service()
+             val wanted = { !owner.lost && admitted() }
+             check(wanted()) { "A newer request no longer wants this service" }
+-            service.start(run, options, wanted)
+-            system.startListener().getOrThrow()
+-            check(commit(run)) { "The run ended before its commit" }
++            // Android fixes the HTTP proxy when the VPN is established.
++            val needsProxy = options.enable && options.systemProxy
++            val actual = if (needsProxy) {
++                system.startListener().getOrThrow()
++                val port = system.boundHttpPort()
++                options.copy(systemProxy = port != null, port = port ?: options.port)
++            } else options
++            service.start(run, actual, wanted)
++            if (!needsProxy) system.startListener().getOrThrow()
++            check(commit(run, actual)) { "The run ended before its commit" }
+         }.onFailure { error ->
+             log("Unable to start background service: $error")
+             owner.binding?.connectedService()?.let { service ->
+diff --git a/android/app/src/main/kotlin/com/follow/clash/ServiceStateMachine.kt b/android/app/src/main/kotlin/com/follow/clash/ServiceStateMachine.kt
+index 81395807..f0cb58c5 100644
+--- a/android/app/src/main/kotlin/com/follow/clash/ServiceStateMachine.kt
++++ b/android/app/src/main/kotlin/com/follow/clash/ServiceStateMachine.kt
+@@ -557,8 +557,8 @@ internal class ServiceStateMachine(private val host: ServiceStateHost) {
+     private suspend fun startRun(request: RunRequest, options: VpnOptions): Boolean {
+         if (!isCurrent(request)) return false
+         val startedAt = System.currentTimeMillis()
+-        val started = runner.start(options, admitted = { isCurrent(request) }) { run ->
+-            commit(ServiceRuntime(run, options, startedAt, request))
++        val started = runner.start(options, admitted = { isCurrent(request) }) { run, actual ->
++            commit(ServiceRuntime(run, actual, startedAt, request))
+         }
+         if (!started) dropRuntime()
+         return started
+diff --git a/android/core/src/main/java/com/follow/clash/core/Core.kt b/android/core/src/main/java/com/follow/clash/core/Core.kt
+index 34a3d577..56c17a01 100644
+--- a/android/core/src/main/java/com/follow/clash/core/Core.kt
++++ b/android/core/src/main/java/com/follow/clash/core/Core.kt
+@@ -95,6 +95,12 @@ object Core {
+ 
+     fun startListener(): Result<Unit> = client.startEngine()
+ 
++    fun boundHttpPort(): Int? {
++        val status = client.snapshot("engine.state", emptyMap())?.getAsJsonObject("snapshot") ?: return null
++        if (status["state"]?.asString != "running") return null
++        return (status["boundMixedPort"] ?: status["boundHttpPort"])?.asInt?.takeIf { it in 1..65535 }
++    }
++
+     fun stopListener() {
+         try {
+             if (client.engineRunning()) client.call("engine.stop")
+diff --git a/lib/common/proxy.dart b/lib/common/proxy.dart
+index f4bd6472..477bf7be 100644
+--- a/lib/common/proxy.dart
++++ b/lib/common/proxy.dart
+@@ -171,7 +171,7 @@ class SystemProxyQueue {
+ 
+   SystemProxyQueue(this._proxy);
+ 
+-  Future<void> apply(ProxyState state) {
++  Future<void> apply(ProxyState state, {bool mixed = true}) {
+     return _enqueue(() async {
+       if (_closed) {
+         return;
+@@ -179,7 +179,9 @@ class SystemProxyQueue {
+       if (state.isStart && state.systemProxy) {
+         _applied = true;
+         final failure = await _proxy.start(
+-          state.port,
++          // Native's u32 keeps the TCP port in the low 16 bits. Bit 16
++          // disables SOCKS on a standalone HTTP listener.
++          mixed ? state.port : state.port | (1 << 16),
+           state.bassDomain,
+           state.pacScript,
+         );
+diff --git a/lib/manager/proxy_manager.dart b/lib/manager/proxy_manager.dart
+index af3e64a8..8f885497 100644
+--- a/lib/manager/proxy_manager.dart
++++ b/lib/manager/proxy_manager.dart
+@@ -16,9 +16,9 @@ class _ProxyManagerState extends ConsumerState<ProxyManager> {
+   @override
+   void initState() {
+     super.initState();
+-    ref.listenManual(proxyStateProvider, (prev, next) {
++    ref.listenManual(desktopProxyProvider, (prev, next) {
+       if (prev != next) {
+-        systemProxyQueue?.apply(next);
++        systemProxyQueue?.apply(next.proxy, mixed: next.mixed);
+       }
+     }, fireImmediately: true);
+   }
+diff --git a/plugins/native/rust/src/proxy/linux.rs b/plugins/native/rust/src/proxy/linux.rs
+index e60894da..6e026160 100644
+--- a/plugins/native/rust/src/proxy/linux.rs
++++ b/plugins/native/rust/src/proxy/linux.rs
+@@ -93,9 +93,10 @@ fn start_commands(target: &Target, home: &str, backend: Backend, tool: &str) ->
+     let gsettings = |schema| match target {
+         Target::Pac { url } => gsettings_pac(url, schema),
+         Target::Manual {
++            mixed,
+             port,
+             bypass_domain,
+-        } => gsettings_start(*port, bypass_domain, schema),
++        } => gsettings_start(*mixed, *port, bypass_domain, schema),
+     };
+     if backend != Backend::Kde {
+         return gsettings(gsettings_schema(backend));
+@@ -107,9 +108,10 @@ fn start_commands(target: &Target, home: &str, backend: Backend, tool: &str) ->
+             kde_reparse(),
+         ],
+         Target::Manual {
++            mixed,
+             port,
+             bypass_domain,
+-        } => kde_start(*port, bypass_domain, home, tool),
++        } => kde_start(*mixed, *port, bypass_domain, home, tool),
+     };
+     with_gtk_settings(kde, gsettings(gsettings_schema(Backend::Gnome)))
+ }
+@@ -135,7 +137,12 @@ fn gsettings_pac(url: &str, schema: &str) -> Vec<ProxyCommand> {
+     ]
+ }
+ 
+-fn gsettings_start(port: u16, bypass_domain: &[String], schema: &str) -> Vec<ProxyCommand> {
++fn gsettings_start(
++    mixed: bool,
++    port: u16,
++    bypass_domain: &[String],
++    schema: &str,
++) -> Vec<ProxyCommand> {
+     let port = port.to_string();
+     let mut commands = vec![ProxyCommand::new(
+         "gsettings",
+@@ -148,6 +155,13 @@ fn gsettings_start(port: u16, bypass_domain: &[String], schema: &str) -> Vec<Pro
+     )];
+     for proxy_type in PROXY_TYPES {
+         let section = format!("{schema}.{proxy_type}");
++        if !mixed && proxy_type == "socks" {
++            commands.push(ProxyCommand::new(
++                "gsettings",
++                ["set", &section, "host", "''"],
++            ));
++            continue;
++        }
+         commands.push(ProxyCommand::new(
+             "gsettings",
+             ["set", &section, "host", PROXY_HOST],
+@@ -180,7 +194,13 @@ fn stop_commands(home: &str, backend: Backend, tool: &str) -> Vec<ProxyCommand>
+     )
+ }
+ 
+-fn kde_start(port: u16, bypass_domain: &[String], home: &str, tool: &str) -> Vec<ProxyCommand> {
++fn kde_start(
++    mixed: bool,
++    port: u16,
++    bypass_domain: &[String],
++    home: &str,
++    tool: &str,
++) -> Vec<ProxyCommand> {
+     let mut commands = vec![kde_write(
+         tool,
+         home,
+@@ -188,6 +208,10 @@ fn kde_start(port: u16, bypass_domain: &[String], home: &str, tool: &str) -> Vec
+         &without_wininet_local(bypass_domain).join(","),
+     )];
+     for proxy_type in PROXY_TYPES {
++        if !mixed && proxy_type == "socks" {
++            commands.push(kde_write(tool, home, "socksProxy", ""));
++            continue;
++        }
+         let scheme = if proxy_type == "socks" {
+             "socks"
+         } else {
+@@ -254,6 +278,7 @@ mod tests {
+     fn manual(bypass_domain: &[String]) -> Target<'_> {
+         Target::Manual {
+             port: 7890,
++            mixed: true,
+             bypass_domain,
+         }
+     }
+diff --git a/plugins/native/rust/src/proxy/macos.rs b/plugins/native/rust/src/proxy/macos.rs
+index c6dae058..6ea18bba 100644
+--- a/plugins/native/rust/src/proxy/macos.rs
++++ b/plugins/native/rust/src/proxy/macos.rs
+@@ -71,9 +71,10 @@ fn networksetup(args: &[&str]) -> ProxyCommand {
+ fn start_commands(service: &str, target: &Target) -> Vec<ProxyCommand> {
+     match target {
+         Target::Manual {
++            mixed,
+             port,
+             bypass_domain,
+-        } => manual_commands(service, *port, bypass_domain),
++        } => manual_commands(service, *mixed, *port, bypass_domain),
+         Target::Pac { url } => vec![
+             networksetup(&["-setwebproxystate", service, "off"]),
+             networksetup(&["-setsecurewebproxystate", service, "off"]),
+@@ -84,18 +85,37 @@ fn start_commands(service: &str, target: &Target) -> Vec<ProxyCommand> {
+     }
+ }
+ 
+-fn manual_commands(service: &str, port: u16, bypass_domain: &[String]) -> Vec<ProxyCommand> {
++fn manual_commands(
++    service: &str,
++    mixed: bool,
++    port: u16,
++    bypass_domain: &[String],
++) -> Vec<ProxyCommand> {
+     let port = port.to_string();
+-    vec![
++    let mut commands = vec![
+         networksetup(&["-setautoproxystate", service, "off"]),
+         networksetup(&["-setwebproxy", service, PROXY_HOST, &port]),
+         networksetup(&["-setsecurewebproxy", service, PROXY_HOST, &port]),
+-        networksetup(&["-setsocksfirewallproxy", service, PROXY_HOST, &port]),
++    ];
++    if mixed {
++        commands.push(networksetup(&[
++            "-setsocksfirewallproxy",
++            service,
++            PROXY_HOST,
++            &port,
++        ]));
++    }
++    commands.extend([
+         bypass_command(service, bypass_domain),
+         networksetup(&["-setwebproxystate", service, "on"]),
+         networksetup(&["-setsecurewebproxystate", service, "on"]),
+-        networksetup(&["-setsocksfirewallproxystate", service, "on"]),
+-    ]
++        networksetup(&[
++            "-setsocksfirewallproxystate",
++            service,
++            if mixed { "on" } else { "off" },
++        ]),
++    ]);
++    commands
+ }
+ 
+ fn stop_commands(service: &str) -> Vec<ProxyCommand> {
+@@ -172,6 +192,7 @@ mod tests {
+     fn a_start_sets_the_next_service_after_one_fails_but_not_the_rest_of_that_one() {
+         let target = Target::Manual {
+             port: 7890,
++            mixed: true,
+             bypass_domain: &[],
+         };
+         let mut ran = Vec::new();
+@@ -222,7 +243,7 @@ mod tests {
+ 
+     #[test]
+     fn configures_values_before_enabling_proxy_states() {
+-        let flags: Vec<_> = manual_commands("Wi-Fi", 7890, &[])
++        let flags: Vec<_> = manual_commands("Wi-Fi", true, 7890, &[])
+             .into_iter()
+             .map(|command| command.args[0].clone())
+             .collect();
+diff --git a/plugins/native/rust/src/proxy/mod.rs b/plugins/native/rust/src/proxy/mod.rs
+index 636535a0..6506b458 100644
+--- a/plugins/native/rust/src/proxy/mod.rs
++++ b/plugins/native/rust/src/proxy/mod.rs
+@@ -36,6 +36,7 @@ const PAC_PORT_PLACEHOLDER: &str = "%mixed-port%";
+ pub enum Target<'a> {
+     Manual {
+         port: u16,
++        mixed: bool,
+         bypass_domain: &'a [String],
+     },
+     Pac {
+@@ -48,9 +49,15 @@ fn target<'a>(
+     bypass_domain: &'a [String],
+     pac_script: Option<&str>,
+ ) -> Option<Target<'a>> {
+-    let port = u16::try_from(port).ok().filter(|&port| port != 0)?;
++    // Shared with SystemProxyQueue. Keep the existing u32 bridge ABI.
++    const HTTP_ONLY: u32 = 1 << 16;
++    let mixed = port & HTTP_ONLY == 0;
++    let port = u16::try_from(port & !HTTP_ONLY)
++        .ok()
++        .filter(|&port| port != 0)?;
+     Some(match pac_script {
+         None => Target::Manual {
++            mixed,
+             port,
+             bypass_domain,
+         },
+diff --git a/plugins/native/rust/src/proxy/windows.rs b/plugins/native/rust/src/proxy/windows.rs
+index 1332b16f..6f4ddbaf 100644
+--- a/plugins/native/rust/src/proxy/windows.rs
++++ b/plugins/native/rust/src/proxy/windows.rs
+@@ -43,6 +43,7 @@ pub fn start(target: &Target) -> bool {
+     APPLIED.store(true, Ordering::SeqCst);
+     match target {
+         Target::Manual {
++            mixed: _,
+             port,
+             bypass_domain,
+         } => {

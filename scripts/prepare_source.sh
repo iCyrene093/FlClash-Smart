@@ -12,6 +12,8 @@ else
   git -c url."https://github.com/".insteadOf=git@github.com: submodule update --init --recursive --depth 1
 fi
 python "$GITHUB_WORKSPACE/scripts/patch_source.py" . "$GITHUB_REPOSITORY" "$TARGET_TAG"
+git apply --check "$GITHUB_WORKSPACE/scripts/proxy.patch"
+git apply "$GITHUB_WORKSPACE/scripts/proxy.patch"
 
 bash "$GITHUB_WORKSPACE/scripts/prepare_concord.sh" concord
 # The editor filters its fields through the embedded core's schema.

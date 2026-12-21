@@ -633,6 +633,28 @@ def patch_recipe(src_dir: str):
 
     path = Path(src_dir, "lib/core/api/dto.dart")
     content = path.read_text(encoding="utf-8")
+    replace("  const EngineStatus({required this.state, this.kind, this.faults = const []});",
+            """  final int? boundMixedPort;
+  final int? boundHttpPort;
+  final int? boundHostPort;
+  final int? boundLanPort;
+
+  const EngineStatus({
+    required this.state, this.kind, this.faults = const [],
+    this.boundMixedPort, this.boundHttpPort, this.boundHostPort, this.boundLanPort,
+  });""")
+    replace("    faults: _list(json['faults'], ServiceFault.fromJson),", """    faults: _list(json['faults'], ServiceFault.fromJson),
+    boundMixedPort: json['boundMixedPort'] as int?,
+    boundHttpPort: json['boundHttpPort'] as int?,
+    boundHostPort: json['boundHostPort'] as int?,
+    boundLanPort: json['boundLanPort'] as int?,""")
+    replace("      other is EngineStatus &&", """      other is EngineStatus &&
+      other.boundMixedPort == boundMixedPort &&
+      other.boundHttpPort == boundHttpPort &&
+      other.boundHostPort == boundHostPort &&
+      other.boundLanPort == boundLanPort &&""")
+    replace("Object.hash(state, kind, Object.hashAll(faults))", """Object.hash(state, kind, Object.hashAll(faults),
+      boundMixedPort, boundHttpPort, boundHostPort, boundLanPort)""")
     replace("class ComposeReport {", """class ComposeReport {
   final JsonMap? proxySettings;""")
     replace("  const ComposeReport({", """  const ComposeReport({
@@ -645,13 +667,6 @@ def patch_recipe(src_dir: str):
     content = path.read_text(encoding="utf-8")
     replace("  /// Returns what the Core took,", """  void _publishSettings(ComposeReport? report) {
     final settings = report?.proxySettings;
-    final value = settings?['httpPort'];
-    final port = value is int && value > 0 && value <= 65535 ? value : null;
-    final lan = settings?['allowLan'];
-    _ref.read(listenerSettingsProvider.notifier).publish(
-      port: port ?? 0,
-      allowLan: lan == true || lan == 'true',
-    );
     final geo = settings?['geoxUrl'];
     globalState.profileGeoXUrl = geo is Map
         ? geo.map((k, v) => MapEntry(k.toString(), v.toString())) : null;
@@ -694,6 +709,10 @@ def patch_live_settings(src_dir: str):
     # Zero is a preference sentinel, never a live instruction to stop listening.
     replacements = {
         "manager/core_manager.dart": [
+            ("    ref.read(serviceFaultsProvider.notifier).value = status.faults;", """    ref.read(listenerSettingsProvider.notifier).publish(status);
+    ref.read(serviceFaultsProvider.notifier).value = status.faults;"""),
+            ("        _closeFeeds();", """        _closeFeeds();
+        if (prev == CoreStatus.connected) ref.read(listenerSettingsProvider.notifier).publish(null);"""),
             ("    _watchEdits();\n    ref.listenManual(setupPatchProvider", """    _watchEdits();
     // A live patch cannot restore a profile value previously overridden.
     ref.listenManual(
@@ -709,54 +728,7 @@ def patch_live_settings(src_dir: str):
         "providers/config.dart": [
             ("if (isUsableMixedPort(value.mixedPort))", "if (value.mixedPort == 0 || isUsableMixedPort(value.mixedPort))"),
         ],
-        "core/api/event_dto.dart": [
-            ("  final int mixedPort;", "  final int mixedPort;\n  final int? httpPort;"),
-            ("    required this.mixedPort,", "    required this.mixedPort,\n    this.httpPort,"),
-            ("    mixedPort: json['mixedPort'] as int,", "    mixedPort: json['mixedPort'] as int,\n    httpPort: json['port'] as int?,"),
-        ],
-        "providers/actions/setup.dart": [
-            ("""    final seq = await _core.updateConfig(
-      configPatchOf(
-        _applier.effectivePatchConfig(
-          ref.read(patchClashConfigProvider),
-          session,
-        ),
-        authentication: ref
-            .read(networkSettingProvider)
-            .authentication
-            .credentials,
-        hostCredential: ref.read(hostCredentialProvider),
-        options: ref.read(coreOptionsProvider),
-      ),
-      generation: session?.connectionGeneration,
-    );
-    sync.patched(token, seq);""", """    final patch = configPatchOf(
-      _applier.effectivePatchConfig(ref.read(patchClashConfigProvider), session),
-      authentication: ref.read(networkSettingProvider).authentication.credentials,
-      hostCredential: ref.read(hostCredentialProvider),
-      options: ref.read(coreOptionsProvider),
-    );
-    final seq = await _core.updateConfig(
-      patch,
-      generation: session?.connectionGeneration,
-    );
-    sync.patched(token, seq);
-    if (ref.mounted) {
-      // Preferences can change again while this particular patch is in flight.
-      ref.read(listenerSettingsProvider.notifier).publish(
-        port: patch.mixedPort,
-        allowLan: patch.allowLan,
-      );
-    }"""),
-        ],
         "providers/actions/core_general.dart": [
-            ("    final lookupForced =", """    // A controller can move or close listeners without applying a profile.
-    final port = mixedPort == 0 ? general.httpPort : mixedPort;
-    ref.read(listenerSettingsProvider.notifier).publish(
-      port: port != null && (port == 0 || isUsableMixedPort(port)) ? port : null,
-      allowLan: general.allowLan,
-    );
-    final lookupForced ="""),
             ("if (!refusedPort && mixedPort != keptPort)", "if (keptPort != 0 && !refusedPort && mixedPort != keptPort)"),
             ("mixedPort: refusedPort ? state.mixedPort : mixedPort,", "mixedPort: refusedPort || state.mixedPort == 0 ? state.mixedPort : mixedPort,"),
             ("if (refusedPort) {", "if (refusedPort && keptPort != 0) {"),
@@ -780,34 +752,39 @@ def patch_proxy_helpers(src_dir: str):
     content = http_path.read_text(encoding="utf-8")
     content = apply_snippet_replacement(content, """    final mixedPort = read(
       patchClashConfigProvider.select((state) => state.mixedPort),
-    );""", """    final mixedPort = read(activeHttpPortProvider);
+    );""", """    final mixedPort = read(activeHttpPortProvider) ??
+        read(listenerSettingsProvider)?.boundHostPort;
     if (mixedPort == null) throw const HttpException('No active HTTP proxy port');""",
         "HTTP proxy uses active port")
+    content = apply_snippet_replacement(content, "${userInfo}localhost:$mixedPort",
+        "${userInfo}127.0.0.1:$mixedPort", "Use the bound IPv4 loopback address")
     http_path.write_text(content, encoding="utf-8")
 
     replacements = {
         "providers/state/proxies.dart": [
-            ("@riverpod\nProxyState proxyState", """// A null port means the Core has not reported yet. Zero explicitly closes
-// the HTTP proxy, even if a different port is still saved in preferences.
-typedef ListenerSettings = ({int? port, bool? allowLan});
-
-class ActiveListeners extends Notifier<ListenerSettings> {
+            ("@riverpod\nProxyState proxyState", """// Only engine.state reflects completed binds, including controller changes.
+class ActiveListeners extends Notifier<EngineStatus?> {
   @override
-  ListenerSettings build() => (port: null, allowLan: null);
+  EngineStatus? build() => null;
 
-  void publish({int? port, bool? allowLan}) {
-    state = (port: port ?? state.port, allowLan: allowLan ?? state.allowLan);
+  void publish(EngineStatus? status) {
+    state = status?.state == EngineState.running ? status : null;
   }
 }
 
 final listenerSettingsProvider =
-    NotifierProvider<ActiveListeners, ListenerSettings>(ActiveListeners.new);
+    NotifierProvider<ActiveListeners, EngineStatus?>(ActiveListeners.new);
 
 final activeHttpPortProvider = Provider.autoDispose<int?>((ref) {
-  final port = ref.watch(listenerSettingsProvider.select((s) => s.port)) ??
-      ref.watch<int>(patchClashConfigProvider.select((s) => s.mixedPort));
-  return isUsableMixedPort(port) ? port : null;
+  final status = ref.watch(listenerSettingsProvider);
+  final port = status?.boundMixedPort ?? status?.boundHttpPort;
+  return port != null && isUsableMixedPort(port) ? port : null;
 });
+
+final desktopProxyProvider = Provider.autoDispose((ref) => (
+  proxy: ref.watch(proxyStateProvider),
+  mixed: ref.watch(listenerSettingsProvider)?.boundMixedPort != null,
+));
 
 @riverpod
 ProxyState proxyState"""),
@@ -817,6 +794,11 @@ ProxyState proxyState"""),
             ("systemProxy: systemProxySelector.systemProxy,",
              "systemProxy: systemProxySelector.systemProxy && mixedPort != null,"),
             ("    port: mixedPort,", "    port: mixedPort ?? 7890,"),
+            ("    pacScript: systemProxySelector.pacScript,", """    pacScript: ref.watch(listenerSettingsProvider)?.boundMixedPort == null
+        ? systemProxySelector.pacScript?.replaceAll(
+            '; SOCKS5 127.0.0.1:%mixed-port%', '')
+        : systemProxySelector.pacScript,"""),
+
         ],
         "providers/state/system.dart": [
             ("        mixedPort: state.mixedPort,\n", ""),
@@ -833,7 +815,7 @@ ProxyState proxyState"""),
             ("  final tun = clashConfig.tun;", "  final tun = ref.watch(patchClashConfigProvider.select((s) => s.tun));"),
             ("""        !developerBuild,
     port: clashConfig.mixedPort,""", """        !developerBuild &&
-        port != null,
+        (port != null || ref.watch(listenerSettingsProvider) == null),
     port: port ?? 7890,"""),
         ],
         "providers/actions/system.dart": [
@@ -1301,10 +1283,8 @@ def patch_dashboard_intranet_ip(src_dir: str):
         ? TriOption.keep
         : (allowLan ? TriOption.enable : TriOption.disable);
     final listeners = ref.watch(listenerSettingsProvider);
-    // Before the first report, show the same default as profile composition.
-    final runningPort = ref.watch(activeHttpPortProvider) ??
-        (listeners.port == null ? 7890 : null);
-    final actualRunning = listeners.allowLan ?? (isAllowLanOverridden && allowLan);
+    final runningPort = listeners?.boundLanPort;
+    final actualRunning = runningPort != null;
     final figure = mobile
         ? (style: AppTextStyle.title1, top: 12.0)
         : density.isCompact
@@ -1316,7 +1296,7 @@ def patch_dashboard_intranet_ip(src_dir: str):
     ).copyWith(letterSpacing: 0);
     final address = localIp == null || localIp.isEmpty
         ? null
-        : actualRunning && runningPort != null
+        : runningPort != null
         ? '$localIp:$runningPort'
         : localIp;
 
