@@ -1359,6 +1359,9 @@ impl Worker {
             s.download = r.download.load(Ordering::Relaxed) as f64 / 1048576.;
             s.failed = failed;
         }
+        if let [node, group] = r.chains.as_ref() {
+            return self.record(epoch, group, node, s, metrics.is_none(), Some(&r));
+        }
         for pair in r.chains.windows(2) {
             if let [node, group] = pair
                 && self.learning.policies.contains_key(group)
@@ -1449,14 +1452,14 @@ impl Worker {
                 records.links.success(&key, &s.asn);
             }
         }
-        let sub = exits::Subject {
+        let sub = std::cell::LazyCell::new(|| exits::Subject {
             group: g.clone(),
             node: node.clone(),
             site: s.host.clone(),
             target: key.clone(),
             host: s.raw_host.clone(),
             prefer: p.prefer,
-        };
+        });
         if records.exits.len() < 4096 || records.exits.contains_key(node) {
             let label = records.exits.entry(node.clone()).or_default();
             if label.due(at)
