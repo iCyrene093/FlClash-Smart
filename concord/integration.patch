@@ -2959,7 +2959,7 @@ index 3d8b2df1..5c8134c1 100644
      flow.ip_resolved = true;
      let Some(host) = flow.host.clone() else {
 diff --git a/crates/tunnel/src/smart.rs b/crates/tunnel/src/smart.rs
-index aa3778c6..4ff626a0 100644
+index aa3778c6..45042098 100644
 --- a/crates/tunnel/src/smart.rs
 +++ b/crates/tunnel/src/smart.rs
 @@ -5,7 +5,7 @@ use std::sync::Arc;
@@ -3016,7 +3016,7 @@ index aa3778c6..4ff626a0 100644
  }
  
  impl Attempt<'_> {
-@@ -171,150 +166,477 @@ impl Attempt<'_> {
+@@ -171,150 +166,481 @@ impl Attempt<'_> {
          corroborated: bool,
      ) {
          let outbounds = &self.runtime.outbounds;
@@ -3104,10 +3104,14 @@ index aa3778c6..4ff626a0 100644
 +        if flow.meta.inbound.kind == concord_common::InboundKind::Inner || now >= self.deadline {
 +            return None;
 +        }
-+        let wait = SmartRetries::tunnel_wait(self.round, rand::random());
++        let wake = now + SmartRetries::tunnel_wait(self.round, rand::random());
 +        self.round += 1;
-+        tokio::time::sleep_until((now + wait).min(self.deadline)).await;
-+        if self.round >= SmartRetries::TUNNEL_CALLS || Instant::now() >= self.deadline {
++        // Back off only between attempts. A wake at the deadline cannot start another dial.
++        if self.round >= SmartRetries::TUNNEL_CALLS || wake >= self.deadline {
++            return None;
++        }
++        tokio::time::sleep_until(wake).await;
++        if Instant::now() >= self.deadline {
 +            return None;
 +        }
 +        let Resolved::Route {
