@@ -311,22 +311,40 @@ jobs:
         run: python scripts/packages.py
 
       - name: Publish complete releases
+        shell: bash
         run: |
           if [[ "$EXISTING" != true ]]; then
             if gh release view "$TAG" >/dev/null 2>&1; then
               echo "Another build already created $TAG"
               exit 0
             fi
+            # GitHub can reject tagging an older commit after a workflow edit.
+            # Only move to a descendant with identical sources and build settings.
+            target=$GITHUB_SHA
+            workflow=.github/workflows/sync-and-build.yml
+            build_settings() {
+              git show "$1:$workflow" | yq -o=json -I=0 'del(.jobs.release, .jobs.update-notes, .jobs.check.if, .on.workflow_dispatch.inputs.notes_tag)' -
+            }
+            if [[ "$GITHUB_REF_TYPE" == branch ]] && git fetch --no-tags origin "$GITHUB_REF"; then
+              tip=$(git rev-parse FETCH_HEAD)
+              if [[ "$tip" != "$GITHUB_SHA" ]] && git merge-base --is-ancestor "$GITHUB_SHA" "$tip" &&
+                 git diff --quiet "$GITHUB_SHA" "$tip" -- . ':(exclude)README.md' ':(exclude).github/release-notes' ":(exclude)$workflow"; then
+                if original=$(build_settings "$GITHUB_SHA") && current=$(build_settings "$tip") &&
+                   [[ -n "$original" && "$original" == "$current" ]]; then
+                  echo "::notice::Build inputs unchanged. Built $GITHUB_SHA, tagging $tip."
+                  target=$tip
+                fi
+              fi
+            fi
             echo '${{ needs.check.outputs.marker }}' > release.md
-            # Each version describes only changes since its predecessor.
             notes=".github/release-notes/$TAG.md"
-            if [[ -s "$notes" ]]; then
-              cat "$notes" >> release.md
+            if size=$(git cat-file -s "$target:$notes" 2>/dev/null) && (( size > 0 )); then
+              git show "$target:$notes" >> release.md
             else
               echo '基于 [FlClash ${{ needs.check.outputs.upstream_tag }}](https://github.com/concord-net/FlClash/releases/tag/${{ needs.check.outputs.upstream_tag }}) 构建。' >> release.md
-              echo '[下载与升级说明](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/README.md#下载与升级)' >> release.md
+              echo "[下载与升级说明](https://github.com/$GITHUB_REPOSITORY/blob/$target/README.md#下载与升级)" >> release.md
             fi
-            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "FlClash Smart $TAG" --notes-file release.md
+            gh release create "$TAG" --draft --target "$target" --title "FlClash Smart $TAG" --notes-file release.md
           fi
           gh release upload "$TAG" --clobber dist/*
           if [[ "${{ steps.merge.outputs.complete }}" == true ]]; then
