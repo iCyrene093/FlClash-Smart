@@ -555,11 +555,9 @@ def patch_preferences_and_state(src_dir: str):
 
         old_state = "  bool isAttach = false;"
         new_state = """  bool isAttach = false;
-  final ValueNotifier<bool?> runningAllowLan = ValueNotifier<bool?>(null);
-  final ValueNotifier<int?> runningMixedPort = ValueNotifier<int?>(null);
-  final ValueNotifier<Map<String, String>?> profileGeoXUrl = ValueNotifier<Map<String, String>?>(null);
-  final ValueNotifier<String?> profileLgbmUrl = ValueNotifier<String?>(null);"""
-        content = apply_snippet_replacement(content, old_state, new_state, "GlobalState running notifiers")
+  Map<String, String>? profileGeoXUrl;
+  String? profileLgbmUrl;"""
+        content = apply_snippet_replacement(content, old_state, new_state, "GlobalState profile URLs")
         with open(state_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
 
@@ -645,27 +643,20 @@ def patch_recipe(src_dir: str):
 
     path = Path(src_dir, "lib/providers/actions/setup_apply.dart")
     content = path.read_text(encoding="utf-8")
-    replace("class SetupConfigApplier {", """void publishHttpPort(Ref ref, int? port) {
-  if (globalState.runningMixedPort.value == port) return;
-  globalState.runningMixedPort.value = port;
-  ref.invalidate(proxyStateProvider);
-  ref.invalidate(trayStateProvider);
-  ref.invalidate(vpnOptionsProvider);
-}
-
-class SetupConfigApplier {""")
     replace("  /// Returns what the Core took,", """  void _publishSettings(ComposeReport? report) {
     final settings = report?.proxySettings;
     final value = settings?['httpPort'];
     final port = value is int && value > 0 && value <= 65535 ? value : null;
     final lan = settings?['allowLan'];
-    globalState.runningAllowLan.value = lan == true || lan == 'true';
+    _ref.read(listenerSettingsProvider.notifier).publish(
+      port: port ?? 0,
+      allowLan: lan == true || lan == 'true',
+    );
     final geo = settings?['geoxUrl'];
-    globalState.profileGeoXUrl.value = geo is Map
+    globalState.profileGeoXUrl = geo is Map
         ? geo.map((k, v) => MapEntry(k.toString(), v.toString())) : null;
     final model = settings?['lgbmUrl'];
-    globalState.profileLgbmUrl.value = model is String ? model : null;
-    publishHttpPort(_ref, port);
+    globalState.profileLgbmUrl = model is String ? model : null;
   }
 
   /// Returns what the Core took,""")
@@ -723,15 +714,48 @@ def patch_live_settings(src_dir: str):
             ("    required this.mixedPort,", "    required this.mixedPort,\n    this.httpPort,"),
             ("    mixedPort: json['mixedPort'] as int,", "    mixedPort: json['mixedPort'] as int,\n    httpPort: json['port'] as int?,"),
         ],
+        "providers/actions/setup.dart": [
+            ("""    final seq = await _core.updateConfig(
+      configPatchOf(
+        _applier.effectivePatchConfig(
+          ref.read(patchClashConfigProvider),
+          session,
+        ),
+        authentication: ref
+            .read(networkSettingProvider)
+            .authentication
+            .credentials,
+        hostCredential: ref.read(hostCredentialProvider),
+        options: ref.read(coreOptionsProvider),
+      ),
+      generation: session?.connectionGeneration,
+    );
+    sync.patched(token, seq);""", """    final patch = configPatchOf(
+      _applier.effectivePatchConfig(ref.read(patchClashConfigProvider), session),
+      authentication: ref.read(networkSettingProvider).authentication.credentials,
+      hostCredential: ref.read(hostCredentialProvider),
+      options: ref.read(coreOptionsProvider),
+    );
+    final seq = await _core.updateConfig(
+      patch,
+      generation: session?.connectionGeneration,
+    );
+    sync.patched(token, seq);
+    if (ref.mounted) {
+      // Preferences can change again while this particular patch is in flight.
+      ref.read(listenerSettingsProvider.notifier).publish(
+        port: patch.mixedPort,
+        allowLan: patch.allowLan,
+      );
+    }"""),
+        ],
         "providers/actions/core_general.dart": [
             ("    final lookupForced =", """    // A controller can move or close listeners without applying a profile.
-    // Keep the zero preference and publish only the Core's reported port.
-    if (keptPort == 0) {
-      final port = mixedPort == 0 ? general.httpPort : mixedPort;
-      if (port != null && (port == 0 || isUsableMixedPort(port))) {
-        publishHttpPort(ref, port == 0 ? null : port);
-      }
-    }
+    final port = mixedPort == 0 ? general.httpPort : mixedPort;
+    ref.read(listenerSettingsProvider.notifier).publish(
+      port: port != null && (port == 0 || isUsableMixedPort(port)) ? port : null,
+      allowLan: general.allowLan,
+    );
     final lookupForced ="""),
             ("if (!refusedPort && mixedPort != keptPort)", "if (keptPort != 0 && !refusedPort && mixedPort != keptPort)"),
             ("mixedPort: refusedPort ? state.mixedPort : mixedPort,", "mixedPort: refusedPort || state.mixedPort == 0 ? state.mixedPort : mixedPort,"),
@@ -754,117 +778,92 @@ def patch_live_settings(src_dir: str):
 def patch_proxy_helpers(src_dir: str):
     http_path = Path(src_dir, "lib/providers/http.dart")
     content = http_path.read_text(encoding="utf-8")
-    content = apply_snippet_replacement(content,
-        "    return 'PROXY ${userInfo}localhost:$mixedPort';",
-        """    final port = mixedPort > 0 ? mixedPort : globalState.runningMixedPort.value;
-    if (port == null) throw const HttpException('No active HTTP proxy port');
-    return 'PROXY ${userInfo}localhost:$port';""", "HTTP proxy uses active port")
-    http_path.write_text("import 'package:fl_clash/state.dart';\n" + content, encoding="utf-8")
-
-    # 2. lib/providers/state.dart (imports package:fl_clash/state.dart so proxies.dart & system.dart have globalState)
-    state_hub_path = os.path.join(src_dir, "lib", "providers", "state.dart")
-    if os.path.exists(state_hub_path):
-        with open(state_hub_path, "r", encoding="utf-8", newline="") as f:
-            content = f.read()
-        if "package:fl_clash/state.dart" not in content:
-            content = "import 'package:fl_clash/state.dart';\n" + content
-        with open(state_hub_path, "w", encoding="utf-8", newline="") as f:
-            f.write(content)
-
-    # 3. lib/providers/state/proxies.dart
-    proxies_path = os.path.join(src_dir, "lib", "providers", "state", "proxies.dart")
-    if os.path.exists(proxies_path):
-        with open(proxies_path, "r", encoding="utf-8", newline="") as f:
-            content = f.read()
-        old_prox = "    port: mixedPort,"
-        content = apply_snippet_replacement(content, "    systemProxy: systemProxySelector.systemProxy,",
-            "    systemProxy: systemProxySelector.systemProxy && (mixedPort > 0 || globalState.runningMixedPort.value != null),",
-            "Skip disabled system proxy")
-        new_prox = "    port: mixedPort != 0 ? mixedPort : (globalState.runningMixedPort.value ?? 7890),"
-        content = apply_snippet_replacement(content, old_prox, new_prox, "proxies.dart ProxyState effective port")
-        with open(proxies_path, "w", encoding="utf-8", newline="") as f:
-            f.write(content)
-
-    # 4. lib/providers/state/system.dart
-    sys_path = os.path.join(src_dir, "lib", "providers", "state", "system.dart")
-    if os.path.exists(sys_path):
-        with open(sys_path, "r", encoding="utf-8", newline="") as f:
-            content = f.read()
-        old_tray = """  return TrayState(
-    mode: clashConfig.mode,
-    port: clashConfig.mixedPort,"""
-        new_tray = """  final effectiveTrayPort = clashConfig.mixedPort != 0 ? clashConfig.mixedPort : (globalState.runningMixedPort.value ?? 7890);
-  return TrayState(
-    mode: clashConfig.mode,
-    port: effectiveTrayPort,"""
-        content = apply_snippet_replacement(content, old_tray, new_tray, "system.dart TrayState effective port")
-
-        old_vpn = """    systemProxy:
-        vpnSetting.systemProxy &&
-        !networkSetting.authenticated &&
-        !developerBuild,
-    port: clashConfig.mixedPort,"""
-        new_vpn = """    systemProxy:
-        vpnSetting.systemProxy &&
-        !networkSetting.authenticated &&
-        !developerBuild &&
-        (clashConfig.mixedPort > 0 || globalState.runningMixedPort.value != null),
-    port: clashConfig.mixedPort != 0 ? clashConfig.mixedPort : (globalState.runningMixedPort.value ?? 7890),"""
-        content = apply_snippet_replacement(content, old_vpn, new_vpn, "system.dart VpnOptions effective port")
-        with open(sys_path, "w", encoding="utf-8", newline="") as f:
-            f.write(content)
-
-    # 5. lib/providers/actions/system.dart
-    sys_act_path = os.path.join(src_dir, "lib", "providers", "actions", "system.dart")
-    if os.path.exists(sys_act_path):
-        with open(sys_act_path, "r", encoding="utf-8", newline="") as f:
-            content = f.read()
-        old_copy = """  Future<void> copyProxyEnv() async {
-    final port = ref.read(
+    content = apply_snippet_replacement(content, """    final mixedPort = read(
       patchClashConfigProvider.select((state) => state.mixedPort),
-    );
-    await Clipboard.setData(
-      ClipboardData(text: proxyEnvCommand(port, isWindows: system.isWindows)),
-    );
-  }"""
-        new_copy = """  Future<void> copyProxyEnv() async {
-    final port = ref.read(
-      patchClashConfigProvider.select((state) => state.mixedPort),
-    );
-    final effectivePort = port != 0 ? port : globalState.runningMixedPort.value;
-    if (effectivePort == null) return;
-    await Clipboard.setData(
-      ClipboardData(text: proxyEnvCommand(effectivePort, isWindows: system.isWindows)),
-    );
-  }"""
-        content = apply_snippet_replacement(content, old_copy, new_copy, "system.dart copyProxyEnv effective port")
-        with open(sys_act_path, "w", encoding="utf-8", newline="") as f:
-            f.write(content)
+    );""", """    final mixedPort = read(activeHttpPortProvider);
+    if (mixedPort == null) throw const HttpException('No active HTTP proxy port');""",
+        "HTTP proxy uses active port")
+    http_path.write_text(content, encoding="utf-8")
 
-    # 6. lib/views/dashboard/widgets/network_takeover.dart
-    takeover_path = os.path.join(src_dir, "lib", "views", "dashboard", "widgets", "network_takeover.dart")
-    if os.path.exists(takeover_path):
-        with open(takeover_path, "r", encoding="utf-8", newline="") as f:
-            content = f.read()
-        if "package:fl_clash/state.dart" not in content:
-            content = "import 'package:fl_clash/state.dart';\n" + content
-        old_on = """    final on = systemProxy
+    replacements = {
+        "providers/state/proxies.dart": [
+            ("@riverpod\nProxyState proxyState", """// A null port means the Core has not reported yet. Zero explicitly closes
+// the HTTP proxy, even if a different port is still saved in preferences.
+typedef ListenerSettings = ({int? port, bool? allowLan});
+
+class ActiveListeners extends Notifier<ListenerSettings> {
+  @override
+  ListenerSettings build() => (port: null, allowLan: null);
+
+  void publish({int? port, bool? allowLan}) {
+    state = (port: port ?? state.port, allowLan: allowLan ?? state.allowLan);
+  }
+}
+
+final listenerSettingsProvider =
+    NotifierProvider<ActiveListeners, ListenerSettings>(ActiveListeners.new);
+
+final activeHttpPortProvider = Provider.autoDispose<int?>((ref) {
+  final port = ref.watch(listenerSettingsProvider.select((s) => s.port)) ??
+      ref.watch<int>(patchClashConfigProvider.select((s) => s.mixedPort));
+  return isUsableMixedPort(port) ? port : null;
+});
+
+@riverpod
+ProxyState proxyState"""),
+            ("""  final mixedPort = ref.watch(
+    patchClashConfigProvider.select((state) => state.mixedPort),
+  );""", "  final mixedPort = ref.watch(activeHttpPortProvider);"),
+            ("systemProxy: systemProxySelector.systemProxy,",
+             "systemProxy: systemProxySelector.systemProxy && mixedPort != null,"),
+            ("    port: mixedPort,", "    port: mixedPort ?? 7890,"),
+        ],
+        "providers/state/system.dart": [
+            ("        mixedPort: state.mixedPort,\n", ""),
+            ("""  return TrayState(
+    mode: clashConfig.mode,
+    port: clashConfig.mixedPort,""", """  return TrayState(
+    mode: clashConfig.mode,
+    port: ref.watch(activeHttpPortProvider) ?? 7890,"""),
+            ("""  final clashConfig = ref.watch(
+    patchClashConfigProvider.select(
+      (state) => (tun: state.tun, mixedPort: state.mixedPort),
+    ),
+  );""", """  final port = ref.watch(activeHttpPortProvider);"""),
+            ("  final tun = clashConfig.tun;", "  final tun = ref.watch(patchClashConfigProvider.select((s) => s.tun));"),
+            ("""        !developerBuild,
+    port: clashConfig.mixedPort,""", """        !developerBuild &&
+        port != null,
+    port: port ?? 7890,"""),
+        ],
+        "providers/actions/system.dart": [
+            ("""    final port = ref.read(
+      patchClashConfigProvider.select((state) => state.mixedPort),
+    );""", """    final port = ref.read(activeHttpPortProvider);
+    if (port == null) return;"""),
+        ],
+        "views/dashboard/widgets/network_takeover.dart": [
+            ("""    final on = systemProxy
         ? appLocalizations.portValue(
             ref.watch(
               patchClashConfigProvider.select((state) => state.mixedPort),
             ),
           )
-        : appLocalizations.enabled;"""
-        new_on = """    final port = ref.watch(
-      patchClashConfigProvider.select((state) => state.mixedPort),
-    );
-    final effectivePort = port != 0 ? port : (globalState.runningMixedPort.value ?? 7890);
+        : appLocalizations.enabled;""", """    final port = ref.watch(activeHttpPortProvider);
     final on = systemProxy
-        ? appLocalizations.portValue(effectivePort)
-        : appLocalizations.enabled;"""
-        content = apply_snippet_replacement(content, old_on, new_on, "network_takeover.dart effective port")
-        with open(takeover_path, "w", encoding="utf-8", newline="") as f:
-            f.write(content)
+        ? port == null
+            ? appLocalizations.disabled
+            : appLocalizations.portValue(port)
+        : appLocalizations.enabled;"""),
+        ],
+    }
+    for name, edits in replacements.items():
+        path = Path(src_dir, "lib", name)
+        content = path.read_text(encoding="utf-8")
+        for old, new in edits:
+            content = apply_snippet_replacement(content, old, new, name)
+        path.write_text(content, encoding="utf-8")
+
 
 def patch_general_views(src_dir: str):
     # 1. port_form.dart
@@ -1175,8 +1174,6 @@ def patch_dashboard_intranet_ip(src_dir: str):
     with open(path, "r", encoding="utf-8", newline="") as f:
         content = f.read()
 
-    if "package:fl_clash/state.dart" not in content:
-        content = "import 'package:fl_clash/state.dart';\n" + content
     if "package:fl_clash/enum/enum.dart" not in content:
         content = "import 'package:fl_clash/enum/enum.dart';\n" + content
     if "package:prism_ui/shapes/shapes.dart" not in content:
@@ -1292,7 +1289,6 @@ def patch_dashboard_intranet_ip(src_dir: str):
     );"""
 
     new_body = """    final localIp = ref.watch(localIpProvider);
-    final colors = DashboardColors.of(context);
     final isAllowLanOverridden = ref.watch(
       patchClashConfigProvider.select(
         (state) => state.generalOverrideKeys.contains(GeneralOverrideKey.allowLan),
@@ -1304,80 +1300,25 @@ def patch_dashboard_intranet_ip(src_dir: str):
     final allowLanMode = !isAllowLanOverridden
         ? TriOption.keep
         : (allowLan ? TriOption.enable : TriOption.disable);
-    final port = ref.watch(
-      patchClashConfigProvider.select((state) => state.mixedPort),
-    );
-    final runningPort = port > 0 ? port : (globalState.runningMixedPort.value ?? 7890);
-    final actualRunning = globalState.runningAllowLan.value ?? (isAllowLanOverridden ? allowLan : false);
+    final listeners = ref.watch(listenerSettingsProvider);
+    // Before the first report, show the same default as profile composition.
+    final runningPort = ref.watch(activeHttpPortProvider) ??
+        (listeners.port == null ? 7890 : null);
+    final actualRunning = listeners.allowLan ?? (isAllowLanOverridden && allowLan);
     final figure = mobile
         ? (style: AppTextStyle.title1, top: 12.0)
         : density.isCompact
         ? (style: AppTextStyle.title2, top: 8.0)
         : (style: AppTextStyle.title2, top: 10.0);
-    final _LanRowMetrics row = density.isCompact
-        ? (
-            padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
-            titleStart: 12,
-            radius: 16,
-            icon: 32,
-          )
-        : (
-            padding: const EdgeInsets.fromLTRB(10, 10, 12, 10),
-            titleStart: 14,
-            radius: 20,
-            icon: 38,
-          );
     final style = DashboardText.figure(
       context,
       figure.style,
     ).copyWith(letterSpacing: 0);
     final address = localIp == null || localIp.isEmpty
         ? null
-        : actualRunning
+        : actualRunning && runningPort != null
         ? '$localIp:$runningPort'
         : localIp;
-
-    Future<void> showAllowLanMenu() async {
-      final selected = await dialogs.showCommonDialog<TriOption>(
-        child: AlertDialog(
-          title: appLocalizations.allowLan,
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 16),
-          child: Wrap(
-            children: [
-              ListItem(
-                title: const Text('开启'),
-                trailing: allowLanMode == TriOption.enable ? const GlyphIcon(AppGlyphs.check, size: 20) : null,
-                onTap: () => Navigator.of(context).pop(TriOption.enable),
-              ),
-              ListItem(
-                title: const Text('关闭'),
-                trailing: allowLanMode == TriOption.disable ? const GlyphIcon(AppGlyphs.check, size: 20) : null,
-                onTap: () => Navigator.of(context).pop(TriOption.disable),
-              ),
-              ListItem(
-                title: const Text('不修改'),
-                trailing: allowLanMode == TriOption.keep ? const GlyphIcon(AppGlyphs.check, size: 20) : null,
-                onTap: () => Navigator.of(context).pop(TriOption.keep),
-              ),
-            ],
-          ),
-        ),
-      );
-      if (selected == null) return;
-      ref.read(patchClashConfigProvider.notifier).update((state) {
-        final keys = Set<GeneralOverrideKey>.from(state.generalOverrideKeys);
-        if (selected == TriOption.keep) {
-          keys.remove(GeneralOverrideKey.allowLan);
-          return state.copyWith(generalOverrideKeys: keys);
-        } else {
-          keys.add(GeneralOverrideKey.allowLan);
-          return state.copyWith(
-            generalOverrideKeys: keys,
-            allowLan: selected == TriOption.enable,
-          );
-        }
-      });
-    }
 
     return DashboardCard(
       semanticLabel: appLocalizations.intranetIP,
@@ -1419,73 +1360,141 @@ def patch_dashboard_intranet_ip(src_dir: str):
             ),
           ),
           if (mobile) const SizedBox(height: 14) else const Spacer(),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final title = appLocalizations.allowLan;
-              final showIcon = constraints.maxWidth > 140;
-              final lanSubtitle = switch (allowLanMode) {
-                TriOption.keep => '不修改 (运行: ${actualRunning ? "开启" : "关闭"})',
-                TriOption.enable => '开启 (运行: ${actualRunning ? "开启 · $runningPort" : "未启动"})',
-                TriOption.disable => '关闭 (运行: ${actualRunning ? "开启" : "关闭"})',
-              };
-              return DashboardBlock(
-                radius: row.radius,
-                padding: showIcon
-                    ? row.padding
-                    : row.padding.copyWith(left: row.titleStart),
-                onTap: showAllowLanMenu,
-                semanticLabel: title,
-                child: Row(
+          _lanRow(context, ref, allowLanMode, actualRunning, runningPort),
+        ],
+      ),
+    );
+  }
+
+  Widget _lanRow(
+    BuildContext context,
+    WidgetRef ref,
+    TriOption allowLanMode,
+    bool actualRunning,
+    int? runningPort,
+  ) {
+    final density = DashboardDensityScope.of(context);
+    final colors = DashboardColors.of(context);
+    final colorScheme = context.colorScheme;
+    final _LanRowMetrics row = density.isCompact
+        ? (
+            padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
+            titleStart: 12,
+            radius: 16,
+            icon: 32,
+          )
+        : (
+            padding: const EdgeInsets.fromLTRB(10, 10, 12, 10),
+            titleStart: 14,
+            radius: 20,
+            icon: 38,
+          );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final title = context.appLocalizations.allowLan;
+        final showIcon = constraints.maxWidth > 140;
+        final lanSubtitle = switch (allowLanMode) {
+          TriOption.keep => '不修改 (运行: ${actualRunning ? "开启" : "关闭"})',
+          TriOption.enable => '开启 (运行: ${actualRunning && runningPort != null ? "开启 · $runningPort" : "未启动"})',
+          TriOption.disable => '关闭 (运行: ${actualRunning ? "开启" : "关闭"})',
+        };
+        return DashboardBlock(
+          radius: row.radius,
+          padding: showIcon
+              ? row.padding
+              : row.padding.copyWith(left: row.titleStart),
+          onTap: () => _showAllowLanMenu(context, ref, allowLanMode),
+          semanticLabel: title,
+          child: Row(
+            children: [
+              if (showIcon)
+                ShapeBadge(
+                  shape: MaterialShapes.cookie6Sided,
+                  color: actualRunning
+                      ? colorScheme.primary
+                      : colors.tone2,
+                  size: row.icon,
+                  child: GlyphIcon(
+                    AppGlyphs.wifi,
+                    size: row.icon * 0.5,
+                    color: actualRunning
+                        ? colorScheme.onPrimary
+                        : colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              if (showIcon) const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (showIcon)
-                      ShapeBadge(
-                        shape: MaterialShapes.cookie6Sided,
-                        color: actualRunning
-                            ? colorScheme.primary
-                            : colors.tone2,
-                        size: row.icon,
-                        child: GlyphIcon(
-                          AppGlyphs.wifi,
-                          size: row.icon * 0.5,
-                          color: actualRunning
-                              ? colorScheme.onPrimary
-                              : colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    if (showIcon) const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: DashboardText.rowTitle(context),
-                          ),
-                          Text(
-                            lanSubtitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: DashboardText.label(context),
-                          ),
-                        ],
-                      ),
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: DashboardText.rowTitle(context),
                     ),
-                    GlyphIcon(
-                      AppGlyphs.chevronDown,
-                      size: 18,
-                      color: colorScheme.onSurfaceVariant,
+                    Text(
+                      lanSubtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: DashboardText.label(context),
                     ),
                   ],
                 ),
-              );
-            },
+              ),
+              GlyphIcon(
+                AppGlyphs.chevronDown,
+                size: 18,
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ],
           ),
-        ],
+        );
+      },
+    );
+  }
+
+  Future<void> _showAllowLanMenu(BuildContext context, WidgetRef ref, TriOption allowLanMode) async {
+    final selected = await dialogs.showCommonDialog<TriOption>(
+      child: AlertDialog(
+        title: context.appLocalizations.allowLan,
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 16),
+        child: Wrap(
+          children: [
+            ListItem(
+              title: const Text('开启'),
+              trailing: allowLanMode == TriOption.enable ? const GlyphIcon(AppGlyphs.check, size: 20) : null,
+              onTap: () => Navigator.of(context).pop(TriOption.enable),
+            ),
+            ListItem(
+              title: const Text('关闭'),
+              trailing: allowLanMode == TriOption.disable ? const GlyphIcon(AppGlyphs.check, size: 20) : null,
+              onTap: () => Navigator.of(context).pop(TriOption.disable),
+            ),
+            ListItem(
+              title: const Text('不修改'),
+              trailing: allowLanMode == TriOption.keep ? const GlyphIcon(AppGlyphs.check, size: 20) : null,
+              onTap: () => Navigator.of(context).pop(TriOption.keep),
+            ),
+          ],
+        ),
       ),
-    );"""
+    );
+    if (selected == null || !context.mounted) return;
+    ref.read(patchClashConfigProvider.notifier).update((state) {
+      final keys = Set<GeneralOverrideKey>.from(state.generalOverrideKeys);
+      if (selected == TriOption.keep) {
+        keys.remove(GeneralOverrideKey.allowLan);
+        return state.copyWith(generalOverrideKeys: keys);
+      } else {
+        keys.add(GeneralOverrideKey.allowLan);
+        return state.copyWith(
+          generalOverrideKeys: keys,
+          allowLan: selected == TriOption.enable,
+        );
+      }
+    });"""
     content = apply_snippet_replacement(content, old_body, new_body, "Dashboard IntranetIpCard with WebUI & Dropdown allowLan")
 
     with open(path, "w", encoding="utf-8", newline="") as f:
@@ -1518,28 +1527,9 @@ def patch_resources_view(src_dir: str):
         )
 
         # Add "覆写资源链接" switch and "Smart" section
-        toggle = """                ListItem.toggle(
-                  title: const Text('覆写资源链接'),
-                  subtitle: const Text('开启后方可在此处自定义配置资源链接；关闭时优先使用配置文件中的链接'),
-                  value: ref.watch(
-                    patchClashConfigProvider.select(
-                      (state) => state.generalOverrideKeys.contains(GeneralOverrideKey.geoXUrl),
-                    ),
-                  ),
-                  onChanged: (value) {
-                    ref.read(patchClashConfigProvider.notifier).update((state) {
-                      final keys = Set<GeneralOverrideKey>.from(state.generalOverrideKeys);
-                      if (value) {
-                        keys.add(GeneralOverrideKey.geoXUrl);
-                      } else {
-                        keys.remove(GeneralOverrideKey.geoXUrl);
-                      }
-                      return state.copyWith(generalOverrideKeys: keys);
-                    });
-                  },
-                ),
-"""
-        content = content.replace("                        if (autoUpdate)", toggle + "                        if (autoUpdate)")
+        anchor = "                      if (autoUpdate)"
+        content = apply_snippet_replacement(content, anchor,
+            "                      _resourceOverrideSwitch(ref),\n" + anchor, "Resource URL override switch")
         anchor = "                  generateSliverSection(\n                    title: appLocalizations.iconSets,"
         content = apply_snippet_replacement(
             content, anchor,
@@ -1634,7 +1624,7 @@ def patch_resources_view(src_dir: str):
       if (custom != null && custom.isNotEmpty) return custom;
       return defaultGeoXUrl[type] ?? '';
     } else {
-      final profileUrl = globalState.profileGeoXUrl.value?[type.name];
+      final profileUrl = globalState.profileGeoXUrl?[type.name];
       if (profileUrl != null && profileUrl.isNotEmpty) return profileUrl;
       return defaultGeoXUrl[type] ?? '';
     }
@@ -1647,48 +1637,7 @@ def patch_resources_view(src_dir: str):
       ),
     );
     if (!isOverridden) {
-      await dialogs.showCommonDialog<void>(
-        child: AlertDialog(
-          title: type.name,
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SelectableText(
-                effectiveUrl,
-                style: const TextStyle(fontSize: 13, fontFamily: 'monospace'),
-              ),
-              const SizedBox(height: 16),
-              Text(
-                '提示：「覆写资源链接」未开启，当前为只读展示。如需自定义修改链接，请先在上方开启「覆写资源链接」开关。',
-                style: TextStyle(fontSize: 12, color: context.colorScheme.onSurfaceVariant),
-              ),
-              const SizedBox(height: 16),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  TextButton(
-                    onPressed: () async {
-                      await Clipboard.setData(ClipboardData(text: effectiveUrl));
-                      if (context.mounted) {
-                        Navigator.of(context).pop();
-                        dialogs.showBanner('已复制链接到剪贴板');
-                      }
-                    },
-                    child: const Text('复制链接'),
-                  ),
-                  const SizedBox(width: 8),
-                  TextButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    child: const Text('关闭'),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      );
+      await _showResourceUrl(context, type.name, effectiveUrl);
       return;
     }
 
@@ -1732,7 +1681,74 @@ def patch_resources_view(src_dir: str):
         content = apply_snippet_replacement(content, old_geo_item, new_geo_item, "Adaptive _GeoResourceItem with read-only/edit dialogs")
 
         # Add helper function _smartModelFileInfo and class _SmartModelResourceItem
-        smart_item_code = """
+        smart_item_code = """part of 'resources.dart';
+
+Widget _resourceOverrideSwitch(WidgetRef ref) => ListItem.checkbox(
+  title: const Text('覆写资源链接'),
+  subtitle: const Text('开启后方可在此处自定义配置资源链接；关闭时优先使用配置文件中的链接'),
+  value: ref.watch(
+    patchClashConfigProvider.select(
+      (state) => state.generalOverrideKeys.contains(GeneralOverrideKey.geoXUrl),
+    ),
+  ),
+  onChanged: (value) {
+    ref.read(patchClashConfigProvider.notifier).update((state) {
+      final keys = Set<GeneralOverrideKey>.from(state.generalOverrideKeys);
+      if (value == true) {
+        keys.add(GeneralOverrideKey.geoXUrl);
+      } else {
+        keys.remove(GeneralOverrideKey.geoXUrl);
+      }
+      return state.copyWith(generalOverrideKeys: keys);
+    });
+  },
+);
+
+Future<void> _showResourceUrl(BuildContext context, String title, String effectiveUrl) async {
+  await dialogs.showCommonDialog<void>(
+    child: AlertDialog(
+      title: title,
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SelectableText(
+            effectiveUrl,
+            style: AppTextStyle.footnote.of(context).copyWith(fontFamily: 'monospace'),
+          ),
+          const SizedBox(height: 16),
+          Text(
+            '提示：「覆写资源链接」未开启，当前为只读展示。如需自定义修改链接，请先在上方开启「覆写资源链接」开关。',
+            style: AppTextStyle.caption1.of(context).copyWith(color: context.colorScheme.onSurfaceVariant),
+          ),
+          const SizedBox(height: 16),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(
+                onPressed: () async {
+                  await Clipboard.setData(ClipboardData(text: effectiveUrl));
+                  if (context.mounted) {
+                    Navigator.of(context).pop();
+                    dialogs.showBanner('已复制链接到剪贴板');
+                  }
+                },
+                child: const Text('复制链接'),
+              ),
+              const SizedBox(width: 8),
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('关闭'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
 Future<FileInfo?> _smartModelFileInfo() async {
   final homePath = await appPath.homeDirPath;
   return File(join(homePath, 'Model.bin')).getFileInfo();
@@ -1754,7 +1770,7 @@ class _SmartModelResourceItem extends ConsumerWidget {
       if (custom.isNotEmpty) return custom;
       return defaultSmartModelUrl;
     } else {
-      final profileUrl = globalState.profileLgbmUrl.value;
+      final profileUrl = globalState.profileLgbmUrl;
       if (profileUrl != null && profileUrl.isNotEmpty) return profileUrl;
       return defaultSmartModelUrl;
     }
@@ -1767,48 +1783,7 @@ class _SmartModelResourceItem extends ConsumerWidget {
       ),
     );
     if (!isOverridden) {
-      await dialogs.showCommonDialog<void>(
-        child: AlertDialog(
-          title: 'MODEL (LightGBM)',
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SelectableText(
-                effectiveUrl,
-                style: const TextStyle(fontSize: 13, fontFamily: 'monospace'),
-              ),
-              const SizedBox(height: 16),
-              Text(
-                '提示：「覆写资源链接」未开启，当前为只读展示。如需自定义修改链接，请先在上方开启「覆写资源链接」开关。',
-                style: TextStyle(fontSize: 12, color: context.colorScheme.onSurfaceVariant),
-              ),
-              const SizedBox(height: 16),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  TextButton(
-                    onPressed: () async {
-                      await Clipboard.setData(ClipboardData(text: effectiveUrl));
-                      if (context.mounted) {
-                        Navigator.of(context).pop();
-                        dialogs.showBanner('已复制链接到剪贴板');
-                      }
-                    },
-                    child: const Text('复制链接'),
-                  ),
-                  const SizedBox(width: 8),
-                  TextButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    child: const Text('关闭'),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      );
+      await _showResourceUrl(context, 'MODEL (LightGBM)', effectiveUrl);
       return;
     }
 
@@ -1853,7 +1828,9 @@ class _SmartModelResourceItem extends ConsumerWidget {
   }
 }
 """
-        content += smart_item_code
+        content = apply_snippet_replacement(content, "typedef _RemoteResources = (",
+            "part 'smart_resources.dart';\n\ntypedef _RemoteResources = (", "Smart resource widgets")
+        Path(res_path).with_name("smart_resources.dart").write_text(smart_item_code, encoding="utf-8")
 
         with open(res_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
@@ -1867,17 +1844,41 @@ class _SmartModelResourceItem extends ConsumerWidget {
         action = Path(src_dir, "lib/providers/action.dart")
         if "import 'dart:typed_data';" not in action.read_text(encoding="utf-8"):
             action.write_text("import 'dart:typed_data';\n" + action.read_text(encoding="utf-8"), encoding="utf-8")
-        smart_download_fn = """  Future<void> updateSmartModel() async {
+        smart_download_fn = """  final _modelScheduler = SerialTaskScheduler();
+  ({String url, Future<void> done})? _modelUpdate;
+
+  Future<void> updateSmartModel() async {
     final updatingKeys = ref.read(updatingKeysProvider.notifier);
     final op = updatingKeys.start('smart_model');
     try {
-      final overrideGeo = ref.read(patchClashConfigProvider).generalOverrideKeys.contains(GeneralOverrideKey.geoXUrl);
+      final overrideGeo = ref.read(patchClashConfigProvider)
+          .generalOverrideKeys.contains(GeneralOverrideKey.geoXUrl);
+      final profileUrl = globalState.profileLgbmUrl;
       final customUrl = await preferences.getSmartModelUrl();
-      final profileUrl = globalState.profileLgbmUrl.value;
-      final url = overrideGeo
-          ? (customUrl.isNotEmpty ? customUrl : defaultSmartModelUrl)
-          : (profileUrl != null && profileUrl.isNotEmpty ? profileUrl : defaultSmartModelUrl);
+      final source = overrideGeo ? customUrl : profileUrl;
+      final url = source == null || source.isEmpty ? defaultSmartModelUrl : source;
 
+      // One writer owns Model.bin.download. Queue a changed URL behind the
+      // current install, sharing its result only for the same URL.
+      final previous = _modelUpdate;
+      if (previous != null && previous.url == url) {
+        await previous.done;
+        return;
+      }
+      final done = _modelScheduler.run(() => _downloadSmartModel(url));
+      _modelUpdate = (url: url, done: done);
+      try {
+        await done;
+      } finally {
+        if (identical(_modelUpdate?.done, done)) _modelUpdate = null;
+      }
+    } finally {
+      updatingKeys.stop('smart_model', op);
+    }
+  }
+
+  Future<void> _downloadSmartModel(String url) async {
+    try {
       final homePath = await appPath.homeDirPath;
       final targetFile = File(join(homePath, 'Model.bin'));
       final tmpFile = File(join(homePath, 'Model.bin.download'));
@@ -1913,8 +1914,6 @@ class _SmartModelResourceItem extends ConsumerWidget {
     } catch (e) {
       dialogs.showBanner('MODEL 更新失败: $e', level: BannerLevel.error);
       rethrow;
-    } finally {
-      updatingKeys.stop('smart_model', op);
     }
   }
 
