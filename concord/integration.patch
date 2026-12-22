@@ -993,6 +993,114 @@ index ff7716af..f2ad6752 100644
 +        assert!(!hop.allows_probe_redirect(&hop.follow(target).unwrap()));
 +    }
 +}
+diff --git a/crates/engine/src/resources/geo.rs b/crates/engine/src/resources/geo.rs
+index ecd0c045..4a906bf3 100644
+--- a/crates/engine/src/resources/geo.rs
++++ b/crates/engine/src/resources/geo.rs
+@@ -118,6 +118,15 @@ fn geo_request(url: &str) -> FetchRequest {
+     }
+ }
+ 
++/// The mirror the client's default links go through.
++const MIRROR: &str = "https://v6.gh-proxy.org/";
++
++/// The GitHub link behind a default one, for when the mirror does not serve it.
++fn behind_mirror(url: &str) -> Option<&str> {
++    url.strip_prefix(MIRROR)
++        .filter(|origin| origin.starts_with("https://github.com/"))
++}
++
+ /// Geo data outlives configs, and one resource updates at a time.
+ pub(crate) struct GeoUpdater {
+     pub store: Arc<GeoStore>,
+@@ -298,10 +307,15 @@ impl GeoUpdater {
+         fetcher: &dyn Fetcher,
+     ) -> Result<(Arc<HomeDir>, Spilled), GeoUpdateError> {
+         let home = self.home()?;
+-        let request = geo_request(urls.url(file));
+-        let spilled = download_spilled_ok(fetcher, request, &home, home.root())
+-            .await
+-            .map_err(|source| GeoUpdateError::Download { what, source })?;
++        let url = urls.url(file);
++        let mut result = download_spilled_ok(fetcher, geo_request(url), &home, home.root()).await;
++        if let Err(err) = &result
++            && let Some(origin) = behind_mirror(url)
++        {
++            tracing::warn!("[GEO] {what} from the mirror: {err}, trying GitHub");
++            result = download_spilled_ok(fetcher, geo_request(origin), &home, home.root()).await;
++        }
++        let spilled = result.map_err(|source| GeoUpdateError::Download { what, source })?;
+         Ok((home, spilled))
+     }
+ 
+@@ -980,6 +994,67 @@ mod tests {
+         }
+     }
+ 
++    /// A mirror that is down, in front of a GitHub that is not.
++    struct Mirrored {
++        origin: Body,
++        asked: Mutex<Vec<String>>,
++    }
++
++    #[async_trait::async_trait]
++    impl Fetcher for Mirrored {
++        async fn get_into(
++            &self,
++            request: FetchRequest,
++            sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
++        ) -> Result<FetchHead, FetchError> {
++            lock(&self.asked).push(request.url.clone());
++            if request.url.starts_with("https://github.com/") {
++                return self.origin.get_into(request, sink).await;
++            }
++            Ok(FetchHead {
++                status: 502,
++                headers: Vec::new(),
++            })
++        }
++    }
++
++    #[tokio::test]
++    async fn only_the_default_mirror_falls_back_to_the_link_behind_it() {
++        let dir = tempfile::tempdir().unwrap();
++        let sink: Arc<dyn EventSink> = Arc::new(NullSink);
++        let geo = GeoUpdater::new(
++            Arc::new(GeoStore::new(dir.path())),
++            sink.clone(),
++            Arc::new(RouteCounters::new(sink)),
++            tokio_util::task::TaskTracker::new(),
++        );
++        geo.set_home(Arc::new(HomeDir::new(dir.path())));
++        let origin = "https://github.com/a/b/geosite.dat";
++        for (mirror, falls_back) in [
++            ("https://v6.gh-proxy.org/", true),
++            ("https://mirror.example/", false),
++        ] {
++            let url = format!("{mirror}{origin}");
++            let fetcher = Mirrored {
++                origin: Body(site("CN", "a.cn")),
++                asked: Mutex::default(),
++            };
++            let urls = GeoUrls {
++                geosite: url.clone(),
++                ..GeoUrls::default()
++            };
++            let got = geo
++                .download_geo(GeoFile::GeoSite, &urls, String::new(), &fetcher)
++                .await;
++            assert_eq!(got.is_ok(), falls_back);
++            let mut expected = vec![url];
++            expected.extend(falls_back.then(|| origin.to_owned()));
++            assert_eq!(*lock(&fetcher.asked), expected);
++        }
++        assert_eq!(behind_mirror("https://v6.gh-proxy.org/https://x.test/"), None);
++        assert_eq!(behind_mirror(origin), None);
++    }
++
+     #[tokio::test]
+     async fn a_refetch_of_a_missing_file_keeps_what_an_update_installed_meanwhile() {
+         let dir = tempfile::tempdir().unwrap();
 diff --git a/crates/engine/tests/e2e/smart.rs b/crates/engine/tests/e2e/smart.rs
 index 2e15c512..4c9ae963 100644
 --- a/crates/engine/tests/e2e/smart.rs
@@ -1762,7 +1870,7 @@ index 9665f6c6..5f90e83c 100644
          let mut table: HashMap<Arc<str>, Entry> = HashMap::new();
          let mut node_order: Vec<Arc<str>> = Vec::new();
 diff --git a/crates/group/src/outbounds/smart.rs b/crates/group/src/outbounds/smart.rs
-index af3a415a..ea479414 100644
+index af3a415a..097e4bd5 100644
 --- a/crates/group/src/outbounds/smart.rs
 +++ b/crates/group/src/outbounds/smart.rs
 @@ -2,7 +2,7 @@ use std::io;
@@ -1784,7 +1892,7 @@ index af3a415a..ea479414 100644
  fn pinned(group: &Group, members: &Members) -> bool {
      group
          .shared()
-@@ -55,7 +54,208 @@ fn pinned(group: &Group, members: &Members) -> bool {
+@@ -55,7 +54,221 @@ fn pinned(group: &Group, members: &Members) -> bool {
          .is_some_and(|pin| members.find(&pin).is_some())
  }
  
@@ -1947,6 +2055,19 @@ index af3a415a..ea479414 100644
 +        true
 +    }
 +
++    /// Whether a Smart group on `chain` has given up on the member it goes through there: its
++    /// health check failed, or its connections did.
++    pub fn smart_exit_down(&self, chain: &[Arc<str>]) -> bool {
++        let now = Stamp::now();
++        self.smart_on(chain).any(|on| {
++            on.group
++                .members()
++                .find(on.member)
++                .is_some_and(|node| !node.health().alive_for(on.group.url()))
++                || on.owner.state().ejected(now, on.member)
++        })
++    }
++
 +    /// Whether every path through `node` leaves by a proxy, so that asking a site through it
 +    /// never shows the site to the local network.
 +    pub(crate) fn always_proxied(&self, node: &Node) -> bool {
@@ -1993,7 +2114,7 @@ index af3a415a..ea479414 100644
      /// Smart groups on `chain`, innermost first.
      fn smart_on<'a>(&'a self, chain: &'a [Arc<str>]) -> impl Iterator<Item = OnChain<'a>> {
          chain
-@@ -87,6 +287,28 @@ impl Outbounds {
+@@ -87,6 +300,28 @@ impl Outbounds {
          self.smart_on(chain).next().is_some()
      }
  
@@ -2022,7 +2143,7 @@ index af3a415a..ea479414 100644
      pub fn network_epoch(&self) -> u64 {
          self.shared.network.current()
      }
-@@ -185,7 +407,10 @@ impl Outbounds {
+@@ -185,7 +420,10 @@ impl Outbounds {
  
      pub fn network_changed(&self) {
          let now = Stamp::now();
@@ -2034,7 +2155,7 @@ index af3a415a..ea479414 100644
              self.groups
                  .iter()
                  .filter_map(|group| Some((group, group.smart()?.state().reset_network(now))))
-@@ -197,9 +422,15 @@ impl Outbounds {
+@@ -197,9 +435,15 @@ impl Outbounds {
      }
  
      pub fn smart_retryable(err: &io::Error) -> bool {
@@ -2051,7 +2172,7 @@ index af3a415a..ea479414 100644
          )
      }
  
-@@ -235,6 +466,58 @@ impl Outbounds {
+@@ -235,6 +479,58 @@ impl Outbounds {
          self.smart_on(chain).next().map(|on| on.member.clone())
      }
  
@@ -2110,7 +2231,7 @@ index af3a415a..ea479414 100644
      pub fn smart_retry(
          &self,
          chain: &[Arc<str>],
-@@ -242,17 +525,50 @@ impl Outbounds {
+@@ -242,17 +538,50 @@ impl Outbounds {
          host: Option<&str>,
          tried: &[Arc<str>],
      ) -> Option<(Resolved, Arc<str>)> {
@@ -2171,7 +2292,7 @@ index af3a415a..ea479414 100644
      }
  
      fn has_route(
-@@ -265,7 +581,7 @@ impl Outbounds {
+@@ -265,7 +594,7 @@ impl Outbounds {
          order.iter().any(|&index| {
              members.nodes().get(index).is_some_and(|node| {
                  matches!(
@@ -2180,7 +2301,7 @@ index af3a415a..ea479414 100644
                      Resolved::Route { .. }
                  )
              })
-@@ -277,7 +593,7 @@ impl Outbounds {
+@@ -277,7 +606,7 @@ impl Outbounds {
          &self,
          on: &OnChain<'_>,
          members: &Members,
@@ -2189,7 +2310,7 @@ index af3a415a..ea479414 100644
          meta: &FlowMeta,
          host: Option<&str>,
          touch: Touch,
-@@ -293,7 +609,7 @@ impl Outbounds {
+@@ -293,7 +622,7 @@ impl Outbounds {
                  provider_chain: walked_providers,
                  exit_group,
                  udp,
@@ -2198,7 +2319,7 @@ index af3a415a..ea479414 100644
              else {
                  continue;
              };
-@@ -303,9 +619,16 @@ impl Outbounds {
+@@ -303,9 +632,16 @@ impl Outbounds {
                  .find(|group| group.is_load_balance())
                  .map(|group| group.name().clone())
                  .or(exit_group);
@@ -2261,7 +2382,7 @@ index ee54c260..8ee0859d 100644
      }
  }
 diff --git a/crates/group/src/smart/mod.rs b/crates/group/src/smart/mod.rs
-index 17662dcb..9b44d5e1 100644
+index 17662dcb..ae84685a 100644
 --- a/crates/group/src/smart/mod.rs
 +++ b/crates/group/src/smart/mod.rs
 @@ -4,25 +4,42 @@
@@ -2388,7 +2509,19 @@ index 17662dcb..9b44d5e1 100644
      #[cfg(test)]
      pub fn default_index(&self, now: Stamp, candidates: &CandidateView<'_>) -> usize {
          let book = lock(&self.book);
-@@ -455,6 +539,27 @@ impl SmartState {
+@@ -419,6 +503,11 @@ impl SmartState {
+         Some(Duration::try_from_secs_f64(rto / 1000.0).map_or(RTO_FLOOR, |rto| rto.max(RTO_FLOOR)))
+     }
+ 
++    pub fn ejected(&self, now: Stamp, node: &str) -> bool {
++        let book = lock(&self.book);
++        book.nodes.get(node).is_some_and(|state| state.ejected(now))
++    }
++
+     /// Snapshot the live alternatives through the first certain route. Walking a group
+     /// can take another book lock, so the caller walks this prefix after unlocking.
+     pub fn live_untried<'a>(
+@@ -455,6 +544,27 @@ impl SmartState {
          exclude: &[Arc<str>],
      ) -> Vec<usize> {
          let book = lock(&self.book);
@@ -2416,7 +2549,7 @@ index 17662dcb..9b44d5e1 100644
          let rows = select::rows(&book.nodes, now, candidates, self.settings.half_life);
          let open = |row: &Row<'_>| !exclude.contains(row.name);
          let tolerance = f64::from(self.settings.tolerance_ms);
-@@ -528,6 +633,16 @@ impl SmartState {
+@@ -528,6 +638,16 @@ impl SmartState {
      }
  }
  
@@ -4619,13 +4752,15 @@ index 16e4488a..b2e456c4 100644
          registration,
 diff --git a/crates/tunnel/src/udp/affinity.rs b/crates/tunnel/src/udp/affinity.rs
 new file mode 100644
-index 00000000..afa99dd3
+index 00000000..9ecd5894
 --- /dev/null
 +++ b/crates/tunnel/src/udp/affinity.rs
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,228 @@
 +//! One client socket keeps one exit per Smart group. The group ranks members per destination, but
 +//! peers that see a socket behind two addresses break STUN, calls and games. mihomo routes each
 +//! source once in its NAT table, so Smart never splits a socket there.
++
++use std::sync::atomic::AtomicU64;
 +
 +use concord_common::ConnRecord;
 +use concord_group::Outbounds;
@@ -4635,6 +4770,8 @@ index 00000000..afa99dd3
 +
 +/// How long a socket holds to an exit that has not answered yet.
 +const UNPROVEN: Duration = ASSOCIATE_TIMEOUT;
++/// Sessions of one socket watched for replies. A socket with more peers keeps its exit.
++const WATCHED: usize = 32;
 +
 +#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 +pub(super) struct AffinityKey {
@@ -4649,6 +4786,11 @@ index 00000000..afa99dd3
 +    epoch: u64,
 +    since: Instant,
 +    record: Option<Weak<ConnRecord>>,
++    /// The socket's later sessions through this exit. `None` once there are too many to watch.
++    others: Option<Vec<Weak<ConnRecord>>>,
++    /// Bytes sent and received by all of them, and since when the client sends without a reply.
++    traffic: (u64, u64),
++    unanswered: Option<Instant>,
 +    leaf: Weak<dyn Outbound>,
 +    direct: bool,
 +    chain: Box<[Arc<str>]>,
@@ -4663,6 +4805,9 @@ index 00000000..afa99dd3
 +            epoch,
 +            since: Instant::now(),
 +            record: None,
++            others: Some(Vec::new()),
++            traffic: (0, 0),
++            unanswered: None,
 +            leaf: Arc::downgrade(&decision.leaf),
 +            direct: decision.direct,
 +            chain: decision.chain.clone(),
@@ -4686,6 +4831,58 @@ index 00000000..afa99dd3
 +        }
 +        self.open()
 +            .is_some_and(|record| pending || record.download.load(Ordering::Relaxed) > 0)
++    }
++
++    #[cfg(test)]
++    pub(super) fn hold(&mut self, record: &Arc<ConnRecord>, others: &[&Arc<ConnRecord>]) {
++        self.record = Some(Arc::downgrade(record));
++        for other in others {
++            self.joined(Arc::downgrade(other));
++        }
++    }
++
++    fn joined(&mut self, record: Weak<ConnRecord>) {
++        self.others = self.others.take().filter(|others| others.len() < WATCHED);
++        if let Some(others) = &mut self.others {
++            others.push(record);
++        }
++    }
++
++    /// Called by the scanner. A socket that is only idle says nothing about its exit, and a
++    /// reply from any of its peers speaks for it.
++    pub(super) fn observe(&mut self) {
++        let (mut up, mut down) = (0, 0);
++        let mut count = |record: &ConnRecord| {
++            let load = |bytes: &AtomicU64| bytes.load(Ordering::Relaxed);
++            up += load(&record.upload);
++            down += load(&record.download);
++        };
++        if let Some(record) = self.open() {
++            count(&record);
++        }
++        if let Some(others) = &mut self.others {
++            others.retain(|other| {
++                let open = other.upgrade().filter(|record| !record.is_closed());
++                open.inspect(|record| count(record)).is_some()
++            });
++        }
++        let (sent, heard) = std::mem::replace(&mut self.traffic, (up, down));
++        if down != heard {
++            self.unanswered = None;
++        } else if up > sent && self.unanswered.is_none() {
++            self.unanswered = Some(Instant::now());
++        }
++    }
++
++    /// The exit answered before, but its group gave up on it and this client gets no reply
++    /// either. Either alone can be a passing fault, and a socket must not change its exit for one.
++    fn lost(&self, outbounds: &Outbounds, next: &Decision) -> bool {
++        self.others.is_some()
++            && self
++                .unanswered
++                .is_some_and(|since| since.elapsed() >= UNPROVEN)
++            && outbounds.smart_exit_down(&self.chain)
++            && !outbounds.smart_exit_down(&next.chain)
 +    }
 +
 +    fn leaf_for(&self, outbounds: &Arc<Outbounds>, epoch: u64) -> Option<Arc<dyn Outbound>> {
@@ -4740,6 +4937,7 @@ index 00000000..afa99dd3
 +                let held = entry.get();
 +                if let Some(leaf) = held.leaf_for(outbounds, epoch)
 +                    && outbounds.smart_exit_current(&held.chain, &leaf, meta)
++                    && !held.lost(outbounds, decision)
 +                {
 +                    held.apply(leaf, decision);
 +                } else {
@@ -4774,6 +4972,10 @@ index 00000000..afa99dd3
 +                let held = entry.get();
 +                if held.open().is_none() || held.leaf_for(outbounds, epoch).is_none() {
 +                    entry.insert(own);
++                } else if held.chain == own.chain
++                    && let Some(record) = own.record
++                {
++                    entry.get_mut().joined(record);
 +                }
 +            }
 +            Entry::Vacant(entry) => {
@@ -5008,14 +5210,17 @@ index cb20230c..4a221821 100644
      let now = inner.nat.now();
      Some(Arc::new(Session {
 diff --git a/crates/tunnel/src/udp/sweep.rs b/crates/tunnel/src/udp/sweep.rs
-index e1978d81..fe97bba6 100644
+index e1978d81..f01c55eb 100644
 --- a/crates/tunnel/src/udp/sweep.rs
 +++ b/crates/tunnel/src/udp/sweep.rs
-@@ -39,9 +39,11 @@ pub(super) async fn scan(inner: Arc<Inner>) {
+@@ -39,9 +39,14 @@ pub(super) async fn scan(inner: Arc<Inner>) {
              .collect();
          finish_expired(expired_flows, expired_sessions);
          nat.forget_departed();
-+        nat.affinity.retain(|_, kept| kept.holds());
++        nat.affinity.retain(|_, kept| {
++            kept.observe();
++            kept.holds()
++        });
  
          let empty = || nat.flows.is_empty() && nat.slots.is_empty();
          if empty() {
@@ -5024,10 +5229,10 @@ index e1978d81..fe97bba6 100644
              if empty() || nat.scanning.swap(true, Ordering::AcqRel) {
                  return;
 diff --git a/crates/tunnel/src/udp/tests/lifecycle.rs b/crates/tunnel/src/udp/tests/lifecycle.rs
-index 577aabd5..6fffbb39 100644
+index 577aabd5..83dcef1f 100644
 --- a/crates/tunnel/src/udp/tests/lifecycle.rs
 +++ b/crates/tunnel/src/udp/tests/lifecycle.rs
-@@ -4295,3 +4295,67 @@ async fn a_refusal_from_the_udp_target_is_not_the_members_failure() {
+@@ -4295,3 +4295,186 @@ async fn a_refusal_from_the_udp_target_is_not_the_members_failure() {
          ["DIRECT"; 5]
      );
  }
@@ -5094,6 +5299,125 @@ index 577aabd5..6fffbb39 100644
 +    out.network_changed();
 +    inner.nat.keep_exit(out, &id, &mut alternative, &next.meta);
 +    assert_eq!(alternative.chain, manual);
++}
++
++#[tokio::test(start_paused = true)]
++async fn a_smart_socket_leaves_an_exit_only_once_it_is_down_and_silent() {
++    let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
++    let tunnel =
++        Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
++    let inner = tunnel.inner();
++    let runtime = test_runtime_with_profile(
++        &tunnel,
++        inner,
++        GateOutbound::direct(false),
++        Dispatcher::new(DispatcherConfig::default()),
++        profile_of(
++            "proxy-groups:
++  - {name: one, type: select, proxies: [DIRECT]}
++  - {name: two, type: select, proxies: [DIRECT]}
++  - {name: s, type: smart, proxies: [one, two], url: 'http://probe.test/'}
++rules: ['MATCH,s']",
++        ),
++    );
++    tunnel.set_live(Default::default());
++    let out = &runtime.outbounds;
++    let mut decisions = Vec::new();
++    for name in ["one", "two"] {
++        out.select("s", name).await.unwrap();
++        let mut state = udp_state(Address::new("192.0.2.1", 443));
++        let decision = crate::tcp::route_traced(&runtime, &mut state, &runtime.live()).await;
++        decisions.push(decision.unwrap());
++    }
++    out.select("s", "").await.unwrap();
++    let [one, two] = &decisions[..] else {
++        unreachable!()
++    };
++    assert_ne!(one.chain, two.chain);
++    let state = udp_state(Address::new("192.0.2.2", 443));
++    let id = FlowId {
++        src: source(),
++        conn: 0,
++        dst: state.meta.dst.clone(),
++    };
++    let record = |down: u64| {
++        let remote: BoxStream = Box::new(tokio::io::duplex(1).0);
++        let made = crate::tcp::record_of(&state, one, &remote);
++        made.download.store(down, Ordering::Relaxed);
++        made
++    };
++    // The exit a new flow of the socket gets that ranking would send through `two`.
++    let next = || {
++        let mut decision = two.clone();
++        inner.nat.keep_exit(out, &id, &mut decision, &state.meta);
++        decision.chain
++    };
++    let observe = || {
++        for mut held in inner.nat.affinity.iter_mut() {
++            held.observe();
++        }
++    };
++    let wait = tokio::time::advance;
++    let down = |decision: &Decision| {
++        for _ in 0..8 {
++            out.smart_dial_failed(
++                out.network_epoch(),
++                &decision.chain,
++                None,
++                &io::Error::from(io::ErrorKind::ConnectionRefused),
++                Duration::from_millis(1),
++                true,
++            );
++        }
++    };
++    let first = record(100);
++    let second = record(100);
++    let hold = || {
++        inner.nat.affinity.clear();
++        let mut own = one.clone();
++        inner.nat.keep_exit(out, &id, &mut own, &state.meta);
++        for mut held in inner.nat.affinity.iter_mut() {
++            held.hold(&first, &[&second]);
++        }
++        observe();
++    };
++    let send = |record: &concord_common::ConnRecord| {
++        record.upload.fetch_add(10, Ordering::Relaxed);
++        observe();
++    };
++
++    // Silence alone, as from a peer that left.
++    hold();
++    send(&first);
++    wait(Duration::from_secs(30)).await;
++    assert_eq!(next(), one.chain);
++
++    // Down by its group's account, yet idle, then still answering through another session.
++    down(one);
++    assert!(out.smart_exit_down(&one.chain) && !out.smart_exit_down(&two.chain));
++    hold();
++    wait(Duration::from_secs(3)).await;
++    assert_eq!(next(), one.chain);
++    send(&first);
++    wait(Duration::from_secs(4)).await;
++    second.download.fetch_add(10, Ordering::Relaxed);
++    observe();
++    wait(Duration::from_secs(4)).await;
++    assert_eq!(next(), one.chain);
++
++    // Both.
++    send(&first);
++    wait(Duration::from_secs(4)).await;
++    assert_eq!(next(), one.chain);
++    wait(Duration::from_secs(1)).await;
++    assert_eq!(next(), two.chain);
++
++    // Nowhere better to go.
++    hold();
++    send(&first);
++    wait(Duration::from_secs(6)).await;
++    down(two);
++    assert_eq!(next(), one.chain);
 +}
 diff --git a/crates/tunnel/src/upstream.rs b/crates/tunnel/src/upstream.rs
 index 6c66782c..aa64f6fa 100644

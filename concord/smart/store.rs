@@ -20,6 +20,12 @@ const VERSION: u32 = 2;
 const NO_REPLY_TTL: u64 = 30;
 const MAX_FILE: u64 = 16 << 20;
 pub(super) const WEEK: u64 = 7 * 86400;
+const CLEANUP: u64 = 7200;
+/// How long unstable delays put a member behind the others.
+pub(super) const UNSTABLE: u64 = 720;
+/// How far ahead of the clock a time may lie. Anything later was noted while the clock was
+/// wrong, and would otherwise hold until the clock gets there.
+const SKEW: u64 = 300;
 type Registry = HashMap<PathBuf, Weak<State>>;
 static ACTIVE: LazyLock<Mutex<Registry>> = LazyLock::new(Mutex::default);
 
@@ -157,12 +163,41 @@ impl Records {
             !nodes.is_empty()
         });
     }
+    /// Whether the last cleanup is long enough ago, or the clock was set back since.
+    pub fn cleanup_due(&self, now: u64) -> bool {
+        now >= self.next_cleanup || self.rewound(now)
+    }
+    fn rewound(&self, now: u64) -> bool {
+        self.next_cleanup > now + CLEANUP + SKEW
+    }
+    // As a restart does. Winners stay, so that no site changes its exit for this.
+    fn rewind(&mut self, now: u64) {
+        self.doubts.clear();
+        self.trials = Default::default();
+        self.throttle = Default::default();
+        self.unanswered.clear();
+        self.sites.clear();
+        self.flood = Default::default();
+        for pin in self.winners.values_mut() {
+            pin.written = pin.written.min(now);
+        }
+    }
     pub fn clean(&mut self, now: u64) {
+        if self.rewound(now) {
+            self.rewind(now);
+        }
+        for (_, until) in self.stability.values_mut() {
+            if *until > now + UNSTABLE + SKEW {
+                *until = 0;
+            }
+        }
         self.doubts.clean(now);
         self.trials.clean(now);
         self.unanswered.retain(|_, (_, until, _)| *until > now);
         self.hosts.retain(|_, m| {
-            m.retain(|_, f| f.until > now || now.saturating_sub(f.last) <= 14400);
+            m.retain(|_, f| {
+                f.last <= now + SKEW && (f.until > now || now.saturating_sub(f.last) <= 14400)
+            });
             !m.is_empty()
         });
         self.answer_hosts.retain(|site, nodes| {
@@ -177,12 +212,14 @@ impl Records {
         });
         self.sites
             .retain(|_, s| now.saturating_sub(s.updated) <= 21600);
-        self.exits
-            .retain(|_, v| now.saturating_sub(v.at.max(v.tried)) <= WEEK);
+        self.exits.retain(|_, v| {
+            let at = v.at.max(v.tried);
+            at <= now + SKEW && now.saturating_sub(at) <= WEEK
+        });
         self.targets.retain(|_, nodes| {
             nodes.retain(|_, h| {
                 h.last > 0
-                    && h.last <= now + 300
+                    && h.last <= now + SKEW
                     && now.saturating_sub(h.last) <= WEEK
                     && h.weights.iter().all(|w| w.is_finite() && *w >= 0.)
             });
@@ -214,7 +251,7 @@ impl Records {
             }
             self.targets.retain(|_, v| !v.is_empty());
         }
-        self.next_cleanup = now + 7200;
+        self.next_cleanup = now + CLEANUP;
     }
     pub fn scope(key: &str, udp: bool) -> String {
         format!("{}{key}", if udp { "u/" } else { "t/" })
@@ -360,7 +397,7 @@ impl Records {
         {
             self.count += 1;
         }
-        if self.count > LIMIT || now >= self.next_cleanup {
+        if self.count > LIMIT || self.cleanup_due(now) {
             self.clean(now);
         }
     }
@@ -897,6 +934,70 @@ mod tests {
             &*r.lookup(&PinKey::test("site", true), 102).0.unwrap()[0],
             "udp"
         );
+    }
+    #[test]
+    fn times_noted_by_a_clock_that_ran_ahead_do_not_outlive_it() {
+        let real = 1_700_000_000;
+        let ahead = real + 30 * 86400;
+        let node: Arc<str> = "a".into();
+        let fail = |r: &mut Records, now| {
+            r.mark_failure(FailureEvent {
+                site: "site",
+                target: "site",
+                node: &node,
+                code: 4,
+                udp: false,
+                now,
+                max: 5,
+                limit: 3,
+            });
+            r.stability.insert(node.clone(), (2, now + UNSTABLE));
+        };
+        let restored = |r: &Records| -> Records {
+            serde_json::from_slice(&serde_json::to_vec(r).unwrap()).unwrap()
+        };
+        let mut r = Records::default();
+        fail(&mut r, ahead);
+        r.exits.insert(
+            node.clone(),
+            Label {
+                at: ahead,
+                ..Label::default()
+            },
+        );
+        // Loaded after a restart with the right time.
+        let mut loaded = restored(&r);
+        loaded.clean(real);
+        assert!(!loaded.status("site", "site", "a", false, real));
+        // The grade survives, only the hold does not.
+        assert_eq!(loaded.stability["a"], (2, 0));
+        assert!(loaded.exits.is_empty());
+
+        // Set back while it runs.
+        r.clean(ahead);
+        let pin = PinKey::test("site", false);
+        r.pin(pin.clone(), &node, ahead);
+        r.doubts.unanswered("site", &node, ahead, ahead);
+        assert!(!r.cleanup_due(ahead + 1));
+        assert!(!r.cleanup_due(ahead - SKEW));
+        assert!(r.cleanup_due(real));
+        r.clean(real);
+        assert!(!r.cleanup_due(real + 1));
+        assert!(!r.status("site", "site", "a", false, real));
+        assert!(!r.doubted("site", false));
+        let (names, expired) = r.lookup(&pin, real + 600);
+        assert_eq!(names.unwrap().first(), Some(&node));
+        assert!(expired);
+
+        // A right clock keeps all of it, for as long as it was meant to last.
+        let mut r = Records::default();
+        fail(&mut r, real);
+        for now in [real - 60, real, real + 700] {
+            let mut r = restored(&r);
+            r.clean(now);
+            assert!(r.status("site", "site", "a", false, now));
+            assert!(r.stability["a"].1 > now);
+        }
     }
     #[test]
     fn stale_refresh_keeps_new_winner_and_separates_networks() {
