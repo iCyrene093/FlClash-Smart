@@ -372,6 +372,7 @@ impl Learning {
             let mut records = lock(data);
             records.winners.clear();
             records.unanswered.clear();
+            records.doubts.clear();
             records.throttle = Default::default();
             records.flood = Default::default();
             records.forget_failures(self.time().saturating_sub(HANDOVER));
@@ -565,6 +566,15 @@ impl Learning {
         {
             pin = None;
         }
+        let doubted = !udp && records.doubts.contains(wildcard);
+        if doubted
+            && pin
+                .as_deref()
+                .and_then(|n| n.first())
+                .is_some_and(|n| records.doubts.since(wildcard, n, at).is_some())
+        {
+            pin = None;
+        }
         // A single healthy cached TCP winner needs no ranking or per-member
         // allocation. Keep exit rechecks, exclusion and health semantics.
         if !udp
@@ -591,6 +601,7 @@ impl Learning {
         let cold = |r: &super::store::Records| {
             !r.targets.contains_key(key)
                 && !r.sites.contains_key(wildcard)
+                && !r.doubts.contains(wildcard)
                 && !r.stability.values().any(|(_, until)| *until > at)
                 && (r.hosts.is_empty()
                     || (!r
@@ -633,6 +644,7 @@ impl Learning {
                 weight: 0.,
                 last: 0,
                 factor: view.members().factor(i),
+                floor: ranking::floor(view.members().factor(i)),
                 delay: n.health().last_delay_for(group.url()),
                 live: n.health().alive_for(group.url()),
                 udp: !udp || out.is_none_or(|o| o.udp_for(n, flow, host)),
@@ -676,6 +688,18 @@ impl Learning {
                     .is_some_and(|(_, until)| *until > at);
                 e.excluded = !blocked && excluded(&e.name);
             }
+        }
+        // Unlike an exclusion this holds however many members the site stopped answering through.
+        let doubts: Vec<Option<u64>> = if doubted {
+            entries
+                .iter()
+                .map(|e| records.doubts.since(wildcard, &e.name, at))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (e, doubt) in entries.iter_mut().zip(&doubts) {
+            e.excluded |= doubt.is_some();
         }
         let super::store::Records { sites, exits, .. } = &mut *records;
         if let Some(w) = sites.get_mut(wildcard) {
@@ -750,6 +774,26 @@ impl Learning {
                         break;
                     }
                 }
+            }
+        }
+        // Nobody is left without a mark: members that still get replies first, then the one
+        // that failed the longest ago, so that every member gets its turn.
+        if doubted
+            && !order
+                .iter()
+                .any(|&i| entries.get(i).is_some_and(|e| !e.excluded))
+        {
+            let mut turn: Vec<usize> = (0..entries.len())
+                .filter(|&i| entries.get(i).is_some_and(|e| e.live))
+                .collect();
+            super::stable::stable(&mut turn, |i, j| {
+                let since = |i: usize| doubts.get(i).copied().flatten().unwrap_or(0);
+                let delay = |i: usize| entries.get(i).map_or(u16::MAX, |e| e.delay);
+                (since(i), delay(i)) < (since(j), delay(j))
+            });
+            if !turn.is_empty() {
+                turn.truncate(10);
+                order = turn;
             }
         }
         // URL checks can finish between the initial pick and the retry
@@ -1768,7 +1812,8 @@ impl Worker {
         let mut code = if manual || host_blocked {
             0
         } else {
-            ranking::quality(&s, &h, score)
+            // A low factor orders the member, it says nothing about how well it works.
+            ranking::quality(&s, &h, score / factor.min(1.))
         };
         if excluded && code >= 5 {
             code = 0;
@@ -1804,6 +1849,20 @@ impl Worker {
             max: p.max,
             limit,
         });
+        if !manual
+            && !s.udp
+            && let Some(end) = record.and_then(|r| r.end())
+        {
+            let start = at.saturating_sub((s.minutes * 60.) as u64);
+            if s.download > 0. {
+                records.doubts.answered(&s.host, node, start, at);
+            } else if s.failed || s.unserved(end.reason == EndReason::Remote) {
+                records.doubts.unanswered(&s.host, node, start, at);
+                if records.doubts.since(&s.host, node, at).is_some() {
+                    records.unpin_member(&PinKey::new(&key, &s), node);
+                }
+            }
+        }
         h.last = at;
         let [tcp, udp] = &mut h.weights;
         let weight = if s.udp { udp } else { tcp };
@@ -2109,6 +2168,77 @@ proxy-groups:
             })
             .collect();
         assert!(!learn(&outage).0);
+    }
+    #[test]
+    fn a_connection_without_a_reply_puts_its_member_last() {
+        use std::io::ErrorKind;
+        let doubted = |port: u16, upload: u64, download: u64, age: u64, end: ConnEnd| {
+            let mut r = Routed::new(None);
+            let mut record = record_on(Network::Tcp);
+            let inner = Arc::get_mut(&mut record).unwrap();
+            inner.meta.dst_port = port;
+            inner.start = SystemTime::now() - Duration::from_secs(age);
+            record.upload.store(upload, Ordering::Relaxed);
+            record.download.store(download, Ordering::Relaxed);
+            record.set_end(end);
+            let failed = close_sample(false, download, record.end()).unwrap();
+            let epoch = r.rig.out.network_epoch();
+            r.worker
+                .handle(Event::Closed(epoch, record, Measured::default(), failed));
+            let records = lock(r.worker.learning.state.groups.get("s").unwrap());
+            records.doubts.contains(&target::wildcard("", "1.2.3.4"))
+        };
+        let reset = || ConnEnd::of_error(&ErrorKind::ConnectionReset.into());
+        let end = ConnEnd::new;
+        assert!(doubted(443, 500, 0, 1, reset()));
+        assert!(doubted(443, 500, 0, 1, end(EndReason::Remote)));
+        assert!(doubted(443, 500, 0, 9, end(EndReason::Local)));
+        // The client changed its mind, had nothing to say, got its reply, or speaks a protocol
+        // that may stay silent.
+        assert!(!doubted(443, 500, 0, 1, end(EndReason::Local)));
+        assert!(!doubted(443, 0, 0, 9, end(EndReason::Local)));
+        assert!(!doubted(443, 500, 9, 9, end(EndReason::Remote)));
+        assert!(!doubted(25, 500, 0, 1, end(EndReason::Remote)));
+    }
+    #[test]
+    fn a_low_factor_neither_condemns_nor_hides_a_working_member() {
+        let history = super::super::features::History {
+            success: 10,
+            connect_ms: 100,
+            latency_ms: 200,
+            ..Default::default()
+        };
+        let sample = Sample {
+            port: 443,
+            upload: 0.001,
+            download: 0.009,
+            minutes: 0.05,
+            ..Default::default()
+        };
+        let (score, _) = ranking::score(&history, &sample, 0, 0.3, None, None);
+        assert!(score < super::super::weight::ALLOWED);
+        assert_eq!(ranking::quality(&sample, &history, score / 0.3), 0);
+        let entry = |name: &str, weight, factor, excluded| Entry {
+            name: name.into(),
+            weight,
+            last: 0,
+            factor,
+            floor: ranking::floor(factor),
+            delay: 50,
+            live: true,
+            udp: true,
+            excluded,
+            deferred: false,
+            blocked: false,
+        };
+        let entries = [
+            entry("a", 1., 1., true),
+            entry("b", score, 0.3, false),
+            entry("c", 0.3, 1., false),
+            // A factor above one lifts the score and does not raise the bar.
+            entry("d", 0.5, 2., false),
+        ];
+        assert_eq!(ranking::order(&entries, 0, false, 0, None), [3, 1]);
     }
     #[tokio::test]
     async fn an_idle_reset_does_not_ask_about_the_site() {

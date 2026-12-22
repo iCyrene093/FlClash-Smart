@@ -168,12 +168,19 @@ pub struct Entry {
     pub weight: f64,
     pub last: u64,
     pub factor: f64,
+    /// The lowest weight a member that works can have.
+    pub floor: f64,
     pub delay: u16,
     pub live: bool,
     pub udp: bool,
     pub excluded: bool,
     pub deferred: bool,
     pub blocked: bool,
+}
+/// `ALLOWED` for a member whose score carries `factor`. A factor below one only puts the member
+/// further back and must not make it look broken.
+pub fn floor(factor: f64) -> f64 {
+    ALLOWED * factor.min(1.)
 }
 impl Entry {
     pub fn decayed(&self, now: u64) -> f64 {
@@ -225,7 +232,7 @@ pub fn order(
         }
     } else {
         for (i, w) in historical(nodes, now) {
-            if w >= ALLOWED && nodes.get(i).is_some_and(allowed) {
+            if nodes.get(i).is_some_and(|n| w >= n.floor && allowed(n)) {
                 out.push(i);
             }
             if out.len() == 10 {
