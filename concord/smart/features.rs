@@ -24,6 +24,8 @@ pub struct Sample {
     pub port: u16,
     pub udp: bool,
     pub failed: bool,
+    /// A TCP connection that was reset after it had carried a reply.
+    pub reset: bool,
     pub upload: f64,
     pub download: f64,
     pub minutes: f64,
