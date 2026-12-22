@@ -758,7 +758,8 @@ def patch_proxy_helpers(src_dir: str):
         "HTTP proxy uses active port")
     content = apply_snippet_replacement(content, "${userInfo}localhost:$mixedPort",
         "${userInfo}127.0.0.1:$mixedPort", "Use the bound IPv4 loopback address")
-    http_path.write_text(content, encoding="utf-8")
+    # proxy.patch expects LF in these generated sources on Windows too.
+    http_path.write_text(content, encoding="utf-8", newline="\n")
 
     replacements = {
         "providers/state/proxies.dart": [
@@ -844,7 +845,7 @@ ProxyState proxyState"""),
         content = path.read_text(encoding="utf-8")
         for old, new in edits:
             content = apply_snippet_replacement(content, old, new, name)
-        path.write_text(content, encoding="utf-8")
+        path.write_text(content, encoding="utf-8", newline="\n")
 
 
 def patch_general_views(src_dir: str):
