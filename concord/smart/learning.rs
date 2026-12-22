@@ -261,7 +261,7 @@ fn reset_when_done(r: &ConnRecord, m: &Measured) -> bool {
 // up at once, such as the losing side of a race with TCP.
 fn no_reply(r: &ConnRecord) -> bool {
     r.meta.network == Network::Udp
-        && matches!(r.meta.dst_port, 53 | 443)
+        && matches!(r.meta.dst_port, 53 | 443 | 853)
         && r.upload.load(Ordering::Relaxed) > 0
         && r.download.load(Ordering::Relaxed) == 0
         && r.start.elapsed().unwrap_or_default() >= Duration::from_secs(2)
