@@ -2,7 +2,8 @@
 //! Members a site gave no reply through. The reference counts failures per member and stops
 //! excluding once a third of the group is out, and a rare request never reaches its count, so
 //! either way a site can stay on a member that no longer reaches it. Here one unanswered
-//! connection puts the member last until another one has been tried, whatever the traffic.
+//! connection puts the member last until the site has answered through another one, whatever the
+//! traffic. TCP and UDP are kept apart by the caller.
 use std::{collections::HashMap, sync::Arc};
 
 const LIMIT: usize = 4096;
@@ -32,13 +33,41 @@ struct Proven {
     at: u64,
     /// The end of the last connection without a reply since, and how many there were in a row.
     missed: Option<(u64, usize)>,
+    cuts: Cuts,
 }
+/// Replies that broke off. Some servers end that way on their own, whatever the exit, so these
+/// only count in a row and for a site that is known to finish its replies. A few changes that did
+/// not cure it say the same, and then the site gets one more try a day.
+#[derive(Default)]
+struct Cuts {
+    node: Option<Arc<str>>,
+    count: usize,
+    last: u64,
+    moved: u64,
+    moves: usize,
+    /// Finished replies in a row.
+    whole: usize,
+}
+const CUTS: usize = 3;
+const MOVES: usize = 6;
+/// Finished replies in a row that show a change of the exit was the cure.
+const CURED: usize = 20;
+const DAY: u64 = 86400;
 /// How long a reply speaks for its member.
 const PROVEN: u64 = 600;
 #[derive(Default)]
 pub struct Doubts {
     sites: HashMap<String, HashMap<Arc<str>, Doubt>>,
     proven: HashMap<String, Proven>,
+}
+
+/// Where a site's marks for one transport are kept.
+pub fn place(site: &str, udp: bool) -> std::borrow::Cow<'_, str> {
+    if udp {
+        format!("u/{site}").into()
+    } else {
+        site.into()
+    }
 }
 
 impl Doubts {
@@ -54,12 +83,14 @@ impl Doubts {
         self.retain(|d| d.at < since);
         for proven in self.proven.values_mut() {
             proven.missed = proven.missed.filter(|&(at, _)| at < since);
+            if proven.cuts.last >= since {
+                proven.cuts.node = None;
+            }
         }
     }
     pub fn clean(&mut self, now: u64) {
-        self.retain(|d| now.saturating_sub(d.until.max(d.at)) <= 86400);
-        self.proven
-            .retain(|_, p| now.saturating_sub(p.at) <= PROVEN);
+        self.retain(|d| now.saturating_sub(d.until.max(d.at)) <= DAY);
+        self.proven.retain(|_, p| now.saturating_sub(p.at) <= DAY);
     }
     fn retain(&mut self, keep: impl Fn(&Doubt) -> bool) {
         self.sites.retain(|_, nodes| {
@@ -93,6 +124,35 @@ impl Doubts {
                 return;
             }
         }
+        self.put_last(site, node, start, now);
+    }
+    /// A connection opened at `start` got a part of a reply before it failed.
+    pub fn cut(&mut self, site: &str, node: &Arc<str>, start: u64, now: u64) {
+        let Some(proven) = self.proven.get_mut(site) else {
+            return;
+        };
+        if now.saturating_sub(proven.at) > DAY {
+            return;
+        }
+        let cuts = &mut proven.cuts;
+        cuts.whole = 0;
+        if cuts.node.as_ref() != Some(node) {
+            cuts.node = Some(node.clone());
+            cuts.count = 0;
+        } else if start < cuts.last {
+            return;
+        }
+        cuts.last = now;
+        cuts.count += 1;
+        if cuts.count < CUTS || cuts.moves >= MOVES && now.saturating_sub(cuts.moved) <= DAY {
+            return;
+        }
+        cuts.moved = now;
+        cuts.moves = MOVES.min(cuts.moves + 1);
+        cuts.node = None;
+        self.put_last(site, node, start, now);
+    }
+    fn put_last(&mut self, site: &str, node: &Arc<str>, start: u64, now: u64) {
         if self.sites.len() >= LIMIT && !self.sites.contains_key(site) {
             self.clean(now);
             if self.sites.len() >= LIMIT {
@@ -127,11 +187,17 @@ impl Doubts {
     pub fn answered(&mut self, site: &str, node: &Arc<str>, start: u64, now: u64) {
         if let Some(proven) = self.proven.get_mut(site) {
             if proven.at <= start {
-                *proven = Proven {
-                    node: node.clone(),
-                    at: now,
-                    missed: None,
-                };
+                proven.node = node.clone();
+                proven.at = now;
+                proven.missed = None;
+                let cuts = &mut proven.cuts;
+                if cuts.node.as_ref() == Some(node) {
+                    cuts.node = None;
+                }
+                cuts.whole += 1;
+                if cuts.whole >= CURED {
+                    cuts.moves = 0;
+                }
             }
         } else {
             if self.proven.len() >= LIMIT {
@@ -145,6 +211,7 @@ impl Doubts {
                         node: node.clone(),
                         at: now,
                         missed: None,
+                        cuts: Cuts::default(),
                     },
                 );
             }
@@ -277,6 +344,69 @@ mod tests {
         d.answered(SITE, &a, 100, 101);
         d.unanswered(SITE, &a, 700, 102 + PROVEN);
         assert!(d.contains(SITE));
+    }
+
+    #[test]
+    fn replies_that_break_off_only_count_where_replies_used_to_finish() {
+        let names: Vec<Arc<str>> = (0..9).map(|i| Arc::from(format!("n{i}"))).collect();
+        let mut d = Doubts::default();
+        // A server that always ends this way moves nobody.
+        for i in 0..50 {
+            d.cut(SITE, &names[0], 9000 + i * 10, 9005 + i * 10);
+        }
+        assert!(!d.contains(SITE));
+        d.answered(SITE, &names[0], 10_000, 10_001);
+        for i in 0..2 {
+            d.cut(SITE, &names[0], 10_010 + i * 10, 10_015 + i * 10);
+        }
+        // A finished reply in between starts over.
+        d.answered(SITE, &names[0], 10_040, 10_041);
+        d.cut(SITE, &names[0], 10_050, 10_055);
+        assert!(!d.contains(SITE));
+        // A site that does it whatever the exit, always or most of the time, stops moving.
+        for good in [0, 2, 5] {
+            d.clear();
+            d.answered(SITE, &names[0], 1, 2);
+            let mut moved = 0;
+            for i in 1..2000 {
+                let now = i * 40;
+                let node = names
+                    .iter()
+                    .min_by_key(|n| d.since(SITE, n, now).unwrap_or(0))
+                    .unwrap()
+                    .clone();
+                if good > 0 && i % (good + 3) == 0 {
+                    d.answered(SITE, &node, now, now + 1);
+                    continue;
+                }
+                let before = d.since(SITE, &node, now);
+                d.cut(SITE, &node, now, now + 5);
+                moved += usize::from(d.since(SITE, &node, now + 5) != before);
+            }
+            assert_eq!(moved, MOVES);
+        }
+        // A change that cures it leaves the next fault its full number of changes.
+        d.clear();
+        d.answered(SITE, &names[0], 1, 2);
+        for round in 0..20 {
+            let t = 1000 + round * 1000;
+            let node = &names[round as usize % 8];
+            for i in 0..3 {
+                d.cut(SITE, node, t + i * 10, t + i * 10 + 5);
+            }
+            assert!(d.since(SITE, node, t + 30).is_some(), "round {round}");
+            for i in 0..CURED as u64 {
+                d.answered(SITE, &names[8], t + 40 + i * 10, t + 41 + i * 10);
+            }
+        }
+        // A local outage takes the count back as well.
+        d.clear();
+        d.answered(SITE, &names[0], 1, 2);
+        d.cut(SITE, &names[0], 10, 11);
+        d.cut(SITE, &names[0], 12, 13);
+        d.forget(5);
+        d.cut(SITE, &names[0], 14, 15);
+        assert!(!d.contains(SITE));
     }
 
     #[test]
