@@ -1373,7 +1373,7 @@ impl Worker {
             if !self.learning.current_generation() {
                 return;
             }
-            if at >= r.next_cleanup {
+            if r.cleanup_due(at) {
                 r.clean(at);
             }
             if minute % 15 == 5 {
@@ -1428,7 +1428,7 @@ impl Worker {
                         || (*previous > 0 && grade > *previous)
                         || (*previous <= 2 && grade > 2)
                     {
-                        *until = at + 720;
+                        *until = at + super::store::UNSTABLE;
                     }
                     if grade > 0 {
                         *previous = grade;

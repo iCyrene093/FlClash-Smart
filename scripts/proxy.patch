@@ -1,30 +1,35 @@
 diff --git a/android/app/src/main/kotlin/com/follow/clash/ServiceController.kt b/android/app/src/main/kotlin/com/follow/clash/ServiceController.kt
-index 6a8ef8f7..22804698 100644
+index 6a8ef8f7..74596caa 100644
 --- a/android/app/src/main/kotlin/com/follow/clash/ServiceController.kt
 +++ b/android/app/src/main/kotlin/com/follow/clash/ServiceController.kt
-@@ -63,6 +63,8 @@ private fun createAndroidServiceSystem(): ServiceSystem = object : ServiceSystem
+@@ -63,6 +63,10 @@ private fun createAndroidServiceSystem(): ServiceSystem = object : ServiceSystem
  
      override fun startListener(): Result<Unit> = Core.startListener()
  
 +    override fun boundHttpPort(): Int? = Core.boundHttpPort()
 +
++    override fun ipv6Allowed(): Boolean? = Core.ipv6Allowed()
++
      override fun stopListener() = Core.stopListener()
  }
  
 diff --git a/android/app/src/main/kotlin/com/follow/clash/ServiceRunner.kt b/android/app/src/main/kotlin/com/follow/clash/ServiceRunner.kt
-index eda4678b..9bf80593 100644
+index eda4678b..f0a6d3a7 100644
 --- a/android/app/src/main/kotlin/com/follow/clash/ServiceRunner.kt
 +++ b/android/app/src/main/kotlin/com/follow/clash/ServiceRunner.kt
-@@ -23,6 +23,8 @@ internal interface ServiceSystem {
+@@ -23,6 +23,11 @@ internal interface ServiceSystem {
  
      fun startListener(): Result<Unit>
  
 +    fun boundHttpPort(): Int? = null
 +
++    /** Whether the config in force allows IPv6; null when the Core does not say. */
++    fun ipv6Allowed(): Boolean? = null
++
      fun stopListener()
  }
  
-@@ -64,7 +66,7 @@ internal class ServiceRunner(
+@@ -64,7 +69,7 @@ internal class ServiceRunner(
      suspend fun start(
          options: VpnOptions,
          admitted: () -> Boolean,
@@ -33,7 +38,7 @@ index eda4678b..9bf80593 100644
      ): Boolean {
          val mode = ServiceMode.of(options)
          val reusable = bound?.takeUnless { it.lost || it.mode != mode }
-@@ -75,9 +77,16 @@ internal class ServiceRunner(
+@@ -75,9 +80,20 @@ internal class ServiceRunner(
              val service = requireNotNull(owner.binding).service()
              val wanted = { !owner.lost && admitted() }
              check(wanted()) { "A newer request no longer wants this service" }
@@ -47,7 +52,11 @@ index eda4678b..9bf80593 100644
 +                val port = system.boundHttpPort()
 +                options.copy(systemProxy = port != null, port = port ?: options.port)
 +            } else options
-+            service.start(run, actual, wanted)
++            // Without an IPv6 address Android refuses IPv6 at once and apps use IPv4. A tunnel that
++            // takes what the Core then may not dial leaves them with a connection that breaks. The
++            // run keeps the options asked for, or it would look out of date.
++            val refusesIpv6 = actual.enable && actual.ipv6 && system.ipv6Allowed() == false
++            service.start(run, if (refusesIpv6) actual.copy(ipv6 = false) else actual, wanted)
 +            if (!needsProxy) system.startListener().getOrThrow()
 +            check(commit(run, actual)) { "The run ended before its commit" }
          }.onFailure { error ->
@@ -69,10 +78,10 @@ index 81395807..f0cb58c5 100644
          if (!started) dropRuntime()
          return started
 diff --git a/android/core/src/main/java/com/follow/clash/core/Core.kt b/android/core/src/main/java/com/follow/clash/core/Core.kt
-index 34a3d577..56c17a01 100644
+index 34a3d577..9d9ca0c1 100644
 --- a/android/core/src/main/java/com/follow/clash/core/Core.kt
 +++ b/android/core/src/main/java/com/follow/clash/core/Core.kt
-@@ -95,6 +95,12 @@ object Core {
+@@ -95,6 +95,20 @@ object Core {
  
      fun startListener(): Result<Unit> = client.startEngine()
  
@@ -81,6 +90,14 @@ index 34a3d577..56c17a01 100644
 +        if (status["state"]?.asString != "running") return null
 +        return (status["boundMixedPort"] ?: status["boundHttpPort"])?.asInt?.takeIf { it in 1..65535 }
 +    }
++
++    fun ipv6Allowed(): Boolean? =
++        try {
++            client.call("config.general", timeoutMillis = 3_000)?.asJsonObject?.get("ipv6")?.asBoolean
++        } catch (error: Exception) {
++            Log.w(TAG, "config.general failed: ${error.message}")
++            null
++        }
 +
      fun stopListener() {
          try {
@@ -116,6 +133,88 @@ index f4bd6472..2ecd388f 100644
 -  return isWindows ? 'set \$env:all_proxy=$url' : 'export all_proxy=$url';
 +  return isWindows ? "\$env:all_proxy = '$url'" : 'export all_proxy=$url';
  }
+diff --git a/lib/common/request.dart b/lib/common/request.dart
+index d36d3c40..7cb78bcc 100644
+--- a/lib/common/request.dart
++++ b/lib/common/request.dart
+@@ -32,18 +32,27 @@ class Request {
+ 
+   String Function(Uri uri)? _proxyFor;
+   String Function()? _userAgent;
++  Future<void>? Function()? _proxyReady;
+ 
+   void attach({
+     required String Function(Uri uri) proxyFor,
+     required String Function() userAgent,
++    Future<void>? Function()? proxyReady,
+   }) {
+     _proxyFor = proxyFor;
+     _userAgent = userAgent;
++    _proxyReady = proxyReady;
+   }
+ 
++  /// Ends once the proxy a request is to take is known, at once if it already is.
++  Future<void>? proxyReady() => _proxyReady?.call();
++
+   Request() {
+     dio = Dio(BaseOptions(headers: {'User-Agent': browserUa}));
+-    dio.httpClientAdapter = _OverridesAwareAdapter(_verifyingClient);
++    dio.httpClientAdapter = _OverridesAwareAdapter(
++      _verifyingClient,
++      proxyReady,
++    );
+     _clashDio = Dio();
+     _clashDio.httpClientAdapter = _OverridesAwareAdapter(() {
+       final client = HttpClient();
+@@ -54,9 +63,12 @@ class Request {
+         return _findProxy(uri);
+       };
+       return client;
+-    });
++    }, proxyReady);
+     releaseDio = Dio(BaseOptions(headers: {'User-Agent': browserUa}));
+-    releaseDio.httpClientAdapter = _OverridesAwareAdapter(_verifyingClient);
++    releaseDio.httpClientAdapter = _OverridesAwareAdapter(
++      _verifyingClient,
++      proxyReady,
++    );
+   }
+ 
+   HttpClient _verifyingClient() => HttpClient()
+@@ -292,9 +304,10 @@ Future<T> _releaseFile<T>(String name, Future<T> Function() fetch) async {
+ final request = Request();
+ 
+ class _OverridesAwareAdapter implements HttpClientAdapter {
+-  _OverridesAwareAdapter([this._createHttpClient]);
++  _OverridesAwareAdapter([this._createHttpClient, this._proxyReady]);
+ 
+   final HttpClient Function()? _createHttpClient;
++  final Future<void>? Function()? _proxyReady;
+   HttpOverrides? _overrides;
+   IOHttpClientAdapter? _inner;
+   var _closed = false;
+@@ -315,7 +328,8 @@ class _OverridesAwareAdapter implements HttpClientAdapter {
+     RequestOptions options,
+     Stream<Uint8List>? requestStream,
+     Future<void>? cancelFuture,
+-  ) {
++  ) async {
++    if (_proxyReady?.call() case final waiting?) await waiting;
+     if (_closed) {
+       throw StateError(
+         "Can't establish connection after the adapter was closed.",
+diff --git a/lib/main.dart b/lib/main.dart
+index 7041246f..8d282a45 100644
+--- a/lib/main.dart
++++ b/lib/main.dart
+@@ -48,6 +48,7 @@ void main() {
+         request.attach(
+           proxyFor: (uri) => FlClashHttpOverrides.findProxyFor(container, uri),
+           userAgent: () => globalState.ua,
++          proxyReady: () => FlClashHttpOverrides.proxyReady(container),
+         );
+         runApp(guardedRoot(buildAppRoot(container)));
+       } catch (e, s) {
 diff --git a/lib/manager/proxy_manager.dart b/lib/manager/proxy_manager.dart
 index af3e64a8..8f885497 100644
 --- a/lib/manager/proxy_manager.dart
@@ -132,6 +231,117 @@ index af3e64a8..8f885497 100644
        }
      }, fireImmediately: true);
    }
+diff --git a/lib/providers/actions/resources.dart b/lib/providers/actions/resources.dart
+index 42a46303..63001b68 100644
+--- a/lib/providers/actions/resources.dart
++++ b/lib/providers/actions/resources.dart
+@@ -46,6 +46,7 @@ class ResourcesAction extends _$ResourcesAction {
+       final targetFile = File(join(homePath, 'Model.bin'));
+       final tmpFile = File(join(homePath, 'Model.bin.download'));
+ 
++      await request.proxyReady();
+       final client = HttpClient();
+       try {
+         final request = await client.getUrl(Uri.parse(url));
+diff --git a/lib/providers/actions/setup_tun.dart b/lib/providers/actions/setup_tun.dart
+index d4467b75..972626f0 100644
+--- a/lib/providers/actions/setup_tun.dart
++++ b/lib/providers/actions/setup_tun.dart
+@@ -105,7 +105,19 @@ mixin _SetupTunAuthorization on _$SetupAction {
+       return;
+     }
+     _tun = const TunDisabled();
+-    dialogs.showBanner(message, level: BannerLevel.error);
++    if (ref.read(networkSettingProvider).systemProxy) {
++      dialogs.showBanner(message, level: BannerLevel.error);
++      return;
++    }
++    // Neither takes over now. The system proxy is the user's to turn on. This goes
++    // first, as a banner cuts off a long reason.
++    dialogs.showBanner(
++      '流量未经过代理，点按开启系统代理。\n$message',
++      level: BannerLevel.error,
++      onTap: () => ref
++          .read(networkSettingProvider.notifier)
++          .update((state) => state.copyWith(systemProxy: true)),
++    );
+   }
+ 
+   @protected
+diff --git a/lib/providers/http.dart b/lib/providers/http.dart
+index 576aaee0..c1d63671 100644
+--- a/lib/providers/http.dart
++++ b/lib/providers/http.dart
+@@ -1,3 +1,4 @@
++import 'dart:async';
+ import 'dart:io';
+ 
+ import 'package:fl_clash/common/common.dart';
+@@ -31,6 +32,35 @@ class FlClashHttpOverrides extends HttpOverrides {
+     }
+   }
+ 
++  static const _portWait = Duration(seconds: 5);
++
++  /// The Core reports the ports it bound a moment after a start shows. Waits for
++  /// that report, but not for a port: none may have been bound.
++  static Future<void>? proxyReady(ProviderContainer container) {
++    bool pending() =>
++        container.read(isStartProvider) &&
++        !container.read(servicePausedProvider) &&
++        container.read(coreStatusProvider) != CoreStatus.disconnected &&
++        container.read(listenerSettingsProvider) == null;
++    if (!pending()) return null;
++    final ready = Completer<void>();
++    void check() {
++      if (!ready.isCompleted && !pending()) ready.complete();
++    }
++
++    final subscriptions = [
++      container.listen(listenerSettingsProvider, (_, _) => check()),
++      container.listen(isStartProvider, (_, _) => check()),
++      container.listen(servicePausedProvider, (_, _) => check()),
++      container.listen(coreStatusProvider, (_, _) => check()),
++    ];
++    return ready.future.timeout(_portWait, onTimeout: () {}).whenComplete(() {
++      for (final subscription in subscriptions) {
++        subscription.close();
++      }
++    });
++  }
++
+   static String findProxyFor(ProviderContainer container, Uri url) {
+     final read = container.read;
+     if ([localhost].contains(url.host)) {
+diff --git a/lib/views/dashboard/widgets/network_takeover.dart b/lib/views/dashboard/widgets/network_takeover.dart
+index 939d99cf..1f8690b4 100644
+--- a/lib/views/dashboard/widgets/network_takeover.dart
++++ b/lib/views/dashboard/widgets/network_takeover.dart
+@@ -1,4 +1,5 @@
+ import 'package:fl_clash/common/common.dart';
++import 'package:fl_clash/models/app.dart';
+ import 'package:fl_clash/providers/providers.dart';
+ import 'package:fl_clash/ui/icons/icons.dart';
+ import 'package:fl_clash/ui/ui.dart';
+@@ -69,10 +70,18 @@ class _TakeoverRow extends ConsumerWidget {
+         ? ref.watch(networkSettingProvider.select((state) => state.systemProxy))
+         : ref.watch(patchClashConfigProvider.select((s) => s.tun.enable));
+     final port = ref.watch(activeHttpPortProvider);
++    // The switch keeps the user's choice even when this run goes without TUN.
++    final tunFailed =
++        !systemProxy &&
++        ref.watch(
++          tunAuthorizationStateProvider.select((state) => state is TunDisabled),
++        );
+     final on = systemProxy
+         ? port == null
+             ? appLocalizations.disabled
+             : appLocalizations.portValue(port)
++        : tunFailed
++        ? '启动失败，未生效'
+         : appLocalizations.enabled;
+     void change(bool value) => systemProxy
+         ? ref
 diff --git a/plugins/native/rust/src/proxy/linux.rs b/plugins/native/rust/src/proxy/linux.rs
 index e60894da..6e026160 100644
 --- a/plugins/native/rust/src/proxy/linux.rs
