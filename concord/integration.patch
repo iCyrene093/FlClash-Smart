@@ -2261,16 +2261,17 @@ index ee54c260..8ee0859d 100644
      }
  }
 diff --git a/crates/group/src/smart/mod.rs b/crates/group/src/smart/mod.rs
-index 17662dcb..383970e7 100644
+index 17662dcb..f5c6ad6e 100644
 --- a/crates/group/src/smart/mod.rs
 +++ b/crates/group/src/smart/mod.rs
-@@ -4,25 +4,40 @@
+@@ -4,25 +4,41 @@
  #[cfg(test)]
  mod arbitration_tests;
  mod book;
 +mod collector;
  #[cfg(test)]
  mod diff_tests;
++mod doubt;
 +mod exits;
 +mod features;
  mod flow;
@@ -2305,7 +2306,7 @@ index 17662dcb..383970e7 100644
  
  use std::sync::Arc;
  use std::sync::atomic::{AtomicU64, Ordering};
-@@ -158,6 +173,58 @@ impl SmartState {
+@@ -158,6 +174,58 @@ impl SmartState {
          } else {
              book.is_synced(candidates)
          };
@@ -2364,7 +2365,7 @@ index 17662dcb..383970e7 100644
          let tolerance = f64::from(settings.tolerance_ms);
          let summarize = |book: &Book, runner_up| {
              select::summarize(
-@@ -253,6 +320,21 @@ impl SmartState {
+@@ -253,6 +321,21 @@ impl SmartState {
          (index, finish(&mut book, touch, actions))
      }
  
@@ -2386,7 +2387,7 @@ index 17662dcb..383970e7 100644
      #[cfg(test)]
      pub fn default_index(&self, now: Stamp, candidates: &CandidateView<'_>) -> usize {
          let book = lock(&self.book);
-@@ -455,6 +537,27 @@ impl SmartState {
+@@ -455,6 +538,27 @@ impl SmartState {
          exclude: &[Arc<str>],
      ) -> Vec<usize> {
          let book = lock(&self.book);
@@ -2414,7 +2415,7 @@ index 17662dcb..383970e7 100644
          let rows = select::rows(&book.nodes, now, candidates, self.settings.half_life);
          let open = |row: &Row<'_>| !exclude.contains(row.name);
          let tolerance = f64::from(self.settings.tolerance_ms);
-@@ -528,6 +631,16 @@ impl SmartState {
+@@ -528,6 +632,16 @@ impl SmartState {
      }
  }
  

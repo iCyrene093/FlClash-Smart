@@ -96,6 +96,8 @@ pub struct Records {
     pub exits: HashMap<Arc<str>, Label>,
     #[serde(skip)]
     pub(super) winners: HashMap<PinKey, Pin>,
+    #[serde(skip)]
+    pub doubts: super::doubt::Doubts,
     // UDP endpoints whose last member never answered, until the given time.
     #[serde(skip)]
     pub(super) unanswered: HashMap<PinKey, (Arc<str>, u64, u64)>,
@@ -121,6 +123,7 @@ impl Records {
     // A burst of failures, or one just before a network change, describes the
     // local network. Answers (code 2) come from a completed probe and stay.
     pub fn forget_failures(&mut self, since: u64) {
+        self.doubts.forget(since);
         self.hosts.retain(|_, nodes| {
             nodes.retain(|_, f| !matches!(f.code, 3..=5) || f.last < since);
             !nodes.is_empty()
@@ -142,6 +145,7 @@ impl Records {
         });
     }
     pub fn clean(&mut self, now: u64) {
+        self.doubts.clean(now);
         self.unanswered.retain(|_, (_, until, _)| *until > now);
         self.hosts.retain(|_, m| {
             m.retain(|_, f| f.until > now || now.saturating_sub(f.last) <= 14400);

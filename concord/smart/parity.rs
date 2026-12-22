@@ -186,6 +186,8 @@ fn against_mihomo() {
                             weight: float(&r[1]),
                             last: int(&r[2]),
                             factor: float(&r[3]),
+                            // The reference holds the weighted score to the same bar.
+                            floor: super::weight::ALLOWED,
                             excluded: false,
                             deferred: false,
                             blocked: false,
@@ -307,6 +309,7 @@ fn against_mihomo() {
                         weight: 0.,
                         last: 0,
                         factor: 1.,
+                        floor: super::weight::ALLOWED,
                         delay: (1 + i * 50) as u16,
                         live: true,
                         udp: true,

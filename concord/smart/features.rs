@@ -333,6 +333,15 @@ impl History {
 }
 
 impl Sample {
+    /// Whether a connection that ended without an error should have had a reply by then. Port 443
+    /// speaks TLS, where the server always answers. A bare address gets the same patience.
+    pub fn unserved(&self, remote_closed: bool) -> bool {
+        !self.udp
+            && self.upload > 0.
+            && self.download == 0.
+            && (self.port == 443 && remote_closed
+                || self.minutes * 60000. > 4000. && (self.port == 443 || self.raw_host.is_empty()))
+    }
     pub fn eligible(&self) -> bool {
         !self.udp
             && !self.inner
