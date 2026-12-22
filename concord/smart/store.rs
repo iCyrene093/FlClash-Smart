@@ -98,6 +98,8 @@ pub struct Records {
     pub(super) winners: HashMap<PinKey, Pin>,
     #[serde(skip)]
     pub doubts: super::doubt::Doubts,
+    #[serde(skip)]
+    pub trials: super::trial::Trials,
     // UDP endpoints whose last member never answered, until the given time.
     #[serde(skip)]
     pub(super) unanswered: HashMap<PinKey, (Arc<str>, u64, u64)>,
@@ -120,6 +122,17 @@ pub(super) struct FailureEvent<'a> {
     pub limit: usize,
 }
 impl Records {
+    /// Whether `doubt` can find anything.
+    pub fn doubted(&self, place: &str, udp: bool) -> bool {
+        self.doubts.contains(place) || !udp && self.trials.any()
+    }
+    /// When `node` last failed, for as long as that puts it last for `place`.
+    pub fn doubt(&self, place: &str, udp: bool, node: &str, now: u64) -> Option<u64> {
+        self.trials
+            .since(node, now)
+            .filter(|_| !udp)
+            .or_else(|| self.doubts.since(place, node, now))
+    }
     // A burst of failures, or one just before a network change, describes the
     // local network. Answers (code 2) come from a completed probe and stay.
     pub fn forget_failures(&mut self, since: u64) {
@@ -146,6 +159,7 @@ impl Records {
     }
     pub fn clean(&mut self, now: u64) {
         self.doubts.clean(now);
+        self.trials.clean(now);
         self.unanswered.retain(|_, (_, until, _)| *until > now);
         self.hosts.retain(|_, m| {
             m.retain(|_, f| f.until > now || now.saturating_sub(f.last) <= 14400);

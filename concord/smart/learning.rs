@@ -373,6 +373,7 @@ impl Learning {
             records.winners.clear();
             records.unanswered.clear();
             records.doubts.clear();
+            records.trials = Default::default();
             records.throttle = Default::default();
             records.flood = Default::default();
             records.forget_failures(self.time().saturating_sub(HANDOVER));
@@ -549,8 +550,13 @@ impl Learning {
         let udp = flow.network == Network::Udp;
         let at = self.time();
         let mut records = lock(data);
+        if records.trials.settle(at) {
+            records.flood = Default::default();
+        }
+        // It leaves no trace, so it does not renew the winner either.
+        let scout = !udp && retry.is_none() && records.trials.scout((flow.src, wildcard), at);
         let (mut pin, expired) = records.lookup(endpoint, at);
-        if expired && self.current_generation() {
+        if expired && !scout && self.current_generation() {
             records.request_refresh(endpoint, || {
                 self.sender
                     .try_send(Event::Refresh(name.clone(), endpoint.clone()))
@@ -567,18 +573,19 @@ impl Learning {
             pin = None;
         }
         let place = super::doubt::place(wildcard, udp);
-        let doubted = records.doubts.contains(&place);
+        let doubted = records.doubted(&place, udp);
         if doubted
             && pin
                 .as_deref()
                 .and_then(|n| n.first())
-                .is_some_and(|n| records.doubts.since(&place, n, at).is_some())
+                .is_some_and(|n| records.doubt(&place, udp, n, at).is_some())
         {
             pin = None;
         }
         // A single healthy cached TCP winner needs no ranking or per-member
         // allocation. Keep exit rechecks, exclusion and health semantics.
         if !udp
+            && !scout
             && let Some([winner]) = pin.as_deref()
             && !records.sites.contains_key(wildcard)
             && (records.hosts.is_empty() || !records.status(wildcard, key, winner, false, at))
@@ -602,7 +609,7 @@ impl Learning {
         let cold = |r: &super::store::Records| {
             !r.targets.contains_key(key)
                 && !r.sites.contains_key(wildcard)
-                && !r.doubts.contains(wildcard)
+                && !r.doubted(wildcard, false)
                 && !r.stability.values().any(|(_, until)| *until > at)
                 && (r.hosts.is_empty()
                     || (!r
@@ -620,7 +627,7 @@ impl Learning {
         let epoch = group.health_watch().epoch();
         let [initial, redial] = &p.cold;
         let slot = if retry.is_some() { redial } else { initial };
-        let mut cacheable = !udp && pin.is_none() && cold(&records);
+        let mut cacheable = !udp && !scout && pin.is_none() && cold(&records);
         if cacheable {
             if flow.inbound.smart_destination.is_none() && p.priority.is_empty() {
                 return;
@@ -694,7 +701,7 @@ impl Learning {
         let doubts: Vec<Option<u64>> = if doubted {
             entries
                 .iter()
-                .map(|e| records.doubts.since(&place, &e.name, at))
+                .map(|e| records.doubt(&place, udp, &e.name, at))
                 .collect()
         } else {
             Vec::new()
@@ -730,6 +737,7 @@ impl Learning {
         }
         drop(records);
         if !udp
+            && !scout
             && !known
             && pin.is_none()
             && p.priority.is_empty()
@@ -799,6 +807,11 @@ impl Learning {
             } else if order.iter().any(|&i| since(i) > 0) {
                 order.sort_by_key(|&i| since(i));
             }
+        }
+        if scout {
+            let usable = |e: &Entry| (e.live && !e.excluded).then(|| e.name.clone());
+            let members: Vec<_> = entries.iter().map(usable).collect();
+            lock(data).trials.send(wildcard, &members, &mut order);
         }
         // URL checks can finish between the initial pick and the retry
         // snapshot. A failed probe alone must not remove the only working
@@ -1659,7 +1672,7 @@ impl Worker {
         }
     }
     /// Whether `node` is a Smart group that has a member left to try for `place`.
-    fn can_move(&self, node: &str, place: &str, at: u64) -> bool {
+    fn can_move(&self, node: &str, place: &str, udp: bool, at: u64) -> bool {
         let Some(inner) = self.learning.state.groups.get(node) else {
             return false;
         };
@@ -1671,9 +1684,12 @@ impl Worker {
         }
         let members = group.members();
         let records = lock(inner);
-        members.nodes().iter().any(|n| {
-            n.health().alive_for(group.url()) && records.doubts.since(place, n.name(), at).is_none()
-        })
+        let live = || {
+            let nodes = members.nodes().iter();
+            nodes.filter(|n| n.health().alive_for(group.url()))
+        };
+        !records.trials.exhausted(live().map(|n| &**n.name()))
+            && live().any(|n| records.doubt(place, udp, n.name(), at).is_none())
     }
     fn record(
         &mut self,
@@ -1720,7 +1736,7 @@ impl Worker {
                     .and_then(|r| r.end())
                     .is_some_and(|end| s.failed || s.unserved(end.reason == EndReason::Remote));
         // A Smart group inside this one changes its own member first.
-        let silent = silent && !self.can_move(node, &place, at);
+        let silent = silent && !self.can_move(node, &place, s.udp, at);
         let update = lock(&self.learning.state.update);
         if !self.learning.accepts(epoch) {
             return;
@@ -1745,6 +1761,8 @@ impl Worker {
             if s.udp {
                 // Only a reply opens a UDP session here.
                 records.doubts.answered(&place, node, start, at);
+            } else if record.is_some_and(|r| records.trials.opened(&s.host, node, start, r)) {
+                return;
             }
             if let Some(previous) = records
                 .lookup(&endpoint, at)
@@ -1763,6 +1781,19 @@ impl Worker {
             records.pin_open(endpoint, node, at, sequence);
             return;
         }
+        let picked = !s.udp && record.is_some() && self.selections.get(g).is_none();
+        if picked {
+            let sent = records.trials.sent(&s.host, node, start);
+            if records.trials.settle(at)
+                || s.download > 0. && records.trials.replied(node, start, at)
+            {
+                records.flood = Default::default();
+            }
+            // Where a trial sent it says nothing about where it belongs.
+            if sent && s.download > 0. || silent && records.trials.failed(node, start, at) {
+                return;
+            }
+        }
         // Resets of finished connections are part of a local outage too, and still mark one.
         if s.failed || s.reset {
             let (last, n, start) = records.flood;
@@ -1775,6 +1806,9 @@ impl Worker {
             if count == FLOOD {
                 // As ClearFloodRecordsByGroup, also take back what led here.
                 records.forget_failures(start);
+            }
+            if count >= FLOOD && picked && silent {
+                records.trials.begin(node, at);
             }
             // A reset that is no evidence neither trains the member nor asks about its site.
             if s.reset || count >= FLOOD {
