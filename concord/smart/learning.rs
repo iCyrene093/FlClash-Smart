@@ -229,6 +229,13 @@ fn flow_target(flow: &FlowMeta, host: Option<&str>) -> Sample {
         ..Default::default()
     }
 }
+fn raw_host(meta: &concord_common::ConnMeta) -> &str {
+    if meta.sniff_host.is_empty() {
+        meta.host.as_str()
+    } else {
+        meta.sniff_host.as_str()
+    }
+}
 // NAT expiry is a normal end of a UDP session. The scanner uses
 // ConnEnd::new(Timeout), while transport errors use ConnEnd::of_error.
 fn close_sample(udp: bool, download: u64, end: Option<&concord_common::ConnEnd>) -> Option<bool> {
@@ -392,10 +399,12 @@ impl Learning {
         self.dns_retry
             .store(self.time() + DNS_PAUSE, Ordering::Relaxed);
     }
-    fn enqueue(&self, event: Event) {
-        if self.sender.try_send(event).is_err() {
+    fn enqueue(&self, event: Event) -> bool {
+        let sent = self.sender.try_send(event).is_ok();
+        if !sent {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+        sent
     }
     pub fn opened(&self, epoch: u64, r: &Arc<ConnRecord>) {
         self.enqueue(Event::Opened(epoch, r.clone()));
@@ -410,6 +419,21 @@ impl Learning {
         } else if no_reply(r) {
             self.enqueue(Event::NoReply(epoch, r.clone()));
         }
+    }
+    /// The client closed its side of a connection that stays open towards the node. Counts it at
+    /// once if the same wait without a reply would count at the end, and returns whether it did.
+    pub fn abandoned(&self, epoch: u64, r: &Arc<ConnRecord>, m: Measured) -> bool {
+        let s = Sample {
+            udp: r.meta.network == Network::Udp,
+            port: r.meta.dst_port,
+            raw_host: raw_host(&r.meta).into(),
+            minutes: r.start.elapsed().unwrap_or_default().as_millis() as f64 / 60000.,
+            upload: r.upload.load(Ordering::Relaxed) as f64 / 1048576.,
+            download: r.download.load(Ordering::Relaxed) as f64 / 1048576.,
+            patience: m.patience,
+            ..Default::default()
+        };
+        s.unserved(false) && self.enqueue(Event::Closed(epoch, r.clone(), m, false))
     }
     pub fn failed(
         &self,
@@ -1595,11 +1619,7 @@ impl Worker {
             return;
         }
         let meta = &r.meta;
-        let raw = if meta.sniff_host.is_empty() {
-            meta.host.as_str()
-        } else {
-            meta.sniff_host.as_str()
-        };
+        let raw = raw_host(meta);
         let ip = meta.dst_ip.map(|ip| ip.to_string()).unwrap_or_default();
         let context = meta.inbound.smart_destination.as_deref();
         let mut s = Sample {
@@ -1730,11 +1750,14 @@ impl Worker {
         let start = record.map_or(at, |r| {
             at.saturating_sub(r.start.elapsed().unwrap_or_default().as_secs())
         });
+        // Without an end the client left and the node keeps the connection, see `abandoned`.
         let silent = s.unanswered
             || s.download == 0.
-                && record
-                    .and_then(|r| r.end())
-                    .is_some_and(|end| s.failed || s.unserved(end.reason == EndReason::Remote));
+                && !opened
+                && record.is_some_and(|r| {
+                    let end = r.end();
+                    s.failed || s.unserved(end.is_some_and(|e| e.reason == EndReason::Remote))
+                });
         // A Smart group inside this one changes its own member first.
         let silent = silent && !self.can_move(node, &place, s.udp, at);
         let update = lock(&self.learning.state.update);
@@ -2285,6 +2308,32 @@ proxy-groups:
         // Unless it opened with something that a server answers.
         assert!(judged(8080, 500, 0, 1, end(EndReason::Remote), Some(8000)));
         assert!(!judged(8080, 500, 0, 1, end(EndReason::Local), Some(8000)));
+    }
+    #[test]
+    fn a_client_that_gave_up_counts_while_the_node_keeps_the_connection() {
+        let judged = |upload: u64, download: u64, age: u64| {
+            let mut r = Routed::new(None);
+            let mut record = record_on(Network::Tcp);
+            let inner = Arc::get_mut(&mut record).unwrap();
+            inner.meta.dst_port = 443;
+            inner.start = SystemTime::now() - Duration::from_secs(age);
+            record.upload.store(upload, Ordering::Relaxed);
+            record.download.store(download, Ordering::Relaxed);
+            let epoch = r.rig.out.network_epoch();
+            let measured = Measured::default();
+            let counts = r.worker.learning.abandoned(epoch, &record, measured);
+            r.worker
+                .handle(Event::Closed(epoch, record, measured, false));
+            let records = lock(r.worker.learning.state.groups.get("s").unwrap());
+            let doubted = records.doubts.contains(&target::wildcard("", "1.2.3.4"));
+            assert_eq!(counts, doubted);
+            counts
+        };
+        assert!(judged(500, 0, 9));
+        // It changed its mind early, had nothing to say, or got its reply.
+        assert!(!judged(500, 0, 1));
+        assert!(!judged(0, 0, 9));
+        assert!(!judged(500, 9, 9));
     }
     #[test]
     fn a_low_factor_neither_condemns_nor_hides_a_working_member() {
