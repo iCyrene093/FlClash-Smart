@@ -90,6 +90,13 @@ pub enum Kind {
     Node,
     Trace,
     Status,
+    /// A status asked through a member only to compare another one's refusal with.
+    Control,
+}
+impl Kind {
+    pub fn is_status(self) -> bool {
+        matches!(self, Kind::Status | Kind::Control)
+    }
 }
 pub enum Answer {
     Label(Label),
@@ -138,7 +145,7 @@ fn probes_reject_local_names_ip_literals_and_url_syntax() {
 }
 
 pub async fn probe(s: &Subject, kind: Kind, fetcher: Arc<dyn Fetcher>, geo: Option<Geo>) -> Answer {
-    let status = matches!(kind, Kind::Status);
+    let status = kind.is_status();
     let trace = matches!(kind, Kind::Trace);
     let url = format!(
         "https://{}/{}",
