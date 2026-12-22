@@ -104,6 +104,10 @@ fn install_model(
     Some((loaded, model_time(home)?))
 }
 
+// Failures this close to a network change were the old link going away.
+const HANDOVER: u64 = 10;
+const FLOOD: u32 = 50;
+const DNS_PAUSE: u64 = 30;
 const URL: &str = "https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin";
 pub(super) type Geo = Arc<dyn Fn(IpAddr) -> (String, String) + Send + Sync>;
 pub(super) fn now() -> u64 {
@@ -177,6 +181,7 @@ enum Event {
     Backfill(Arc<str>, String),
     Opened(u64, Arc<ConnRecord>),
     Closed(u64, Arc<ConnRecord>, Measured, bool),
+    NoReply(u64, Arc<ConnRecord>),
     Failed(u64, Arc<str>, Arc<str>, Box<Sample>),
 }
 pub(crate) struct Learning {
@@ -189,6 +194,9 @@ pub(crate) struct Learning {
     #[cfg(test)]
     fixed_time: OnceLock<u64>,
     epoch: Arc<AtomicU64>,
+    // Skip the optional ASN lookups until then, so a dead resolver delays
+    // one connection instead of every one.
+    dns_retry: AtomicU64,
     active: AtomicBool,
     pub(crate) any_asn: bool,
     dropped: AtomicU64,
@@ -230,6 +238,15 @@ fn close_sample(udp: bool, download: u64, end: Option<&concord_common::ConnEnd>)
         _ => false,
     });
     (failed || !udp || download > 0).then_some(failed)
+}
+// DNS and QUIC normally require a reply. Ignore an association its client gave
+// up at once, such as the losing side of a race with TCP.
+fn no_reply(r: &ConnRecord) -> bool {
+    r.meta.network == Network::Udp
+        && matches!(r.meta.dst_port, 53 | 443)
+        && r.upload.load(Ordering::Relaxed) > 0
+        && r.download.load(Ordering::Relaxed) == 0
+        && r.start.elapsed().unwrap_or_default() >= Duration::from_secs(2)
 }
 
 impl Learning {
@@ -280,6 +297,7 @@ impl Learning {
             #[cfg(test)]
             fixed_time: OnceLock::new(),
             epoch: Arc::default(),
+            dns_retry: AtomicU64::new(0),
             active: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
             limit: profile.smart_collector_bytes,
@@ -342,9 +360,24 @@ impl Learning {
         for data in self.state.groups.values() {
             let mut records = lock(data);
             records.winners.clear();
+            records.unanswered.clear();
             records.throttle = Default::default();
-            records.flood = (0, 0);
+            records.flood = Default::default();
+            records.forget_failures(self.time().saturating_sub(HANDOVER));
         }
+        self.dns_retry.store(0, Ordering::Relaxed);
+    }
+    pub fn dns_ready(&self) -> bool {
+        // A clock set back must not stretch the pause.
+        let left = self
+            .dns_retry
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.time());
+        left == 0 || left > DNS_PAUSE
+    }
+    pub fn dns_stalled(&self) {
+        self.dns_retry
+            .store(self.time() + DNS_PAUSE, Ordering::Relaxed);
     }
     fn enqueue(&self, event: Event) {
         if self.sender.try_send(event).is_err() {
@@ -361,6 +394,8 @@ impl Learning {
             r.end(),
         ) {
             self.enqueue(Event::Closed(epoch, r.clone(), m, failed));
+        } else if no_reply(r) {
+            self.enqueue(Event::NoReply(epoch, r.clone()));
         }
     }
     pub fn failed(
@@ -605,6 +640,11 @@ impl Learning {
             pin = None;
         }
         cacheable = cacheable && cold(&records);
+        let unanswered = if udp {
+            records.unanswered(endpoint, at)
+        } else {
+            None
+        };
         let known = records.targets.contains_key(key);
         let limit = (entries.len() / 3).max(2);
         let blocked = records.blocked(wildcard, udp, limit, at);
@@ -736,6 +776,12 @@ impl Learning {
                     .map(|(i, _)| i)
                     .take(10),
             );
+        }
+        if let Some(node) = unanswered
+            && let [first, second, ..] = order.as_mut_slice()
+            && entries.get(*first).is_some_and(|e| e.name == node)
+        {
+            std::mem::swap(first, second);
         }
         if !order.is_empty() {
             if cacheable && epoch == group.health_watch().epoch() {
@@ -1142,7 +1188,7 @@ impl Worker {
                     }
                 }
             }
-            if minute % 10 == 5 && r.flood.1 < 50 {
+            if minute % 10 == 5 && r.flood.1 < FLOOD {
                 r.stability.retain(|n, _| members.find(n).is_some());
                 for n in members.nodes() {
                     if !n.health().alive_for(group.url()) {
@@ -1245,6 +1291,7 @@ impl Worker {
         }
     }
     fn handle(&mut self, event: Event) {
+        let unanswered = matches!(event, Event::NoReply(..));
         let (epoch, r, metrics) = match event {
             Event::Refresh(name, key) => {
                 if let Some(m) = self.learning.state.groups.get(&name) {
@@ -1317,7 +1364,7 @@ impl Worker {
                 }
                 return;
             }
-            Event::Opened(epoch, r) => (epoch, r, None),
+            Event::Opened(epoch, r) | Event::NoReply(epoch, r) => (epoch, r, None),
             Event::Closed(epoch, r, m, failed) => (epoch, r, Some((m, failed))),
             Event::Failed(epoch, g, n, s) => return self.record(epoch, &g, &n, *s, false, None),
         };
@@ -1336,6 +1383,7 @@ impl Worker {
             rule_count: context.map_or(0, |ctx| ctx.rule_count),
             asn_ip: context.and_then(|ctx| ctx.asn_ip),
             inner: meta.inbound.kind == concord_common::InboundKind::Inner,
+            unanswered,
             raw_host: raw.into(),
             host: target::wildcard(raw, &ip),
             ip,
@@ -1446,6 +1494,11 @@ impl Worker {
         }
         if opened {
             let endpoint = PinKey::new(&key, &s);
+            let sequence = record.map_or(0, |r| r.seq);
+            if s.unanswered {
+                records.no_reply(endpoint, node, at, sequence);
+                return;
+            }
             if let Some(previous) = records
                 .lookup(&endpoint, at)
                 .0
@@ -1460,22 +1513,26 @@ impl Worker {
             }
             // Only new dials follow an automatic exit change. A late success or a
             // low score on a sibling must not cancel a healthy in-flight TCP/UDP relay.
-            records.pin_open(endpoint, node, at, record.map_or(0, |r| r.seq));
+            records.pin_open(endpoint, node, at, sequence);
             return;
         }
         if s.failed {
-            let (last, n) = records.flood;
-            let count = if at.saturating_sub(last) > 2 {
-                1
+            let (last, n, start) = records.flood;
+            let (count, start) = if at.saturating_sub(last) > 2 {
+                (1, at)
             } else {
-                n.saturating_add(1)
+                (n.saturating_add(1), start)
             };
-            records.flood = (at, count);
-            if count >= 50 {
+            records.flood = (at, count, start);
+            if count == FLOOD {
+                // As ClearFloodRecordsByGroup, also take back what led here.
+                records.forget_failures(start);
+            }
+            if count >= FLOOD {
                 return;
             }
         } else {
-            records.flood = (0, 0);
+            records.flood = Default::default();
             if p.prefer {
                 records.links.success(&key, &s.asn);
             }
@@ -1829,6 +1886,100 @@ proxy-groups:
         ))
     }
 
+    #[test]
+    fn dns_pause_does_not_cross_a_network_change() {
+        let r = Routed::new(None);
+        let out = &r.rig.out;
+        let epoch = out.network_epoch();
+        out.smart_dns_stalled(epoch);
+        assert!(!out.smart_dns_ready());
+        out.network_changed();
+        assert!(out.smart_dns_ready());
+        out.smart_dns_stalled(epoch);
+        assert!(out.smart_dns_ready());
+    }
+    #[test]
+    fn retry_success_inside_nested_smart_does_not_penalize_the_parent() {
+        let rig = Rig::new(&CONFIG.replace(
+            "type: select, proxies: [s]",
+            "type: smart, proxies: [s], url: 'https://probe.test'",
+        ));
+        let flow = Rig::flow("api.example.org");
+        let group = rig.out.group("s").unwrap();
+        let input = group.shared().learning.get().unwrap();
+        rig.out.smart_attempt_failed(
+            rig.out.network_epoch(),
+            &["a".into(), "s".into(), "outer".into()],
+            &["b".into(), "s".into(), "outer".into()],
+            &flow,
+            Duration::from_millis(10),
+        );
+        let mut rx = lock(&input.receiver);
+        let events = rx.as_mut().unwrap();
+        assert!(
+            matches!(events.try_recv(),Ok(Event::Failed(_, g, n, _)) if &*g == "s" && &*n == "a")
+        );
+        assert!(events.try_recv().is_err());
+    }
+    #[test]
+    fn udp_silence_only_moves_the_affected_endpoint() {
+        for port in [53, 443, 5000] {
+            let mut r = Routed::new(None);
+            let mut rec = udp_record();
+            let m = Arc::get_mut(&mut rec).unwrap();
+            m.meta.dst_port = port;
+            m.start -= Duration::from_secs(5);
+            m.upload.store(80, Ordering::Relaxed);
+            m.set_end(ConnEnd::new(EndReason::Timeout));
+            let rig = Rig::new(CONFIG);
+            let group = rig.out.group("s").unwrap();
+            let input = group.shared().learning.get().unwrap();
+            let mut f = Rig::flow("1.2.3.4");
+            f.network = Network::Udp;
+            f.dst = concord_common::Address::new("1.2.3.4", port);
+            r.observe("a", flow_target(&f, None), true);
+            input.closed(0, &rec, Measured::default());
+            let event = lock(&input.receiver).as_mut().unwrap().try_recv();
+            if port == 5000 {
+                assert!(event.is_err());
+                continue;
+            }
+            r.worker.handle(event.unwrap());
+            let g = r.rig.out.group("s").unwrap();
+            let pick = |f: &FlowMeta| {
+                g.smart()
+                    .unwrap()
+                    .pick(&g, &g.members(), f, None, crate::Touch::Yes)
+            };
+            assert_eq!(pick(&f), 1);
+            f.dst = concord_common::Address::new("1.2.3.4", 5000);
+            assert_eq!(pick(&f), 0);
+            assert!(
+                lock(&r.worker.learning.state.groups["s"])
+                    .targets
+                    .is_empty()
+            );
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_cached_winner_obeys_site_demotion() {
+        let mut r = Routed::new(None);
+        let f = Rig::flow("api.example.org");
+        r.observe("a", flow_target(&f, None), true);
+        assert_eq!(r.leaf("api.example.org"), "a");
+        let err: std::io::Error = concord_common::CoreError::TargetRefused("refused".into()).into();
+        let site = Outbounds::smart_site(&f, None);
+        r.rig.out.smart_dial_failed(
+            0,
+            &["a".into(), "s".into()],
+            site.as_deref(),
+            &err,
+            Duration::from_millis(40),
+            true,
+        );
+        assert_eq!(r.leaf("api.example.org"), "b");
+        assert_eq!(r.leaf("other.test.net"), "a");
+    }
     #[test]
     fn udp_expiry_regression() {
         let mut routed = Routed::new(None);

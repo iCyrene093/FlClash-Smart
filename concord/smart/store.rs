@@ -15,6 +15,9 @@ use std::{
 };
 
 const LIMIT: usize = 4096;
+// Version 1 also counted dials that failed because the local network was down.
+const VERSION: u32 = 2;
+const NO_REPLY_TTL: u64 = 30;
 const MAX_FILE: u64 = 16 << 20;
 pub(super) const WEEK: u64 = 7 * 86400;
 type Registry = HashMap<PathBuf, Weak<State>>;
@@ -93,8 +96,12 @@ pub struct Records {
     pub exits: HashMap<Arc<str>, Label>,
     #[serde(skip)]
     pub(super) winners: HashMap<PinKey, Pin>,
+    // UDP endpoints whose last member never answered, until the given time.
     #[serde(skip)]
-    pub flood: (u64, u32),
+    pub(super) unanswered: HashMap<PinKey, (Arc<str>, u64, u64)>,
+    // Last failure, length and start of the current burst.
+    #[serde(skip)]
+    pub flood: (u64, u32, u64),
     #[serde(skip)]
     pub next_cleanup: u64,
     #[serde(skip)]
@@ -111,7 +118,31 @@ pub(super) struct FailureEvent<'a> {
     pub limit: usize,
 }
 impl Records {
+    // A burst of failures, or one just before a network change, describes the
+    // local network. Answers (code 2) come from a completed probe and stay.
+    pub fn forget_failures(&mut self, since: u64) {
+        self.hosts.retain(|_, nodes| {
+            nodes.retain(|_, f| !matches!(f.code, 3..=5) || f.last < since);
+            !nodes.is_empty()
+        });
+    }
+    // Give members condemned by a version 1 snapshot a fresh start.
+    fn forgive(&mut self) {
+        self.forget_failures(0);
+        self.targets.retain(|_, nodes| {
+            nodes.retain(|_, h| {
+                for w in &mut h.weights {
+                    if *w < super::weight::ALLOWED {
+                        *w = 0.;
+                    }
+                }
+                h.success > 0
+            });
+            !nodes.is_empty()
+        });
+    }
     pub fn clean(&mut self, now: u64) {
+        self.unanswered.retain(|_, (_, until, _)| *until > now);
         self.hosts.retain(|_, m| {
             m.retain(|_, f| f.until > now || now.saturating_sub(f.last) <= 14400);
             !m.is_empty()
@@ -371,6 +402,12 @@ impl Records {
     }
     pub fn pin_open(&mut self, key: PinKey, node: &Arc<str>, now: u64, sequence: u64) {
         self.tick = self.tick.wrapping_add(1);
+        if key.udp {
+            if self.newer_silence(&key, now, sequence) {
+                return;
+            }
+            self.unanswered.remove(&key);
+        }
         if let Some(p) = self.winners.get_mut(&key) {
             // Concurrent tasks can enqueue their opening events out of order.
             if sequence < p.sequence {
@@ -393,6 +430,39 @@ impl Records {
             },
         );
         self.trim_pins();
+    }
+    // Feedback for an earlier association may be queued after a later one.
+    fn newer_silence(&self, key: &PinKey, now: u64, sequence: u64) -> bool {
+        self.unanswered
+            .get(key)
+            .is_some_and(|(_, until, seq)| *until > now && *seq > sequence)
+    }
+    // Mirrors PinCache.NoReply. The next request to this UDP endpoint tries
+    // another member first. Never penalize the node or undo a newer reply.
+    pub fn no_reply(&mut self, key: PinKey, node: &Arc<str>, now: u64, sequence: u64) {
+        if self.newer_silence(&key, now, sequence) {
+            return;
+        }
+        if let Some(p) = self.winners.get(&key) {
+            if p.sequence > sequence || p.names.first() != Some(node) {
+                return;
+            }
+            self.winners.remove(&key);
+        }
+        if self.unanswered.len() >= LIMIT {
+            self.unanswered.retain(|_, (_, until, _)| *until > now);
+            if self.unanswered.len() >= LIMIT {
+                return;
+            }
+        }
+        self.unanswered
+            .insert(key, (node.clone(), now + NO_REPLY_TTL, sequence));
+    }
+    pub fn unanswered(&self, key: &PinKey, now: u64) -> Option<Arc<str>> {
+        self.unanswered
+            .get(key)
+            .filter(|(_, until, _)| *until > now)
+            .map(|(node, _, _)| node.clone())
     }
     pub fn request_refresh(&mut self, key: &PinKey, send: impl FnOnce() -> bool) {
         if let Some(p) = self.winners.get_mut(key)
@@ -587,8 +657,13 @@ impl State {
             .read_bounded(&file, MAX_FILE)
             .ok()
             .and_then(|b| serde_json::from_slice::<Snapshot>(&b).ok())
-            .filter(|v| v.version == 1)
-            .map(|v| v.groups)
+            .filter(|v| matches!(v.version, 1 | VERSION))
+            .map(|mut v| {
+                if v.version < VERSION {
+                    v.groups.values_mut().for_each(Records::forgive);
+                }
+                v.groups
+            })
             .unwrap_or_default();
         let groups = profile
             .groups
@@ -618,7 +693,11 @@ impl State {
             .iter()
             .map(|(name, s)| (name.clone(), lock(s).snapshot()))
             .collect();
-        let bytes = Snapshot { version: 1, groups }.encode(MAX_FILE as usize)?;
+        let bytes = Snapshot {
+            version: VERSION,
+            groups,
+        }
+        .encode(MAX_FILE as usize)?;
         home.write_private(&self.file, &bytes)
     }
 }
@@ -715,6 +794,57 @@ mod tests {
             assert_eq!(g.targets["12"]["a"].weights, [3., 2.]);
         }
         assert_eq!(r.count, 12);
+    }
+
+    #[test]
+    fn local_failures_are_taken_back_and_silence_yields_to_newer_replies() {
+        let mut r = Records::default();
+        let (a, b): (Arc<str>, Arc<str>) = ("a".into(), "b".into());
+        for (node, code, now) in [(&a, 4, 100), (&b, 4, 200), (&b, 2, 100)] {
+            r.mark_failure(FailureEvent {
+                site: if code == 2 { "answered" } else { "site" },
+                target: "",
+                node,
+                code,
+                udp: false,
+                now,
+                max: 5,
+                limit: 2,
+            });
+        }
+        r.forget_failures(150);
+        assert!(r.status("site", "", "a", false, 201));
+        assert!(!r.status("site", "", "b", false, 201));
+        for (name, success, weight) in [("a", 0, 0.2), ("b", 3, 0.2), ("c", 3, 0.9)] {
+            r.targets.entry("rule".into()).or_default().insert(
+                name.into(),
+                History {
+                    success,
+                    weights: [weight, 0.],
+                    ..Default::default()
+                },
+            );
+        }
+        r.forgive();
+        assert!(!r.status("site", "", "a", false, 201));
+        assert!(r.hosts.contains_key("t/answered"));
+        assert!(!r.targets["rule"].contains_key("a"));
+        assert_eq!(r.targets["rule"]["b"].weights, [0., 0.]);
+        assert_eq!(r.targets["rule"]["c"].weights, [0.9, 0.]);
+
+        let key = PinKey::test("q", true);
+        r.pin_open(key.clone(), &a, 300, 5);
+        r.no_reply(key.clone(), &a, 301, 4);
+        r.no_reply(key.clone(), &b, 301, 9);
+        assert!(r.lookup(&key, 301).0.is_some() && r.unanswered(&key, 301).is_none());
+        r.no_reply(key.clone(), &a, 301, 5);
+        r.pin_open(key.clone(), &b, 302, 4);
+        r.no_reply(key.clone(), &b, 302, 3);
+        assert!(r.lookup(&key, 302).0.is_none());
+        assert_eq!(r.unanswered(&key, 302), Some(a));
+        assert_eq!(r.unanswered(&key, 331), None);
+        r.pin_open(key.clone(), &b, 303, 6);
+        assert_eq!(r.unanswered(&key, 304), None);
     }
 
     #[test]

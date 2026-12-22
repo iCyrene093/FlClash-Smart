@@ -7,6 +7,8 @@ use std::net::IpAddr;
 #[serde(default)]
 pub struct Sample {
     pub inner: bool,
+    /// A UDP association that sent a query and closed without any reply.
+    pub unanswered: bool,
     pub asn_ip: Option<std::net::IpAddr>,
     pub rule_count: usize,
     pub loss: f64,

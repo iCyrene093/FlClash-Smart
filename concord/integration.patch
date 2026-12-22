@@ -1728,7 +1728,7 @@ index 9665f6c6..5f90e83c 100644
          let mut table: HashMap<Arc<str>, Entry> = HashMap::new();
          let mut node_order: Vec<Arc<str>> = Vec::new();
 diff --git a/crates/group/src/outbounds/smart.rs b/crates/group/src/outbounds/smart.rs
-index af3a415a..f4e39474 100644
+index af3a415a..eb35099b 100644
 --- a/crates/group/src/outbounds/smart.rs
 +++ b/crates/group/src/outbounds/smart.rs
 @@ -45,8 +45,7 @@ fn fail_kind(err: &io::Error) -> Option<FailKind> {
@@ -1741,7 +1741,7 @@ index af3a415a..f4e39474 100644
  fn pinned(group: &Group, members: &Members) -> bool {
      group
          .shared()
-@@ -55,7 +54,137 @@ fn pinned(group: &Group, members: &Members) -> bool {
+@@ -55,7 +54,183 @@ fn pinned(group: &Group, members: &Members) -> bool {
          .is_some_and(|pin| members.find(&pin).is_some())
  }
  
@@ -1817,13 +1817,7 @@ index af3a415a..f4e39474 100644
 +            .route_info(on.group.name(), on.member, meta, host, None)?
 +            .1
 +    }
-+    pub fn smart_unpin(
-+        &self,
-+        epoch: u64,
-+        chain: &[Arc<str>],
-+        meta: &FlowMeta,
-+        host: Option<&str>,
-+    ) {
++    pub fn smart_unpin(&self, epoch: u64, chain: &[Arc<str>], meta: &FlowMeta, host: Option<&str>) {
 +        if let Some(l) = self.shared.learning.get() {
 +            for on in self.smart_on(chain) {
 +                l.route_info(on.group.name(), on.member, meta, host, Some(epoch));
@@ -1858,6 +1852,58 @@ index af3a415a..f4e39474 100644
 +        }
 +        false
 +    }
++    /// False while the resolver behind the optional ASN lookups is not answering.
++    pub fn smart_dns_ready(&self) -> bool {
++        self.shared.learning.get().is_none_or(|l| l.dns_ready())
++    }
++    pub fn smart_dns_stalled(&self, epoch: u64) {
++        if let Some(l) = self.shared.learning.get() {
++            self.shared.network.publish_on(epoch, || l.dns_stalled());
++        }
++    }
++    /// The part of `chain` from its outermost Smart group on, which flows of one client socket
++    /// must share a member of. `None` when a manual choice decides instead.
++    pub fn smart_scope<'a>(&self, chain: &'a [Arc<str>]) -> Option<&'a [Arc<str>]> {
++        let mut root = None;
++        for on in self.smart_on(chain) {
++            if pinned(on.group, &on.group.members()) {
++                return None;
++            }
++            root = Some(on.position);
++        }
++        chain.get(root?..)
++    }
++    /// A retained UDP exit must still belong to this provider snapshot and respect
++    /// the user's selections, including selectors nested inside a Smart member.
++    pub fn smart_exit_current(
++        &self,
++        chain: &[Arc<str>],
++        leaf: &Arc<dyn concord_common::Outbound>,
++        meta: &FlowMeta,
++    ) -> bool {
++        for (index, pair) in chain.windows(2).enumerate() {
++            let Some(group) = self.chain_group(&pair[1]) else {
++                return false;
++            };
++            let members = group.members();
++            let Some(member) = members.find(&pair[0]) else {
++                return false;
++            };
++            if index == 0 && !matches!(member, Node::Leaf(n) if Arc::ptr_eq(n.outbound(),leaf)) {
++                return false;
++            }
++            if group.is_smart() {
++                if pinned(group, &members) {
++                    return false;
++                }
++            } else if group.is_selectable() && group.pick(meta, None, Touch::No).name() != &*pair[0]
++            {
++                return false;
++            }
++        }
++        true
++    }
++
 +    pub fn smart_learning(&self) -> bool {
 +        self.shared.learning.get().is_some()
 +    }
@@ -1879,30 +1925,36 @@ index af3a415a..f4e39474 100644
      /// Smart groups on `chain`, innermost first.
      fn smart_on<'a>(&'a self, chain: &'a [Arc<str>]) -> impl Iterator<Item = OnChain<'a>> {
          chain
-@@ -87,6 +216,22 @@ impl Outbounds {
+@@ -87,6 +262,28 @@ impl Outbounds {
          self.smart_on(chain).next().is_some()
      }
  
++    /// Learn a failed dial. Call it only once another member reached the same destination in the
++    /// same attempt: without that, the local network or the destination may be what failed.
 +    pub fn smart_attempt_failed(
 +        &self,
 +        epoch: u64,
 +        chain: &[Arc<str>],
++        winner: &[Arc<str>],
 +        meta: &FlowMeta,
-+        err: &io::Error,
 +        elapsed: Duration,
 +    ) {
-+        if let Some(l) = self.shared.learning.get()
-+            && fail_kind(err).is_some()
-+        {
++        if let Some(l) = self.shared.learning.get() {
 +            for on in self.smart_on(chain) {
-+                l.failed(epoch, on.group.name(), on.member, meta, elapsed);
++                // Retrying within a nested group can leave an outer member unchanged.
++                if !winner
++                    .windows(2)
++                    .any(|p| &p[0] == on.member && &p[1] == on.group.name())
++                {
++                    l.failed(epoch, on.group.name(), on.member, meta, elapsed);
++                }
 +            }
 +        }
 +    }
      pub fn network_epoch(&self) -> u64 {
          self.shared.network.current()
      }
-@@ -185,7 +330,10 @@ impl Outbounds {
+@@ -185,7 +382,10 @@ impl Outbounds {
  
      pub fn network_changed(&self) {
          let now = Stamp::now();
@@ -1914,7 +1966,7 @@ index af3a415a..f4e39474 100644
              self.groups
                  .iter()
                  .filter_map(|group| Some((group, group.smart()?.state().reset_network(now))))
-@@ -197,9 +345,15 @@ impl Outbounds {
+@@ -197,9 +397,15 @@ impl Outbounds {
      }
  
      pub fn smart_retryable(err: &io::Error) -> bool {
@@ -1931,7 +1983,7 @@ index af3a415a..f4e39474 100644
          )
      }
  
-@@ -235,6 +389,58 @@ impl Outbounds {
+@@ -235,6 +441,58 @@ impl Outbounds {
          self.smart_on(chain).next().map(|on| on.member.clone())
      }
  
@@ -1990,7 +2042,7 @@ index af3a415a..f4e39474 100644
      pub fn smart_retry(
          &self,
          chain: &[Arc<str>],
-@@ -242,17 +448,50 @@ impl Outbounds {
+@@ -242,17 +500,50 @@ impl Outbounds {
          host: Option<&str>,
          tried: &[Arc<str>],
      ) -> Option<(Resolved, Arc<str>)> {
@@ -2051,7 +2103,7 @@ index af3a415a..f4e39474 100644
      }
  
      fn has_route(
-@@ -265,7 +504,7 @@ impl Outbounds {
+@@ -265,7 +556,7 @@ impl Outbounds {
          order.iter().any(|&index| {
              members.nodes().get(index).is_some_and(|node| {
                  matches!(
@@ -2060,7 +2112,7 @@ index af3a415a..f4e39474 100644
                      Resolved::Route { .. }
                  )
              })
-@@ -277,7 +516,7 @@ impl Outbounds {
+@@ -277,7 +568,7 @@ impl Outbounds {
          &self,
          on: &OnChain<'_>,
          members: &Members,
@@ -2069,7 +2121,7 @@ index af3a415a..f4e39474 100644
          meta: &FlowMeta,
          host: Option<&str>,
          touch: Touch,
-@@ -293,7 +532,7 @@ impl Outbounds {
+@@ -293,7 +584,7 @@ impl Outbounds {
                  provider_chain: walked_providers,
                  exit_group,
                  udp,
@@ -2078,7 +2130,7 @@ index af3a415a..f4e39474 100644
              else {
                  continue;
              };
-@@ -303,9 +542,16 @@ impl Outbounds {
+@@ -303,9 +594,16 @@ impl Outbounds {
                  .find(|group| group.is_load_balance())
                  .map(|group| group.name().clone())
                  .or(exit_group);
@@ -2141,7 +2193,7 @@ index ee54c260..8ee0859d 100644
      }
  }
 diff --git a/crates/group/src/smart/mod.rs b/crates/group/src/smart/mod.rs
-index 17662dcb..616d4ab9 100644
+index 17662dcb..383970e7 100644
 --- a/crates/group/src/smart/mod.rs
 +++ b/crates/group/src/smart/mod.rs
 @@ -4,25 +4,40 @@
@@ -2185,7 +2237,7 @@ index 17662dcb..616d4ab9 100644
  
  use std::sync::Arc;
  use std::sync::atomic::{AtomicU64, Ordering};
-@@ -158,6 +173,56 @@ impl SmartState {
+@@ -158,6 +173,58 @@ impl SmartState {
          } else {
              book.is_synced(candidates)
          };
@@ -2199,12 +2251,14 @@ index 17662dcb..616d4ab9 100644
 +                return (i, finish(&mut book, touch, actions));
 +            }
 +            actions.revoke_pin |= touch && pin.is_some_and(|p| candidates.index_of(p).is_some());
++            let demoted = |i: usize| is_demoted(&book, now, site, candidates.name(i));
 +            // Falling back to the unrestricted default could select a TCP-only
 +            // member when every UDP candidate has been temporarily ejected.
 +            if let Some(i) = order
 +                .iter()
 +                .copied()
-+                .find(|i| live(*i))
++                .find(|i| live(*i) && !demoted(*i))
++                .or_else(|| order.iter().copied().find(|i| live(*i)))
 +                .or_else(|| site.is_none().then(|| order.first().copied()).flatten())
 +            {
 +                if touch {
@@ -2242,7 +2296,29 @@ index 17662dcb..616d4ab9 100644
          let tolerance = f64::from(settings.tolerance_ms);
          let summarize = |book: &Book, runner_up| {
              select::summarize(
-@@ -455,6 +520,23 @@ impl SmartState {
+@@ -253,6 +320,21 @@ impl SmartState {
+         (index, finish(&mut book, touch, actions))
+     }
+ 
++    /// The first ranked member when the site has demoted every ranked one.
++    pub(super) fn demoted_winner(
++        &self,
++        now: Stamp,
++        candidates: &CandidateView<'_>,
++    ) -> Option<Arc<str>> {
++        let (order, site) = (candidates.order.as_ref()?, candidates.site.as_deref()?);
++        let book = lock(&self.book);
++        order
++            .iter()
++            .all(|&i| is_demoted(&book, now, Some(site), candidates.name(i)))
++            .then(|| candidates.name(*order.first()?).cloned())
++            .flatten()
++    }
++
+     #[cfg(test)]
+     pub fn default_index(&self, now: Stamp, candidates: &CandidateView<'_>) -> usize {
+         let book = lock(&self.book);
+@@ -455,6 +537,27 @@ impl SmartState {
          exclude: &[Arc<str>],
      ) -> Vec<usize> {
          let book = lock(&self.book);
@@ -2252,7 +2328,7 @@ index 17662dcb..616d4ab9 100644
 +            let aligned = book.is_synced(candidates);
 +            let ejected = |i| select::is_ejected(&book.nodes, aligned, i, candidates.name(i), now);
 +            let all_ejected = order.iter().copied().all(ejected);
-+            return order
++            let mut order: Vec<usize> = order
 +                .iter()
 +                .copied()
 +                .filter(|&i| {
@@ -2262,12 +2338,33 @@ index 17662dcb..616d4ab9 100644
 +                            .is_some_and(|name| !exclude.contains(name))
 +                })
 +                .collect();
++            // Stable, so members the site stopped answering through only go last.
++            let site = candidates.site.as_deref();
++            order.sort_by_key(|&i| is_demoted(&book, now, site, candidates.name(i)));
++            return order;
 +        }
          let rows = select::rows(&book.nodes, now, candidates, self.settings.half_life);
          let open = |row: &Row<'_>| !exclude.contains(row.name);
          let tolerance = f64::from(self.settings.tolerance_ms);
+@@ -528,6 +631,16 @@ impl SmartState {
+     }
+ }
+ 
++/// Whether `site` stopped answering through `node`. A site that failed through several members is a
++/// problem of its own and moves nobody.
++fn is_demoted(book: &Book, now: Stamp, site: Option<&str>, node: Option<&Arc<str>>) -> bool {
++    site.zip(node).is_some_and(|(site, node)| {
++        book.sites
++            .live(site, now)
++            .is_some_and(|entry| !entry.problem && entry.is_demoted(node))
++    })
++}
++
+ fn finish(book: &mut Book, touch: bool, actions: Actions) -> Actions {
+     if touch {
+         book.finish(actions)
 diff --git a/crates/group/src/smart/owner.rs b/crates/group/src/smart/owner.rs
-index 4e128401..3f952456 100644
+index 4e128401..c8597397 100644
 --- a/crates/group/src/smart/owner.rs
 +++ b/crates/group/src/smart/owner.rs
 @@ -84,6 +84,8 @@ fn scores(
@@ -2296,7 +2393,7 @@ index 4e128401..3f952456 100644
      pub fn len(&self) -> usize {
          self.members.nodes().len()
      }
-@@ -203,9 +210,17 @@ impl Owner {
+@@ -203,9 +210,19 @@ impl Owner {
          host: Option<&str>,
          touch: Touch,
      ) -> usize {
@@ -2308,15 +2405,17 @@ index 4e128401..3f952456 100644
 +        if let Some(index) = pin.as_deref().and_then(|name| members.index_of(name)) {
 +            return index;
 +        }
-+        let candidates = self.ranked(group, members, flow, host, None);
-+        let site = candidates
-+            .site
-+            .clone()
-+            .or_else(|| Outbounds::smart_site(flow, host));
++        let mut candidates = self.ranked(group, members, flow, host, None);
++        // The cached winner hides the other members. Look past one that this
++        // site has stopped answering through.
++        if let Some(winner) = self.state.demoted_winner(Stamp::now(), &candidates) {
++            candidates = self.ranked(group, members, flow, host, Some((&*winner, true)));
++        }
++        let site = candidates.site.clone();
          let touch = touch == Touch::Yes;
          let (index, actions) = self.state.pick(
              Stamp::now(),
-@@ -220,6 +235,28 @@ impl Owner {
+@@ -220,6 +237,31 @@ impl Owner {
          index
      }
  
@@ -2339,13 +2438,16 @@ index 4e128401..3f952456 100644
 +                retry,
 +            );
 +        }
++        if candidates.site.is_none() {
++            candidates.site = Outbounds::smart_site(flow, host);
++        }
 +        candidates
 +    }
 +
      /// See `SmartState::next_change`; for the member `Group::now` shows.
      pub fn next_change(&self, group: &Group) -> Option<Duration> {
          let members = group.members();
-@@ -242,6 +279,8 @@ impl Owner {
+@@ -242,6 +284,8 @@ impl Owner {
              && table.members_id == members_id
          {
              return CandidateView {
@@ -2354,7 +2456,7 @@ index 4e128401..3f952456 100644
                  members,
                  base_scores: Arc::clone(&table.base_scores),
              };
-@@ -267,6 +306,8 @@ impl Owner {
+@@ -267,6 +311,8 @@ impl Owner {
              });
          }
          CandidateView {
@@ -2363,7 +2465,7 @@ index 4e128401..3f952456 100644
              members,
              base_scores,
          }
-@@ -464,6 +505,8 @@ mod fixtures {
+@@ -464,6 +510,8 @@ mod fixtures {
                  health.get(index)?.delays_for(url)
              });
              CandidateView {
@@ -2805,10 +2907,19 @@ index 19e20bbb..2afc0218 100644
              cached_only: false,
          }
 diff --git a/crates/tunnel/src/route.rs b/crates/tunnel/src/route.rs
-index 3d8b2df1..5c8134c1 100644
+index 3d8b2df1..d7951f0a 100644
 --- a/crates/tunnel/src/route.rs
 +++ b/crates/tunnel/src/route.rs
-@@ -66,6 +66,7 @@ fn rule_request(flow: &FlowState, state: &RouteState) -> RuleScriptRequest {
+@@ -23,6 +23,8 @@ use crate::flow::FlowState;
+ use crate::runtime::{LiveOptions, Runtime};
+ 
+ const DNS_TIMEOUT: Duration = Duration::from_secs(5);
++/// The ASN lookup only refines the learning key, so it may not hold a flow for long.
++const ASN_DNS_TIMEOUT: Duration = Duration::from_secs(1);
+ 
+ /// A script's own requests go out as the core's, which are not asked, so no rule script
+ /// waits on a run of itself.
+@@ -66,6 +68,7 @@ fn rule_request(flow: &FlowState, state: &RouteState) -> RuleScriptRequest {
      }
  }
  
@@ -2816,7 +2927,7 @@ index 3d8b2df1..5c8134c1 100644
  pub(crate) struct MatchedRule {
      pub type_name: Arc<str>,
      pub payload: Arc<str>,
-@@ -73,6 +74,7 @@ pub(crate) struct MatchedRule {
+@@ -73,6 +76,7 @@ pub(crate) struct MatchedRule {
  }
  
  /// What the joined network took the flow for.
@@ -2824,7 +2935,7 @@ index 3d8b2df1..5c8134c1 100644
  pub(crate) enum MeshClaim {
      /// The address dialed and reported.
      Addr(IpAddr),
-@@ -80,6 +82,7 @@ pub(crate) enum MeshClaim {
+@@ -80,6 +84,7 @@ pub(crate) enum MeshClaim {
      Name(Arc<str>),
  }
  
@@ -2832,7 +2943,7 @@ index 3d8b2df1..5c8134c1 100644
  pub(crate) struct Decision {
      pub target: String,
      pub leaf: Arc<dyn Outbound>,
-@@ -300,12 +303,26 @@ async fn decide(
+@@ -300,12 +305,26 @@ async fn decide(
      live: &LiveOptions,
      touch: Touch,
  ) -> io::Result<Decision> {
@@ -2859,7 +2970,7 @@ index 3d8b2df1..5c8134c1 100644
          return resolve_named(runtime, flow, host_key, touch, &name);
      }
  
-@@ -337,7 +354,10 @@ async fn decide(
+@@ -337,7 +356,10 @@ async fn decide(
  
      match live.mode {
          TunnelMode::Direct => return resolve_named(runtime, flow, host_key, touch, "DIRECT"),
@@ -2871,7 +2982,7 @@ index 3d8b2df1..5c8134c1 100644
          TunnelMode::Rule => {}
      }
  
-@@ -455,6 +475,17 @@ async fn walk_rules<'a>(
+@@ -455,6 +477,17 @@ async fn walk_rules<'a>(
      loop {
          match run.step(&flow.meta, &state, &ctx) {
              Step::Done => {
@@ -2889,7 +3000,7 @@ index 3d8b2df1..5c8134c1 100644
                  return resolve_named(runtime, flow, host_key, touch, "DIRECT");
              }
              Step::NeedIp => {
-@@ -479,6 +510,18 @@ async fn walk_rules<'a>(
+@@ -479,6 +512,18 @@ async fn walk_rules<'a>(
                  state.scripts.push((id, matched));
              }
              Step::Candidate { target, rule } => {
@@ -2908,7 +3019,7 @@ index 3d8b2df1..5c8134c1 100644
                  // A route that is taken is walked again below when the walk counts, so the
                  // chains of this one would be dropped.
                  let look = |name: &str| match touch {
-@@ -576,6 +619,49 @@ fn every(ips: &LookupIps) -> impl Iterator<Item = IpAddr> + '_ {
+@@ -576,6 +621,54 @@ fn every(ips: &LookupIps) -> impl Iterator<Item = IpAddr> + '_ {
      ips.v4.iter().chain(&ips.v6).copied()
  }
  
@@ -2941,13 +3052,18 @@ index 3d8b2df1..5c8134c1 100644
 +        || ctx.host.is_empty()
 +        || flow.ip_resolved
 +        || flow.meta.inbound.kind == concord_common::InboundKind::Inner
++        || !runtime.outbounds.smart_dns_ready()
 +    {
 +        return;
 +    }
 +    let host = ctx.host.clone();
++    let epoch = runtime.outbounds.network_epoch();
 +    let lookup = runtime.dns_lookup(flow, &host, IpVersion::Dual, Initiator::Rule);
-+    let (found, queries) = traced(timeout(DNS_TIMEOUT, lookup)).await;
++    let (found, queries) = traced(timeout(ASN_DNS_TIMEOUT, lookup)).await;
 +    flow.note_queries(queries);
++    if found.is_err() {
++        runtime.outbounds.smart_dns_stalled(epoch);
++    }
 +    if let Ok(Ok(ips)) = found
 +        && let Some(ctx) = flow.meta.inbound.smart_destination.as_mut()
 +    {
@@ -2959,7 +3075,7 @@ index 3d8b2df1..5c8134c1 100644
      flow.ip_resolved = true;
      let Some(host) = flow.host.clone() else {
 diff --git a/crates/tunnel/src/smart.rs b/crates/tunnel/src/smart.rs
-index aa3778c6..45042098 100644
+index aa3778c6..7414c29a 100644
 --- a/crates/tunnel/src/smart.rs
 +++ b/crates/tunnel/src/smart.rs
 @@ -5,7 +5,7 @@ use std::sync::Arc;
@@ -2971,16 +3087,21 @@ index aa3778c6..45042098 100644
  use concord_net::{Direction, Meter, RelayEnd, RelayOutcome};
  use concord_platform::is_local_exhaustion;
  use tokio::time::{Instant, timeout_at};
-@@ -17,8 +17,6 @@ use crate::runtime::{Inner, Runtime};
+@@ -17,9 +17,11 @@ use crate::runtime::{Inner, Runtime};
  use crate::table::Tracked;
  use crate::tcp::{DIAL_TIMEOUT, Dialed, FailedDial, dial_once};
  
 -/// The first attempt plus at most four more.
 -const MAX_ATTEMPTS: usize = 5;
  const TLS_RECORD: u8 = 0x16;
++const LATER_WIDTH: usize = 2;
++/// A dial cut off by the overall deadline counts against its member after this long, or after
++/// the member's own estimate.
++const FAIR_DIAL: Duration = Duration::from_secs(1);
  
  pub(crate) struct SmartMeter<'a> {
-@@ -27,6 +25,10 @@ pub(crate) struct SmartMeter<'a> {
+     pub tracked: &'a Arc<Tracked>,
+@@ -27,6 +29,10 @@ pub(crate) struct SmartMeter<'a> {
  }
  
  impl Meter for SmartMeter<'_> {
@@ -2991,7 +3112,7 @@ index aa3778c6..45042098 100644
      fn on_upload(&self, bytes: u64) {
          self.tracked.uploaded(bytes);
          self.flow.on_upload();
-@@ -77,7 +79,7 @@ fn budget_ran_out(err: &io::Error, deadline: Instant, overall: Instant, now: Ins
+@@ -77,7 +83,7 @@ fn budget_ran_out(err: &io::Error, deadline: Instant, overall: Instant, now: Ins
  /// What a dial's failure is judged against, read as the dial begins.
  #[derive(Clone, Copy)]
  pub(crate) struct Before {
@@ -3000,29 +3121,22 @@ index aa3778c6..45042098 100644
      proxied: u64,
  }
  
-@@ -118,14 +120,7 @@ struct Attempt<'a> {
-     inner: &'a Inner,
-     runtime: &'a Runtime,
+@@ -120,14 +126,6 @@ struct Attempt<'a> {
      site: Option<&'a str>,
--}
--
+ }
+ 
 -/// An attempt cut short by its own budget, held until the flow's later attempts say what it meant.
 -struct Slow {
 -    chain: Box<[Arc<str>]>,
 -    kind: OutboundKind,
 -    elapsed: Duration,
 -    before: Before,
-+    meta: concord_common::FlowMeta,
- }
- 
+-}
+-
  impl Attempt<'_> {
-@@ -171,150 +166,481 @@ impl Attempt<'_> {
-         corroborated: bool,
-     ) {
-         let outbounds = &self.runtime.outbounds;
-+        if before.epoch == outbounds.network_epoch() {
-+            outbounds.smart_attempt_failed(before.epoch, chain, &self.meta, err, elapsed);
-+        }
+     fn connected(
+         &self,
+@@ -174,147 +172,538 @@ impl Attempt<'_> {
          outbounds.smart_dial_failed(before.epoch, chain, self.site, err, elapsed, corroborated);
          outbounds.note_dial_failed(chain, kind, Network::Tcp, err);
      }
@@ -3085,14 +3199,24 @@ index aa3778c6..45042098 100644
 +pub(crate) struct TunnelRetry {
 +    pub(crate) deadline: Instant,
 +    round: usize,
++    swept: bool,
 +}
 +impl TunnelRetry {
 +    pub(crate) fn new(limit: Duration) -> Self {
 +        Self {
 +            deadline: Instant::now() + limit,
 +            round: 0,
++            swept: false,
          }
      }
++    /// How many members the next round may dial. Once a whole list has failed, repeating it in
++    /// full only multiplies dials, while its head still notices a network that came back.
++    fn width(&self) -> usize {
++        if self.swept { LATER_WIDTH } else { usize::MAX }
++    }
++    fn dialed(&mut self, attempts: usize) {
++        self.swept |= attempts > LATER_WIDTH;
++    }
 +    pub(crate) async fn next(
 +        &mut self,
 +        out: &Outbounds,
@@ -3145,6 +3269,14 @@ index aa3778c6..45042098 100644
 +    }
 +}
 +
++/// Why one association attempt ended.
++pub(crate) struct Missed {
++    pub error: io::Error,
++    pub retry: bool,
++    /// How long the outbound took, when it is what failed.
++    pub dialed: Option<Duration>,
++}
++
 +/// Race association handshakes only. Poll them in this task so that a
 +/// successful NAT publication returns immediately, before another candidate
 +/// can publish or send. Dropping the other futures releases their slot guards.
@@ -3156,7 +3288,7 @@ index aa3778c6..45042098 100644
 +    start: impl Fn(Decision, Instant) -> F,
 +) -> io::Result<T>
 +where
-+    F: Future<Output = Result<T, (io::Error, bool)>>,
++    F: Future<Output = Result<T, Missed>>,
 +{
 +    let mut policy = TunnelRetry::new(limit);
 +    let host = flow.host.as_deref();
@@ -3166,19 +3298,26 @@ index aa3778c6..45042098 100644
 +        // The first pick already honored the cache. Rank alternatives for
 +        // this flow without evicting that winner or overriding a manual pin.
 +        let plan = out.smart_retries(&first.chain, &flow.meta, host, &tried, true);
-+        let count = plan.as_ref().map_or(1, SmartRetries::total);
++        let count = plan
++            .as_ref()
++            .map_or(1, SmartRetries::total)
++            .min(policy.width());
 +        // Preserve sequential retries on a lone NAT route. Internal
 +        // callers have no outer retry and only try distinct alternatives.
-+        let mut repeats =
-+            if count == 1 && flow.meta.inbound.kind != concord_common::InboundKind::Inner {
-+                SmartRetries::udp_attempts(count) - 1
-+            } else {
-+                0
-+            };
++        let mut repeats = if count == 1
++            && !policy.swept
++            && flow.meta.inbound.kind != concord_common::InboundKind::Inner
++        {
++            SmartRetries::udp_attempts(count) - 1
++        } else {
++            0
++        };
 +        let mut route = Some(first.clone());
 +        let mut stop = None;
 +        let mut pending = Vec::new();
 +        let mut last = None;
++        let mut attempts = 0;
++        let mut missed: Vec<(Box<[Arc<str>]>, Duration)> = Vec::new();
 +        while route.is_some() || !pending.is_empty() {
 +            let mut wake = policy.deadline;
 +            if let Some(candidate) = route.take() {
@@ -3193,10 +3332,14 @@ index aa3778c6..45042098 100644
 +                    let slots = (count - tried.len() + 1).min(SmartRetries::MAX_ATTEMPTS);
 +                    wake = now + estimate.min((policy.deadline - now) / slots as u32);
 +                }
-+                pending.push(Box::pin(start(candidate, policy.deadline)));
++                attempts += 1;
++                pending.push((
++                    candidate.chain.clone(),
++                    Box::pin(start(candidate, policy.deadline)),
++                ));
 +            }
 +            let ready = std::future::poll_fn(|cx| {
-+                for (i, attempt) in pending.iter_mut().enumerate() {
++                for (i, (_, attempt)) in pending.iter_mut().enumerate() {
 +                    if let std::task::Poll::Ready(result) = attempt.as_mut().poll(cx) {
 +                        return std::task::Poll::Ready((i, result));
 +                    }
@@ -3204,9 +3347,26 @@ index aa3778c6..45042098 100644
 +                std::task::Poll::Pending
 +            });
 +            match timeout_at(wake, ready).await {
-+                Ok((_, Ok(session))) => return Ok(session),
-+                Ok((i, Err((err, retry)))) => {
-+                    drop(pending.swap_remove(i));
++                Ok((i, Ok(session))) => {
++                    let (winner, _) = pending.swap_remove(i);
++                    // Internal associations never fed the learned history.
++                    if flow.meta.inbound.kind != concord_common::InboundKind::Inner {
++                        for (chain, elapsed) in missed.iter().filter(|(c, _)| *c != winner) {
++                            out.smart_attempt_failed(epoch, chain, &winner, &flow.meta, *elapsed);
++                        }
++                    }
++                    return Ok(session);
++                }
++                Ok((
++                    i,
++                    Err(Missed {
++                        error: err,
++                        retry,
++                        dialed,
++                    }),
++                )) => {
++                    let (chain, _) = pending.swap_remove(i);
++                    missed.extend(dialed.map(|elapsed| (chain, elapsed)));
 +                    // The selected LB member can change after a preview. A
 +                    // capability mismatch is neither a node failure nor a
 +                    // reason to redial the same unsupported route.
@@ -3245,6 +3405,7 @@ index aa3778c6..45042098 100644
 +            return Err(err);
 +        }
 +        out.smart_unpin(epoch, &first.chain, &flow.meta, host);
++        policy.dialed(attempts);
 +        let Some(next) = policy.next(out, flow, &first).await else {
 +            return Err(last.unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
 +        };
@@ -3304,7 +3465,7 @@ index aa3778c6..45042098 100644
 +            decision.clone(),
 +            dst.clone(),
 +            upstream.clone(),
-+            retry.deadline,
++            &mut retry,
 +        )
 +        .await
 +        {
@@ -3343,8 +3504,9 @@ index aa3778c6..45042098 100644
 +    decision: Decision,
 +    dst: Address,
 +    upstream: Option<Upstream<'_>>,
-+    overall: Instant,
++    policy: &mut TunnelRetry,
 +) -> Result<Dialed, FailedDial> {
++    let (overall, width) = (policy.deadline, policy.width());
 +    let out = &runtime.outbounds;
 +    let epoch = out.network_epoch();
 +    let site = Outbounds::smart_site(&flow.meta, flow.host.as_deref());
@@ -3353,7 +3515,6 @@ index aa3778c6..45042098 100644
 +        inner,
 +        runtime,
 +        site: site.as_deref(),
-+        meta: flow.meta.clone(),
 +    };
 +    let mut tried: Vec<_> = out.smart_member(&decision.chain).into_iter().collect();
 +    // Internal callers have no outer retry to clear a cached winner
@@ -3369,8 +3530,10 @@ index aa3778c6..45042098 100644
 +    );
 +    let mut last = None;
 +    let mut pending = Vec::new();
++    // Failures so far. Only a member that connects tells them from a local outage.
++    let mut missed: Vec<(u64, Box<[Arc<str>]>, Duration)> = Vec::new();
 +    for round in 0..SmartRetries::MAX_ATTEMPTS {
-+        let total = plan.as_ref().map_or(1, SmartRetries::total);
++        let total = plan.as_ref().map_or(1, SmartRetries::total).min(width);
 +        let pinned = plan.as_ref().is_none_or(|p| p.pinned);
 +        let bounds = SmartRetries::tcp_batch(total, round, pinned);
 +        let mut more = bounds.end < total && round + 1 < SmartRetries::MAX_ATTEMPTS;
@@ -3513,15 +3676,25 @@ index aa3778c6..45042098 100644
 +                }
 +                Err(err) => return Err(FailedDial::logged(flow, decision, err)),
 +            };
-+            drop(pending.swap_remove(i));
++            let (slow, _) = pending.swap_remove(i);
 +            match result {
 +                Ok(remote) => {
++                    for (epoch, chain, elapsed) in &missed {
++                        out.smart_attempt_failed(*epoch, chain, &route.chain, &flow.meta, *elapsed);
++                    }
 +                    // As in native Smart, an independently successful
 +                    // sibling corroborates a dial that outlived its budget.
 +                    for (slow, _) in pending {
 +                        if let Some((before, started, limit, chain, kind)) = slow
 +                            && started.elapsed() >= limit
 +                        {
++                            out.smart_attempt_failed(
++                                before.epoch,
++                                &chain,
++                                &route.chain,
++                                &flow.meta,
++                                started.elapsed(),
++                            );
 +                            attempt.report(
 +                                &chain,
 +                                kind,
@@ -3539,10 +3712,13 @@ index aa3778c6..45042098 100644
 +                }
 +                Err(err) if !Outbounds::smart_retryable(&err) => stop = Some((route, err)),
 +                Err(err) => {
-+                    if let Some(before) = before
-+                        && Instant::now() < overall
-+                    {
-+                        attempt.report_failure(&route, &err, elapsed, before);
++                    if let Some(before) = before {
++                        missed.push((before.epoch, route.chain.clone(), elapsed));
++                        // A late dial that the overall deadline cut short proves nothing.
++                        let fair = slow.map_or(FAIR_DIAL, |(_, _, limit, ..)| limit);
++                        if Instant::now() < overall || elapsed >= fair {
++                            attempt.report_failure(&route, &err, elapsed, before);
++                        }
 +                    }
 +                    last = Some((route, err));
 +                    if batch == round {
@@ -3609,6 +3785,7 @@ index aa3778c6..45042098 100644
 -        tried.push(member);
      }
 +    out.smart_unpin(epoch, &decision.chain, &flow.meta, host.as_deref());
++    policy.dialed(tried.len());
 +    let (route, err) = last.unwrap_or_else(|| (decision, io::ErrorKind::TimedOut.into()));
 +    Err(FailedDial::logged(flow, route, err))
  }
@@ -3753,7 +3930,7 @@ index 1c311045..a2582cc2 100644
                  listed: AtomicBool::new(false),
                  retired: Mutex::new(false),
 diff --git a/crates/tunnel/src/tcp.rs b/crates/tunnel/src/tcp.rs
-index 16e4488a..b0a63c5c 100644
+index 16e4488a..54216640 100644
 --- a/crates/tunnel/src/tcp.rs
 +++ b/crates/tunnel/src/tcp.rs
 @@ -45,6 +45,10 @@ const FIRST_BYTES_MAX: usize = 4 * 1024;
@@ -3788,7 +3965,7 @@ index 16e4488a..b0a63c5c 100644
      let stream = Box::new(MeteredStream::new(remote, registration));
      Ok((stream, decision, flow))
  }
-@@ -522,27 +531,55 @@ pub(crate) async fn associate_inner(
+@@ -522,27 +531,59 @@ pub(crate) async fn associate_inner(
      own: Own<'_>,
  ) -> io::Result<Arc<dyn PacketSession>> {
      let mut flow = own.flow(Network::Udp, runtime)?;
@@ -3833,7 +4010,11 @@ index 16e4488a..b0a63c5c 100644
 +                Ok((session, sent)) => Ok((decision, session, sent, started.elapsed())),
 +                Err(err) => {
 +                    let retry = decision.smart && concord_group::Outbounds::smart_retryable(&err);
-+                    Err((err, retry))
++                    Err(smart::Missed {
++                        error: err,
++                        retry,
++                        dialed: None,
++                    })
 +                }
 +            }
 +        }
@@ -3846,7 +4027,7 @@ index 16e4488a..b0a63c5c 100644
 +    } else {
 +        dial(decision, Instant::now() + DIAL_TIMEOUT)
 +            .await
-+            .map_err(|(err, _)| err)?
++            .map_err(|missed| missed.error)?
      };
      flow.timing.mark(ConnStep::DialEnd);
      let destination = server_host(&decision.leaf.info().addr);
@@ -3860,11 +4041,212 @@ index 16e4488a..b0a63c5c 100644
      Ok(Arc::new(MeteredSession {
          inner: session,
          registration,
+diff --git a/crates/tunnel/src/udp/affinity.rs b/crates/tunnel/src/udp/affinity.rs
+new file mode 100644
+index 00000000..afa99dd3
+--- /dev/null
++++ b/crates/tunnel/src/udp/affinity.rs
+@@ -0,0 +1,159 @@
++//! One client socket keeps one exit per Smart group. The group ranks members per destination, but
++//! peers that see a socket behind two addresses break STUN, calls and games. mihomo routes each
++//! source once in its NAT table, so Smart never splits a socket there.
++
++use concord_common::ConnRecord;
++use concord_group::Outbounds;
++use dashmap::mapref::entry::Entry;
++
++use super::*;
++
++/// How long a socket holds to an exit that has not answered yet.
++const UNPROVEN: Duration = ASSOCIATE_TIMEOUT;
++
++#[derive(Clone, Debug, PartialEq, Eq, Hash)]
++pub(super) struct AffinityKey {
++    src: SocketAddr,
++    conn: u64,
++    /// The chain from the outermost Smart group on, so other rules keep their own exits.
++    scope: Box<[Arc<str>]>,
++}
++
++pub(super) struct Affinity {
++    outbounds: Weak<Outbounds>,
++    epoch: u64,
++    since: Instant,
++    record: Option<Weak<ConnRecord>>,
++    leaf: Weak<dyn Outbound>,
++    direct: bool,
++    chain: Box<[Arc<str>]>,
++    provider_chain: Box<[Arc<str>]>,
++    exit_group: Option<Arc<str>>,
++}
++
++impl Affinity {
++    fn of(outbounds: &Arc<Outbounds>, epoch: u64, decision: &Decision) -> Self {
++        Affinity {
++            outbounds: Arc::downgrade(outbounds),
++            epoch,
++            since: Instant::now(),
++            record: None,
++            leaf: Arc::downgrade(&decision.leaf),
++            direct: decision.direct,
++            chain: decision.chain.clone(),
++            provider_chain: decision.provider_chain.clone(),
++            exit_group: decision.exit_group.clone(),
++        }
++    }
++
++    fn open(&self) -> Option<Arc<ConnRecord>> {
++        self.record
++            .as_ref()?
++            .upgrade()
++            .filter(|record| !record.is_closed())
++    }
++
++    /// An exit that never answered lets go, so a client that keeps its socket can still move.
++    pub(super) fn holds(&self) -> bool {
++        let pending = self.since.elapsed() < UNPROVEN;
++        if self.record.is_none() {
++            return pending;
++        }
++        self.open()
++            .is_some_and(|record| pending || record.download.load(Ordering::Relaxed) > 0)
++    }
++
++    fn leaf_for(&self, outbounds: &Arc<Outbounds>, epoch: u64) -> Option<Arc<dyn Outbound>> {
++        (std::ptr::eq(self.outbounds.as_ptr(), Arc::as_ptr(outbounds))
++            && self.epoch == epoch
++            && self.holds())
++        .then(|| self.leaf.upgrade())
++        .flatten()
++    }
++
++    fn apply(&self, leaf: Arc<dyn Outbound>, decision: &mut Decision) {
++        decision.leaf = leaf;
++        decision.direct = self.direct;
++        decision.carried = Default::default();
++        decision.chain = self.chain.clone();
++        decision.provider_chain = self.provider_chain.clone();
++        decision.exit_group = self.exit_group.clone();
++    }
++}
++
++impl UdpNat {
++    fn affinity_key(
++        outbounds: &Outbounds,
++        id: &FlowId,
++        decision: &Decision,
++    ) -> Option<AffinityKey> {
++        if !decision.smart || decision.claim.is_some() {
++            return None;
++        }
++        Some(AffinityKey {
++            src: id.src,
++            conn: id.conn,
++            scope: outbounds.smart_scope(&decision.chain)?.into(),
++        })
++    }
++
++    /// Moves `decision` to the exit this socket already uses, or claims its own for the flows that
++    /// start before it is up.
++    pub(super) fn keep_exit(
++        &self,
++        outbounds: &Arc<Outbounds>,
++        id: &FlowId,
++        decision: &mut Decision,
++        meta: &concord_common::FlowMeta,
++    ) {
++        let Some(key) = Self::affinity_key(outbounds, id, decision) else {
++            return;
++        };
++        let epoch = outbounds.network_epoch();
++        match self.affinity.entry(key) {
++            Entry::Occupied(mut entry) => {
++                let held = entry.get();
++                if let Some(leaf) = held.leaf_for(outbounds, epoch)
++                    && outbounds.smart_exit_current(&held.chain, &leaf, meta)
++                {
++                    held.apply(leaf, decision);
++                } else {
++                    entry.insert(Affinity::of(outbounds, epoch, decision));
++                }
++            }
++            Entry::Vacant(entry) => {
++                entry.insert(Affinity::of(outbounds, epoch, decision));
++            }
++        }
++    }
++
++    /// Records the exit that came up, which a retry may have changed.
++    pub(super) fn exit_opened(
++        &self,
++        outbounds: &Arc<Outbounds>,
++        id: &FlowId,
++        decision: &Decision,
++        session: &Session,
++        epoch: u64,
++    ) {
++        if epoch != outbounds.network_epoch() {
++            return;
++        }
++        let Some(key) = Self::affinity_key(outbounds, id, decision) else {
++            return;
++        };
++        let mut own = Affinity::of(outbounds, epoch, decision);
++        own.record = Some(Arc::downgrade(&session.registration.tracked().record));
++        match self.affinity.entry(key) {
++            Entry::Occupied(mut entry) => {
++                let held = entry.get();
++                if held.open().is_none() || held.leaf_for(outbounds, epoch).is_none() {
++                    entry.insert(own);
++                }
++            }
++            Entry::Vacant(entry) => {
++                entry.insert(own);
++            }
++        }
++    }
++}
+diff --git a/crates/tunnel/src/udp/mod.rs b/crates/tunnel/src/udp/mod.rs
+index 058a79a1..fc389463 100644
+--- a/crates/tunnel/src/udp/mod.rs
++++ b/crates/tunnel/src/udp/mod.rs
+@@ -47,6 +47,7 @@ use crate::table::{Registration, Tracked};
+ use crate::target::datagram_target;
+ use crate::tcp::{failed_record, new_record, server_host};
+ 
++mod affinity;
+ mod assoc;
+ mod batch;
+ mod idle;
 diff --git a/crates/tunnel/src/udp/nat.rs b/crates/tunnel/src/udp/nat.rs
-index 4d086f17..fe44c390 100644
+index 4d086f17..509a5f9d 100644
 --- a/crates/tunnel/src/udp/nat.rs
 +++ b/crates/tunnel/src/udp/nat.rs
-@@ -497,25 +497,73 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
+@@ -1,6 +1,7 @@
+ use dashmap::mapref::entry::Entry;
+ use tokio::task::coop::consume_budget;
+ 
++use super::affinity::{Affinity, AffinityKey};
+ use super::session::{aborted, dispatch, send};
+ use super::*;
+ 
+@@ -55,6 +56,7 @@ pub(crate) struct UdpNat {
+     /// The flows by the sweep tick each was queued under, in queueing order within a tick.
+     pub(super) recency: Mutex<BTreeMap<u32, VecDeque<Recent>>>,
+     pub(super) slots: DashMap<SessionKey, SessionSlot>,
++    pub(super) affinity: DashMap<AffinityKey, Affinity>,
+     /// Counts the idle sweep's ticks.
+     pub(super) clock: AtomicU32,
+     pub(super) scanning: AtomicBool,
+@@ -84,6 +86,7 @@ impl UdpNat {
+             flows: DashMap::default(),
+             recency: Mutex::default(),
+             slots: DashMap::default(),
++            affinity: DashMap::default(),
+             clock: AtomicU32::default(),
+             scanning: AtomicBool::default(),
+             #[cfg(test)]
+@@ -497,25 +500,94 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
              tracing::warn!("[UDP] Parse metadata failed: {err}");
          })?;
  
@@ -3909,9 +4291,16 @@ index 4d086f17..fe44c390 100644
 +        return connect_and_flush(inner, &init.runtime, &init.flow, &init.id, &spec).await;
 +    }
 +
++    let epoch = init.runtime.outbounds.network_epoch();
++    inner.nat.keep_exit(
++        &init.runtime.outbounds,
++        &init.id,
++        &mut decision,
++        &init.state.meta,
++    );
 +    let init = &*init;
 +    let live = &live;
-+    let (session, target) = crate::smart::associate_udp(
++    let (session, target, decision) = crate::smart::associate_udp(
 +        &init.runtime.outbounds,
 +        &init.state,
 +        decision,
@@ -3922,13 +4311,15 @@ index 4d086f17..fe44c390 100644
 +            let (target, queries) =
 +                concord_common::query_trail::traced(timeout_at(deadline, preparing)).await;
 +            state.note_queries(queries);
-+            let (target, via) = target
-+                .map_err(io::Error::from)
-+                .and_then(|r| r)
-+                .map_err(|err| {
-+                    let retry = decision.smart && concord_group::Outbounds::smart_retryable(&err);
-+                    (err, retry)
-+                })?;
++            let (target, via) =
++                target
++                    .map_err(io::Error::from)
++                    .and_then(|r| r)
++                    .map_err(|error| crate::smart::Missed {
++                        retry: decision.smart && concord_group::Outbounds::smart_retryable(&error),
++                        error,
++                        dialed: None,
++                    })?;
 +            let spec = session::SessionSpec {
 +                state: &state,
 +                conn: init.id.conn,
@@ -3941,13 +4332,25 @@ index 4d086f17..fe44c390 100644
 +                closes: init.epoch.closes,
 +                deadline,
 +            };
-+            let mut retry = false;
-+            session::session_attempt(inner, &init.runtime, &spec, &mut retry)
-+                .await
-+                .map_err(|err| (err, decision.smart && retry))
++            let mut dialed = None;
++            match session::session_attempt(inner, &init.runtime, &spec, &mut dialed).await {
++                Ok((session, target)) => Ok((session, target, decision)),
++                Err(error) => Err(crate::smart::Missed {
++                    error,
++                    retry: decision.smart && dialed.is_some(),
++                    dialed,
++                }),
++            }
 +        },
 +    )
 +    .await?;
++    inner.nat.exit_opened(
++        &init.runtime.outbounds,
++        &init.id,
++        &decision,
++        &session,
++        epoch,
++    );
 +    let bound = bind_flow_to_session(init.flow.clone(), &init.id, session, target, &init.reply)
 +        .ok_or_else(aborted)?;
 +    flush_bound(inner, &bound)
@@ -3958,7 +4361,7 @@ index 4d086f17..fe44c390 100644
  
  pub(super) async fn connect_and_flush(
 diff --git a/crates/tunnel/src/udp/session.rs b/crates/tunnel/src/udp/session.rs
-index cb20230c..a34bffb3 100644
+index cb20230c..4a221821 100644
 --- a/crates/tunnel/src/udp/session.rs
 +++ b/crates/tunnel/src/udp/session.rs
 @@ -69,6 +69,14 @@ pub(super) async fn session_for(
@@ -3966,13 +4369,13 @@ index cb20230c..a34bffb3 100644
      runtime: &Arc<Runtime>,
      spec: &SessionSpec<'_>,
 +) -> io::Result<(Arc<Session>, UdpTarget)> {
-+    session_attempt(inner, runtime, spec, &mut false).await
++    session_attempt(inner, runtime, spec, &mut None).await
 +}
 +pub(super) async fn session_attempt(
 +    inner: &Arc<Inner>,
 +    runtime: &Arc<Runtime>,
 +    spec: &SessionSpec<'_>,
-+    retry: &mut bool,
++    dialed: &mut Option<Duration>,
  ) -> io::Result<(Arc<Session>, UdpTarget)> {
      let keyed = Keyed::of(spec);
      let key = keyed.key();
@@ -3980,7 +4383,7 @@ index cb20230c..a34bffb3 100644
          Ok(session) => session,
          Err(AssociateError::PreDial(err)) => return Err(err),
          Err(AssociateError::Dial(err)) => {
-+            *retry = concord_group::Outbounds::smart_retryable(&err);
++            *dialed = concord_group::Outbounds::smart_retryable(&err).then(|| started.elapsed());
              report_dial_failed(inner, runtime, spec, &err, started, before);
              return Err(err);
          }
@@ -4028,22 +4431,94 @@ index cb20230c..a34bffb3 100644
      let reply = SessionReply::open(reply);
      let now = inner.nat.now();
      Some(Arc::new(Session {
-@@ -267,6 +295,15 @@ fn report_dial_failed(
- ) {
-     let (state, decision) = (spec.state, spec.decision);
-     if let Some(before) = before {
-+        if before.epoch == runtime.outbounds.network_epoch() {
-+            runtime.outbounds.smart_attempt_failed(
-+                before.epoch,
-+                &decision.chain,
-+                &state.meta,
-+                err,
-+                started.elapsed(),
-+            );
-+        }
-         before.report_to_smart(
-             inner,
-             &runtime.outbounds,
+diff --git a/crates/tunnel/src/udp/sweep.rs b/crates/tunnel/src/udp/sweep.rs
+index e1978d81..fe97bba6 100644
+--- a/crates/tunnel/src/udp/sweep.rs
++++ b/crates/tunnel/src/udp/sweep.rs
+@@ -39,9 +39,11 @@ pub(super) async fn scan(inner: Arc<Inner>) {
+             .collect();
+         finish_expired(expired_flows, expired_sessions);
+         nat.forget_departed();
++        nat.affinity.retain(|_, kept| kept.holds());
+ 
+         let empty = || nat.flows.is_empty() && nat.slots.is_empty();
+         if empty() {
++            nat.affinity.clear();
+             nat.scanning.store(false, Ordering::Release);
+             if empty() || nat.scanning.swap(true, Ordering::AcqRel) {
+                 return;
+diff --git a/crates/tunnel/src/udp/tests/lifecycle.rs b/crates/tunnel/src/udp/tests/lifecycle.rs
+index 577aabd5..6fffbb39 100644
+--- a/crates/tunnel/src/udp/tests/lifecycle.rs
++++ b/crates/tunnel/src/udp/tests/lifecycle.rs
+@@ -4295,3 +4295,67 @@ async fn a_refusal_from_the_udp_target_is_not_the_members_failure() {
+         ["DIRECT"; 5]
+     );
+ }
++
++#[tokio::test(start_paused = true)]
++async fn smart_socket_respects_nested_selection_and_network_changes() {
++    let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
++    let tunnel =
++        Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
++    let inner = tunnel.inner();
++    let runtime = test_runtime_with_profile(
++        &tunnel,
++        inner,
++        GateOutbound::direct(false),
++        Dispatcher::new(DispatcherConfig::default()),
++        profile_of(
++            "proxy-groups:
++  - {name: backup, type: select, proxies: [DIRECT]}
++  - {name: nested, type: select, proxies: [DIRECT, backup]}
++  - {name: s, type: smart, proxies: [nested, backup], url: 'http://probe.test/'}
++rules: ['MATCH,s']",
++        ),
++    );
++    tunnel.set_live(Default::default());
++    let out = &runtime.outbounds;
++    let mut state = udp_state(Address::new("192.0.2.1", 443));
++    let mut first = crate::tcp::route_traced(&runtime, &mut state, &runtime.live())
++        .await
++        .unwrap();
++    let mut id = FlowId {
++        src: source(),
++        conn: 0,
++        dst: state.meta.dst.clone(),
++    };
++    assert!(first.smart);
++    inner.nat.keep_exit(out, &id, &mut first, &state.meta);
++    assert_eq!(inner.nat.affinity.len(), 1);
++    assert!(out.select("nested", "backup").await.unwrap());
++    id.dst = Address::new("192.0.2.2", 443);
++    let mut other = udp_state(id.dst.clone());
++    let mut second = crate::tcp::route_traced(&runtime, &mut other, &runtime.live())
++        .await
++        .unwrap();
++    let selected = second.chain.clone();
++    assert_ne!(selected, first.chain);
++    inner.nat.keep_exit(out, &id, &mut second, &other.meta);
++    assert_eq!(second.chain, selected);
++    // Use the manual choice to obtain a second valid route, then let the
++    // automatic policy choose between that route and the socket's exit.
++    out.select("s", "backup").await.unwrap();
++    id.dst = Address::new("192.0.2.3", 443);
++    let mut next = udp_state(id.dst.clone());
++    let mut alternative = crate::tcp::route_traced(&runtime, &mut next, &runtime.live())
++        .await
++        .unwrap();
++    let manual = alternative.chain.clone();
++    assert_ne!(manual, selected);
++    inner.nat.keep_exit(out, &id, &mut alternative, &next.meta);
++    assert_eq!(alternative.chain, manual);
++    out.select("s", "").await.unwrap();
++    let mut automatic = alternative.clone();
++    inner.nat.keep_exit(out, &id, &mut automatic, &next.meta);
++    assert_eq!(automatic.chain, selected);
++    out.network_changed();
++    inner.nat.keep_exit(out, &id, &mut alternative, &next.meta);
++    assert_eq!(alternative.chain, manual);
++}
 diff --git a/crates/tunnel/src/upstream.rs b/crates/tunnel/src/upstream.rs
 index 6c66782c..aa64f6fa 100644
 --- a/crates/tunnel/src/upstream.rs
