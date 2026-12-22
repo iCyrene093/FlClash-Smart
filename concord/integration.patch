@@ -299,10 +299,10 @@ index 00000000..5ff7f304
 +    }
 +}
 diff --git a/crates/common/src/stream.rs b/crates/common/src/stream.rs
-index c57d436a..dc197948 100644
+index c57d436a..f00cf9c4 100644
 --- a/crates/common/src/stream.rs
 +++ b/crates/common/src/stream.rs
-@@ -37,6 +37,11 @@ pub trait DirectIo: Send {
+@@ -37,6 +37,16 @@ pub trait DirectIo: Send {
      fn attach_owned(&mut self, _socket: &mut Option<OwnedTcp>) -> Option<Box<dyn Attached>> {
          None
      }
@@ -311,10 +311,15 @@ index c57d436a..dc197948 100644
 +    fn stack_failed(&self) -> bool {
 +        false
 +    }
++
++    /// Whether a combined I/O error is known to come from the bare socket.
++    fn socket_failed(&self, _err: &io::Error) -> bool {
++        false
++    }
  }
  
  /// A connection a stack serves from an attached socket.
-@@ -47,6 +52,23 @@ pub trait Attached: Send {
+@@ -47,6 +57,28 @@ pub trait Attached: Send {
      /// Ready once both directions closed, or with the error that ended the connection.
      /// Dropping it before then aborts the connection.
      fn poll_done(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
@@ -322,6 +327,11 @@ index c57d436a..dc197948 100644
 +    /// Whether the error `poll_done` gave came from the stack's own connection. `false` when it
 +    /// came from the socket or the stack cannot tell.
 +    fn stack_failed(&self) -> bool {
++        false
++    }
++
++    /// Whether the error came from the attached socket. Unknown errors implicate neither side.
++    fn socket_failed(&self) -> bool {
 +        false
 +    }
 +
@@ -1095,6 +1105,24 @@ index 5b31ef5c..355fccf1 100644
          self.tun.lock().await.close().await;
          if let Some(stopped) = self.dns_server.lock().await.take() {
              stopped.stop().await;
+diff --git a/crates/engine/src/engine/mesh_tests.rs b/crates/engine/src/engine/mesh_tests.rs
+index 675788f2..45839846 100644
+--- a/crates/engine/src/engine/mesh_tests.rs
++++ b/crates/engine/src/engine/mesh_tests.rs
+@@ -5263,11 +5263,12 @@ impl ClaimRig {
+                         true
+                     });
+                     let (node, bridge) = spawn_stub(start, &tasks, None, Some(dns), Box::new(()));
++                    // A waiter can withdraw the claim as soon as the netmap is visible.
++                    lock(&bridges).push(bridge.clone());
+                     if stack_up {
+                         bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+                     }
+                     bridge.emit_netmap(CLAIMED_NETMAP);
+-                    lock(&bridges).push(bridge);
+                     Ok(node)
+                 })
+             })
 diff --git a/crates/engine/src/engine/reconcile.rs b/crates/engine/src/engine/reconcile.rs
 index 866e8060..ac633d8d 100644
 --- a/crates/engine/src/engine/reconcile.rs
@@ -3376,7 +3404,7 @@ index 8ea56fbf..77ead2c4 100644
      fn default() -> Self {
          ListenSpec {
 diff --git a/crates/net/src/relay.rs b/crates/net/src/relay.rs
-index 5f0a2a4c..4cf4cc3b 100644
+index 5f0a2a4c..cbcb9f26 100644
 --- a/crates/net/src/relay.rs
 +++ b/crates/net/src/relay.rs
 @@ -27,6 +27,17 @@ pub trait Meter: Send + Sync {
@@ -3397,7 +3425,7 @@ index 5f0a2a4c..4cf4cc3b 100644
      /// The increase in the stack's download total. The time of the first byte is unknown.
      fn on_reported_download(&self, bytes: u64) {
          self.on_download(bytes);
-@@ -87,12 +98,30 @@ impl From<io::ErrorKind> for Fault {
+@@ -87,12 +98,40 @@ impl From<io::ErrorKind> for Fault {
  }
  
  impl Fault {
@@ -3405,12 +3433,22 @@ index 5f0a2a4c..4cf4cc3b 100644
 +    /// Tells the meter what the error alone does not: whether the first stream had closed, and
 +    /// after a combined socket operation, whether it was a stack's own connection that failed.
 +    /// How the relay ended stays as it was.
-+    fn explain<S: Stream + ?Sized>(&self, first: &mut S, up: &Half, meter: &dyn Meter) {
++    fn explain(
++        &self,
++        first: &mut dyn Stream,
++        second: &mut dyn Stream,
++        up: &Half,
++        meter: &dyn Meter,
++    ) {
 +        if matches!(up.phase, Phase::ReadDone | Phase::Finished) {
 +            meter.on_first_closed();
 +        }
-+        if matches!(self, Fault::Unknown(_))
-+            && first.direct().is_some_and(|direct| direct.stack_failed())
++        if let Fault::Unknown(err) = self
++            && (first.direct().is_some_and(|direct| direct.stack_failed())
++                || (first.tcp().is_some()
++                    && second
++                        .direct()
++                        .is_some_and(|direct| direct.socket_failed(err))))
 +        {
 +            meter.on_first_error();
 +        }
@@ -3430,7 +3468,7 @@ index 5f0a2a4c..4cf4cc3b 100644
          };
          if second && matches!(up.phase, Phase::Reading) {
              RelayEnd::SecondFailed(err)
-@@ -665,6 +694,7 @@ pub async fn relay(
+@@ -665,6 +704,7 @@ pub async fn relay(
      let mut attach_off = false;
      let mut ticker: Option<Pin<Box<Sleep>>> = None;
      let mut first_finished = None;
@@ -3438,18 +3476,21 @@ index 5f0a2a4c..4cf4cc3b 100644
  
      let end = poll_fn(|cx| {
          if cancelled.as_mut().poll(cx).is_ready() {
-@@ -691,9 +721,23 @@ pub async fn relay(
+@@ -691,9 +731,26 @@ pub async fn relay(
              report(handover, &mut up, &mut down, meter);
              match done {
                  Poll::Ready(Ok(())) => return Poll::Ready(RelayEnd::Eof),
 -                Poll::Ready(Err(err)) => return Poll::Ready(RelayEnd::Error(err)),
 +                Poll::Ready(Err(err)) => {
 +                    let handle = &handover.handle;
-+                    if handover.stack_first && handle.stack_failed() {
++                    let first_failed = if handover.stack_first {
++                        handle.stack_failed()
++                    } else {
++                        handle.socket_failed()
++                    };
++                    if first_failed {
 +                        meter.on_first_error();
-+                    }
-+                    // The stream that did not fail is the first one.
-+                    if handover.stack_first != handle.stack_failed() && handle.other_closed() {
++                    } else if handle.other_closed() {
 +                        meter.on_first_closed();
 +                    }
 +                    return Poll::Ready(RelayEnd::Error(err));
@@ -3463,27 +3504,27 @@ index 5f0a2a4c..4cf4cc3b 100644
              let tick = ticker.get_or_insert_with(|| Box::pin(sleep(ATTACHED_REPORT)));
              while tick.as_mut().poll(cx).is_ready() {
                  tick.as_mut().reset(Instant::now() + ATTACHED_REPORT);
-@@ -719,7 +763,8 @@ pub async fn relay(
+@@ -719,7 +776,8 @@ pub async fn relay(
              if !up.finished() {
                  match up.poll(cx, &mut *a, &mut *b, &on_upload) {
                      Poll::Ready(Err(fault)) => {
 -                        return Poll::Ready(fault.end(Direction::Upload, &up));
-+                        fault.explain(&mut *a, &up, meter);
++                        fault.explain(&mut *a, &mut *b, &up, meter);
 +                        return Poll::Ready(fault.end(Direction::Upload, &up, meter));
                      }
                      Poll::Ready(Ok(Step::Progress)) => progressed = true,
                      Poll::Ready(Ok(Step::Finished)) => {
-@@ -731,7 +776,8 @@ pub async fn relay(
+@@ -731,7 +789,8 @@ pub async fn relay(
              if !down.finished() {
                  match down.poll(cx, &mut *b, &mut *a, &on_download) {
                      Poll::Ready(Err(fault)) => {
 -                        return Poll::Ready(fault.end(Direction::Download, &up));
-+                        fault.explain(&mut *a, &up, meter);
++                        fault.explain(&mut *a, &mut *b, &up, meter);
 +                        return Poll::Ready(fault.end(Direction::Download, &up, meter));
                      }
                      Poll::Ready(Ok(Step::Progress)) => progressed = true,
                      Poll::Ready(Ok(Step::Finished)) => {
-@@ -750,6 +796,10 @@ pub async fn relay(
+@@ -750,6 +809,10 @@ pub async fn relay(
                  budget.made_progress();
              }
          }
@@ -3495,7 +3536,7 @@ index 5f0a2a4c..4cf4cc3b 100644
      })
      .await;
 diff --git a/crates/net/src/relay/tests.rs b/crates/net/src/relay/tests.rs
-index e2559b6f..9ed6a6ac 100644
+index e2559b6f..fe3e4a34 100644
 --- a/crates/net/src/relay/tests.rs
 +++ b/crates/net/src/relay/tests.rs
 @@ -18,6 +18,10 @@ impl Fault {
@@ -3529,7 +3570,7 @@ index e2559b6f..9ed6a6ac 100644
  }
  
  fn pair(capacity: usize) -> (BoxStream, DuplexStream) {
-@@ -1897,3 +1914,219 @@ async fn peeked_stream_reclassifies_within_one_half_poll_for_direct_and_tcp() {
+@@ -1897,3 +1914,227 @@ async fn peeked_stream_reclassifies_within_one_half_poll_for_direct_and_tcp() {
      #[cfg(any(target_os = "linux", target_os = "android"))]
      assert!(matches!(half.bulk, Bulk::Pipe(_)));
  }
@@ -3560,6 +3601,10 @@ index e2559b6f..9ed6a6ac 100644
 +
 +    fn stack_failed(&self) -> bool {
 +        self.stack_failed
++    }
++
++    fn socket_failed(&self) -> bool {
++        !self.stack_failed
 +    }
 +}
 +
@@ -3593,6 +3638,10 @@ index e2559b6f..9ed6a6ac 100644
 +
 +    fn stack_failed(&self) -> bool {
 +        self.stack_failed
++    }
++
++    fn socket_failed(&self, _: &io::Error) -> bool {
++        !self.stack_failed
 +    }
 +}
 +
@@ -3652,7 +3701,7 @@ index e2559b6f..9ed6a6ac 100644
 +                );
 +                assert_eq!(
 +                    meter.first_errors.load(Ordering::Relaxed),
-+                    u64::from(stack_first && stack_failed),
++                    u64::from(stack_first == stack_failed),
 +                    "attaches {attaches}, stack_failed {stack_failed}, stack_first {stack_first}"
 +                );
 +            }
@@ -3750,10 +3799,10 @@ index e2559b6f..9ed6a6ac 100644
 +    }
 +}
 diff --git a/crates/netstack/src/attach.rs b/crates/netstack/src/attach.rs
-index aa326fd0..3f6cd8f5 100644
+index aa326fd0..dda3aa87 100644
 --- a/crates/netstack/src/attach.rs
 +++ b/crates/netstack/src/attach.rs
-@@ -129,25 +129,63 @@ pub(crate) struct Link {
+@@ -129,25 +129,66 @@ pub(crate) struct Link {
      up: AtomicU64,
      down: AtomicU64,
      cancelled: AtomicBool,
@@ -3769,6 +3818,7 @@ index aa326fd0..3f6cd8f5 100644
 +struct Done {
 +    result: Result<(), io::ErrorKind>,
 +    stack_failed: bool,
++    socket_failed: bool,
 +    other_closed: bool,
 +}
 +
@@ -3787,6 +3837,7 @@ index aa326fd0..3f6cd8f5 100644
 +        self.settle(Done {
 +            result,
 +            stack_failed: result.is_err(),
++            socket_failed: false,
 +            other_closed: socket_closed,
 +        });
      }
@@ -3796,6 +3847,7 @@ index aa326fd0..3f6cd8f5 100644
 +        self.settle(Done {
 +            result,
 +            stack_failed: false,
++            socket_failed: false,
 +            other_closed: false,
 +        });
 +    }
@@ -3821,7 +3873,7 @@ index aa326fd0..3f6cd8f5 100644
  }
  
  struct SocketWake(Weak<Shared>);
-@@ -193,7 +231,7 @@ impl PendingAttachment {
+@@ -193,7 +234,7 @@ impl PendingAttachment {
      }
  
      pub fn close(&self, state: &mut SharedState, result: Result<(), io::ErrorKind>) {
@@ -3830,7 +3882,7 @@ index aa326fd0..3f6cd8f5 100644
      }
  
      pub fn activate(self, owner: Option<&dyn SocketOwner>) -> io::Result<Attachment> {
-@@ -235,7 +273,7 @@ impl Attachment {
+@@ -235,7 +276,7 @@ impl Attachment {
  
      /// Ends the attachment when its connection goes, counting bytes passed straight through.
      pub fn close(&self, state: &mut SharedState, result: Result<(), io::ErrorKind>) {
@@ -3839,7 +3891,7 @@ index aa326fd0..3f6cd8f5 100644
      }
  
      /// Moves what both sides allow; true once both directions have closed or the
-@@ -264,7 +302,11 @@ impl Attachment {
+@@ -264,7 +305,12 @@ impl Attachment {
          wakes: &mut Wakes,
      ) -> bool {
          if let Some(kind) = state.error {
@@ -3847,12 +3899,13 @@ index aa326fd0..3f6cd8f5 100644
 +            self.link.settle(Done {
 +                result: Err(kind),
 +                stack_failed: true,
++                socket_failed: false,
 +                other_closed: self.read_eof,
 +            });
              return true;
          }
          if let Err(err) = self
-@@ -272,13 +314,18 @@ impl Attachment {
+@@ -272,13 +318,19 @@ impl Attachment {
              .and_then(|()| self.download(state, pool))
          {
              tcb.abort(state, wakes, err.kind());
@@ -3860,6 +3913,7 @@ index aa326fd0..3f6cd8f5 100644
 +            self.link.settle(Done {
 +                result: Err(err.kind()),
 +                stack_failed: false,
++                socket_failed: true,
 +                other_closed: state.recv_eof,
 +            });
              return true;
@@ -3872,7 +3926,7 @@ index aa326fd0..3f6cd8f5 100644
          false
      }
  
-@@ -391,12 +438,30 @@ impl Attached for Handle {
+@@ -391,12 +443,34 @@ impl Attached for Handle {
  
      fn poll_done(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
          self.link.waker.register(cx.waker());
@@ -3886,6 +3940,10 @@ index aa326fd0..3f6cd8f5 100644
 +
 +    fn stack_failed(&self) -> bool {
 +        lock(&self.link.done).is_some_and(|done| done.stack_failed)
++    }
++
++    fn socket_failed(&self) -> bool {
++        lock(&self.link.done).is_some_and(|done| done.socket_failed)
 +    }
 +
 +    fn other_closed(&self) -> bool {
@@ -3905,10 +3963,10 @@ index aa326fd0..3f6cd8f5 100644
  
  impl Drop for Handle {
 diff --git a/crates/netstack/src/stream.rs b/crates/netstack/src/stream.rs
-index 19f44cbf..625f45c7 100644
+index 19f44cbf..a3845b59 100644
 --- a/crates/netstack/src/stream.rs
 +++ b/crates/netstack/src/stream.rs
-@@ -478,4 +478,8 @@ impl DirectIo for NetStream {
+@@ -478,4 +478,14 @@ impl DirectIo for NetStream {
              shared: Arc::clone(shared),
          }))
      }
@@ -3916,12 +3974,18 @@ index 19f44cbf..625f45c7 100644
 +    fn stack_failed(&self) -> bool {
 +        self.shared().lock().error.is_some()
 +    }
++
++    fn socket_failed(&self, err: &io::Error) -> bool {
++        // Both direct operations synthesize stack errors from ErrorKind. Only the
++        // bare socket can return an OS error, even if the stack fails just afterwards.
++        err.raw_os_error().is_some()
++    }
  }
 diff --git a/crates/netstack/src/tests.rs b/crates/netstack/src/tests.rs
-index b31349b3..156d7710 100644
+index b31349b3..fc6797c6 100644
 --- a/crates/netstack/src/tests.rs
 +++ b/crates/netstack/src/tests.rs
-@@ -1213,6 +1213,100 @@ async fn a_socket_handed_over_as_the_connection_resets_is_released() {
+@@ -1213,6 +1213,101 @@ async fn a_socket_handed_over_as_the_connection_resets_is_released() {
          matches!(&done, Poll::Ready(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionReset),
          "{done:?}"
      );
@@ -4016,6 +4080,7 @@ index b31349b3..156d7710 100644
 +        )
 +        .await;
 +        assert_eq!(attached.stack_failed(), client_resets);
++        assert_eq!(attached.socket_failed(), !client_resets);
 +        assert!(!attached.other_closed(), "neither side had closed");
 +        drop(client);
 +    }
