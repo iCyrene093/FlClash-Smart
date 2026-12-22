@@ -145,8 +145,7 @@ pub fn quality(s: &Sample, h: &History, w: f64) -> u8 {
         && (s.port == 443 || s.raw_host.is_empty())
     {
         6
-    } else if !s.reset && s.window.is_some() && (s.loss >= 0.1 || (s.loss >= 0.05 && h.ema >= 0.05))
-    {
+    } else if s.window.is_some() && (s.loss >= 0.1 || (s.loss >= 0.05 && h.ema >= 0.05)) {
         5
     } else {
         0

@@ -239,13 +239,16 @@ fn close_sample(udp: bool, download: u64, end: Option<&concord_common::ConnEnd>)
     });
     (failed || !udp || download > 0).then_some(failed)
 }
+// How long after its last reply byte a connection counts as idle rather than mid-response.
+const SETTLED: u64 = 5000;
 // An idle connection is often reset long after its last reply, several at once when a device
-// wakes. That says nothing about the next dial. A reset before any reply, a timeout and a
-// protocol error still count as failures.
-fn reset_after_reply(r: &ConnRecord) -> bool {
+// wakes, and a peer may answer the client's own close with a reset. Neither says anything
+// about the member. Any other reset can have cut a reply short and stays a failure.
+fn reset_when_done(r: &ConnRecord, m: &Measured) -> bool {
     r.meta.network == Network::Tcp
         && r.download.load(Ordering::Relaxed) > 0
         && r.end().is_some_and(|e| e.reason == EndReason::Reset)
+        && (m.client_closed || m.idle_ms.is_some_and(|ms| ms >= SETTLED))
 }
 // DNS and QUIC normally require a reply. Ignore an association its client gave
 // up at once, such as the losing side of a race with TCP.
@@ -1441,7 +1444,7 @@ impl Worker {
                 / 60000.;
             s.upload = r.upload.load(Ordering::Relaxed) as f64 / 1048576.;
             s.download = r.download.load(Ordering::Relaxed) as f64 / 1048576.;
-            s.reset = failed && reset_after_reply(&r);
+            s.reset = failed && reset_when_done(&r, &m);
             s.failed = failed && !s.reset;
         }
         if let [node, group] = r.chains.as_ref() {
@@ -1525,7 +1528,7 @@ impl Worker {
             records.pin_open(endpoint, node, at, sequence);
             return;
         }
-        // Resets of answered connections are part of a local outage too, and still mark one.
+        // Resets of finished connections are part of a local outage too, and still mark one.
         if s.failed || s.reset {
             let (last, n, start) = records.flood;
             let (count, start) = if at.saturating_sub(last) > 2 {
@@ -1538,7 +1541,8 @@ impl Worker {
                 // As ClearFloodRecordsByGroup, also take back what led here.
                 records.forget_failures(start);
             }
-            if count >= FLOOD {
+            // A reset that is no evidence neither trains the member nor asks about its site.
+            if s.reset || count >= FLOOD {
                 return;
             }
         } else {
@@ -1636,7 +1640,7 @@ impl Worker {
                     {
                         records.throttle.pending(&s.host, node, at);
                     }
-                } else if s.eligible() && !s.reset && records.throttle.stalled(&s.host, node, at) {
+                } else if s.eligible() && records.throttle.stalled(&s.host, node, at) {
                     code = 6;
                     probe_stalled = true;
                 }
@@ -1900,55 +1904,93 @@ proxy-groups:
     }
 
     #[test]
-    fn a_reset_only_counts_against_a_member_before_its_reply() {
+    fn only_a_reset_that_may_have_cut_a_reply_short_is_evidence() {
         use std::io::ErrorKind;
-        let excluded = |ends: &[(Network, u64, ErrorKind)]| {
+        // The download, what ended the connection, how long it had been idle and who closed first.
+        type End = (Network, u64, ErrorKind, u64, bool);
+        let learn = |ends: &[End]| {
             let mut r = Routed::new(None);
             r.freeze(now());
             let epoch = r.rig.out.network_epoch();
-            for &(network, download, kind) in ends {
+            for &(network, download, kind, idle, client_closed) in ends {
                 let record = record_on(network);
                 record.download.store(download, Ordering::Relaxed);
                 record.set_end(ConnEnd::of_error(&kind.into()));
                 let failed = close_sample(network == Network::Udp, download, record.end()).unwrap();
+                let measured = Measured {
+                    idle_ms: Some(idle),
+                    client_closed,
+                    window: Some((100, 20)),
+                    ..Default::default()
+                };
                 r.worker
-                    .handle(Event::Closed(epoch, record, Measured::default(), failed));
+                    .handle(Event::Closed(epoch, record, measured, failed));
             }
             let at = r.worker.learning.time();
             let records = lock(r.worker.learning.state.groups.get("s").unwrap());
-            records
+            let excluded = records
                 .hosts
                 .values()
-                .any(|nodes| nodes.values().any(|f| f.until > at))
+                .any(|nodes| nodes.values().any(|f| f.until > at));
+            (excluded, records.targets.is_empty())
         };
-        let reset = ErrorKind::ConnectionReset;
-        assert!(!excluded(&[(Network::Tcp, 4096, reset); 20]));
-        assert!(excluded(&[(Network::Tcp, 0, reset); 5]));
-        assert!(excluded(&[(Network::Udp, 4096, reset); 5]));
-        assert!(excluded(&[(Network::Tcp, 4096, ErrorKind::TimedOut); 5]));
-        assert!(excluded(&[(Network::Tcp, 4096, ErrorKind::InvalidData); 5]));
+        let (tcp, reset) = (Network::Tcp, ErrorKind::ConnectionReset);
+        // Idle, or closed by the client: no exclusion and no history either way.
+        assert_eq!(learn(&[(tcp, 1, reset, SETTLED, false); 20]), (false, true));
+        assert_eq!(learn(&[(tcp, 4096, reset, 0, true); 20]), (false, true));
+        for end in [
+            (tcp, 1, reset, SETTLED - 1, false),
+            (tcp, 1 << 20, reset, 0, false),
+            (tcp, 0, reset, SETTLED, true),
+            (Network::Udp, 4096, reset, SETTLED, true),
+            (tcp, 4096, ErrorKind::TimedOut, SETTLED, true),
+            (tcp, 4096, ErrorKind::InvalidData, SETTLED, true),
+        ] {
+            assert_eq!(learn(&[end; 5]), (true, false), "{end:?}");
+        }
         // An outage resets both kinds at once and still forgives them all.
         let outage: Vec<_> = (0..60)
-            .map(|i| (Network::Tcp, if i % 2 == 0 { 4096 } else { 0 }, reset))
+            .map(|i| {
+                (
+                    tcp,
+                    if i % 2 == 0 { 4096 } else { 0 },
+                    reset,
+                    SETTLED,
+                    false,
+                )
+            })
             .collect();
-        assert!(!excluded(&outage));
+        assert!(!learn(&outage).0);
     }
-    #[test]
-    fn a_reset_reply_does_not_judge_loss() {
+    #[tokio::test]
+    async fn an_idle_reset_does_not_ask_about_the_site() {
         let sample = Sample {
-            window: Some((100, 20)),
-            loss: 0.2,
-            download: 1.,
+            raw_host: "api.example.org".into(),
+            host: "*.example.org".into(),
+            port: 443,
+            download: 0.01,
             ..Default::default()
         };
-        let history = super::super::features::History::default();
-        assert_eq!(ranking::quality(&sample, &history, 1.), 5);
-        let sample = Sample {
-            reset: true,
-            ..sample
-        };
-        assert_eq!(ranking::quality(&sample, &history, 1.), 0);
-        assert_eq!(ranking::quality(&sample, &history, 0.1), 4);
+        for reset in [true, false] {
+            let mut r = Routed::new(None);
+            let group = r.rig.out.group("s").unwrap();
+            let (tx, _rx) = mpsc::channel(6);
+            let mut jobs = Jobs::new(group.shared(), &r.worker.learning, CancellationToken::new());
+            jobs.sender = tx;
+            r.worker.probes = Some(jobs);
+            r.observe(
+                "a",
+                Sample {
+                    reset,
+                    ..sample.clone()
+                },
+                false,
+            );
+            // A site just asked about is not asked again, so what was left tells whether it was.
+            let mut records = lock(r.worker.learning.state.groups.get("s").unwrap());
+            let unasked = records.throttle.allow("*.example.org", &"a".into(), now());
+            assert_eq!(unasked, reset);
+        }
     }
     #[test]
     fn dns_pause_does_not_cross_a_network_change() {
