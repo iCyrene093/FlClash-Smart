@@ -3,6 +3,9 @@
 use super::{model::Features, tables};
 use std::net::IpAddr;
 
+/// The most a client sends before it waits for the server, in MiB.
+const OPENING: f64 = 64. / 1024.;
+
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Sample {
@@ -24,6 +27,9 @@ pub struct Sample {
     pub port: u16,
     pub udp: bool,
     pub failed: bool,
+    /// How long the opening may stay unanswered, see `Measured::patience`.
+    #[serde(skip)]
+    pub patience: Option<u64>,
     /// An answered TCP connection that was reset once idle or closed by its client.
     pub reset: bool,
     pub upload: f64,
@@ -334,13 +340,19 @@ impl History {
 
 impl Sample {
     /// Whether a connection that ended without an error should have had a reply by then. Port 443
-    /// speaks TLS, where the server always answers. A bare address gets the same patience.
+    /// speaks TLS, where the server always answers. A bare address gets the same patience. On any
+    /// other port the opening has to be one that a server answers, and not a body still on its way.
     pub fn unserved(&self, remote_closed: bool) -> bool {
+        let waited = self.minutes * 60000.;
+        let asked = self
+            .patience
+            .is_some_and(|ms| (remote_closed || waited > ms as f64) && self.upload <= OPENING);
         !self.udp
             && self.upload > 0.
             && self.download == 0.
-            && (self.port == 443 && remote_closed
-                || self.minutes * 60000. > 4000. && (self.port == 443 || self.raw_host.is_empty()))
+            && (asked
+                || self.port == 443 && remote_closed
+                || waited > 4000. && (self.port == 443 || self.raw_host.is_empty()))
     }
     pub fn eligible(&self) -> bool {
         !self.udp

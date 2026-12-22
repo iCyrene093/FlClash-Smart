@@ -49,6 +49,9 @@ pub struct Measured {
     pub idle_ms: Option<u64>,
     /// The client had closed its side before the connection failed.
     pub client_closed: bool,
+    /// How long the server may take to answer what the client opened with, in milliseconds.
+    /// `None` for a protocol that need not answer, or one that was not recognized.
+    pub patience: Option<u64>,
 }
 pub struct Metrics {
     start: Instant,
@@ -92,6 +95,7 @@ impl Metrics {
             window,
             idle_ms: last.map(|slot| wall_ms().saturating_sub(slot.saturating_mul(100))),
             client_closed: false,
+            patience: None,
         }
     }
 }

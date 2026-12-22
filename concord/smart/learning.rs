@@ -1617,6 +1617,7 @@ impl Worker {
         if let Some((m, failed)) = metrics {
             s.peak = m.peak;
             s.latency_ms = m.latency;
+            s.patience = m.patience;
             if !s.udp
                 && let Some((sent, retrans)) = m.window
                 && sent > 0
@@ -2209,7 +2210,12 @@ proxy-groups:
     #[test]
     fn a_connection_without_a_reply_puts_its_member_last() {
         use std::io::ErrorKind;
-        let doubted = |port: u16, upload: u64, download: u64, age: u64, end: ConnEnd| {
+        let judged = |port: u16,
+                      upload: u64,
+                      download: u64,
+                      age: u64,
+                      end: ConnEnd,
+                      patience: Option<u64>| {
             let mut r = Routed::new(None);
             let mut record = record_on(Network::Tcp);
             let inner = Arc::get_mut(&mut record).unwrap();
@@ -2220,11 +2226,17 @@ proxy-groups:
             record.set_end(end);
             let failed = close_sample(false, download, record.end()).unwrap();
             let epoch = r.rig.out.network_epoch();
+            let measured = Measured {
+                patience,
+                ..Default::default()
+            };
             r.worker
-                .handle(Event::Closed(epoch, record, Measured::default(), failed));
+                .handle(Event::Closed(epoch, record, measured, failed));
             let records = lock(r.worker.learning.state.groups.get("s").unwrap());
             records.doubts.contains(&target::wildcard("", "1.2.3.4"))
         };
+        let doubted =
+            |port, upload, download, age, end| judged(port, upload, download, age, end, None);
         let reset = || ConnEnd::of_error(&ErrorKind::ConnectionReset.into());
         let end = ConnEnd::new;
         assert!(doubted(443, 500, 0, 1, reset()));
@@ -2236,6 +2248,9 @@ proxy-groups:
         assert!(!doubted(443, 0, 0, 9, end(EndReason::Local)));
         assert!(!doubted(443, 500, 9, 9, end(EndReason::Remote)));
         assert!(!doubted(25, 500, 0, 1, end(EndReason::Remote)));
+        // Unless it opened with something that a server answers.
+        assert!(judged(8080, 500, 0, 1, end(EndReason::Remote), Some(8000)));
+        assert!(!judged(8080, 500, 0, 1, end(EndReason::Local), Some(8000)));
     }
     #[test]
     fn a_low_factor_neither_condemns_nor_hides_a_working_member() {
