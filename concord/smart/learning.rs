@@ -566,12 +566,13 @@ impl Learning {
         {
             pin = None;
         }
-        let doubted = !udp && records.doubts.contains(wildcard);
+        let place = super::doubt::place(wildcard, udp);
+        let doubted = records.doubts.contains(&place);
         if doubted
             && pin
                 .as_deref()
                 .and_then(|n| n.first())
-                .is_some_and(|n| records.doubts.since(wildcard, n, at).is_some())
+                .is_some_and(|n| records.doubts.since(&place, n, at).is_some())
         {
             pin = None;
         }
@@ -693,7 +694,7 @@ impl Learning {
         let doubts: Vec<Option<u64>> = if doubted {
             entries
                 .iter()
-                .map(|e| records.doubts.since(wildcard, &e.name, at))
+                .map(|e| records.doubts.since(&place, &e.name, at))
                 .collect()
         } else {
             Vec::new()
@@ -776,24 +777,27 @@ impl Learning {
                 }
             }
         }
-        // Nobody is left without a mark: members that still get replies first, then the one
-        // that failed the longest ago, so that every member gets its turn.
-        if doubted
-            && !order
-                .iter()
-                .any(|&i| entries.get(i).is_some_and(|e| !e.excluded))
-        {
-            let mut turn: Vec<usize> = (0..entries.len())
-                .filter(|&i| entries.get(i).is_some_and(|e| e.live))
-                .collect();
-            super::stable::stable(&mut turn, |i, j| {
-                let since = |i: usize| doubts.get(i).copied().flatten().unwrap_or(0);
-                let delay = |i: usize| entries.get(i).map_or(u16::MAX, |e| e.delay);
-                (since(i), delay(i)) < (since(j), delay(j))
-            });
-            if !turn.is_empty() {
-                turn.truncate(10);
-                order = turn;
+        if doubted {
+            let since = |i: usize| doubts.get(i).copied().flatten().unwrap_or(0);
+            let clean = |i: usize| entries.get(i).is_some_and(|e| !e.excluded);
+            if !order.iter().any(|&i| clean(i)) {
+                // Nobody is left without a mark: members that still get replies first, then the
+                // one that failed the longest ago, so that every member gets its turn. A failed
+                // test of the group's own URL says nothing here when every member failed it.
+                let alive = entries.iter().any(|e| e.live && e.udp);
+                let mut turn: Vec<usize> = (0..entries.len())
+                    .filter(|&i| entries.get(i).is_some_and(|e| e.udp && (e.live || !alive)))
+                    .collect();
+                super::stable::stable(&mut turn, |i, j| {
+                    let delay = |i: usize| entries.get(i).map_or(u16::MAX, |e| e.delay);
+                    (since(i), delay(i)) < (since(j), delay(j))
+                });
+                if !turn.is_empty() {
+                    turn.truncate(10);
+                    order = turn;
+                }
+            } else if order.iter().any(|&i| since(i) > 0) {
+                order.sort_by_key(|&i| since(i));
             }
         }
         // URL checks can finish between the initial pick and the retry
@@ -1653,6 +1657,23 @@ impl Worker {
             }
         }
     }
+    /// Whether `node` is a Smart group that has a member left to try for `place`.
+    fn can_move(&self, node: &str, place: &str, at: u64) -> bool {
+        let Some(inner) = self.learning.state.groups.get(node) else {
+            return false;
+        };
+        let Some(group) = self.out.upgrade().and_then(|o| o.group(node)) else {
+            return false;
+        };
+        if self.selections.get(node).is_some() {
+            return false;
+        }
+        let members = group.members();
+        let records = lock(inner);
+        members.nodes().iter().any(|n| {
+            n.health().alive_for(group.url()) && records.doubts.since(place, n.name(), at).is_none()
+        })
+    }
     fn record(
         &mut self,
         epoch: u64,
@@ -1688,6 +1709,17 @@ impl Worker {
             s.asn.clear();
         }
         let at = self.learning.time();
+        let place = super::doubt::place(&s.host, s.udp).into_owned();
+        let start = record.map_or(at, |r| {
+            at.saturating_sub(r.start.elapsed().unwrap_or_default().as_secs())
+        });
+        let silent = s.unanswered
+            || s.download == 0.
+                && record
+                    .and_then(|r| r.end())
+                    .is_some_and(|end| s.failed || s.unserved(end.reason == EndReason::Remote));
+        // A Smart group inside this one changes its own member first.
+        let silent = silent && !self.can_move(node, &place, at);
         let update = lock(&self.learning.state.update);
         if !self.learning.accepts(epoch) {
             return;
@@ -1703,8 +1735,15 @@ impl Worker {
             let endpoint = PinKey::new(&key, &s);
             let sequence = record.map_or(0, |r| r.seq);
             if s.unanswered {
+                if silent && self.selections.get(g).is_none() {
+                    records.doubts.unanswered(&place, node, start, at);
+                }
                 records.no_reply(endpoint, node, at, sequence);
                 return;
+            }
+            if s.udp {
+                // Only a reply opens a UDP session here.
+                records.doubts.answered(&place, node, start, at);
             }
             if let Some(previous) = records
                 .lookup(&endpoint, at)
@@ -1849,18 +1888,16 @@ impl Worker {
             max: p.max,
             limit,
         });
-        if !manual
-            && !s.udp
-            && let Some(end) = record.and_then(|r| r.end())
-        {
-            let start = at.saturating_sub((s.minutes * 60.) as u64);
-            if s.download > 0. {
-                records.doubts.answered(&s.host, node, start, at);
-            } else if s.failed || s.unserved(end.reason == EndReason::Remote) {
-                records.doubts.unanswered(&s.host, node, start, at);
-                if records.doubts.since(&s.host, node, at).is_some() {
-                    records.unpin_member(&PinKey::new(&key, &s), node);
-                }
+        if !manual && record.is_some() {
+            if silent {
+                records.doubts.unanswered(&place, node, start, at);
+            } else if s.failed && s.download > 0. && !s.udp {
+                records.doubts.cut(&place, node, start, at);
+            } else if s.download > 0. {
+                records.doubts.answered(&place, node, start, at);
+            }
+            if (silent || s.failed) && records.doubts.since(&place, node, at).is_some() {
+                records.unpin_member(&PinKey::new(&key, &s), node);
             }
         }
         h.last = at;
