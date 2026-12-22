@@ -3551,7 +3551,7 @@ index 3d8b2df1..d7951f0a 100644
      flow.ip_resolved = true;
      let Some(host) = flow.host.clone() else {
 diff --git a/crates/tunnel/src/smart.rs b/crates/tunnel/src/smart.rs
-index aa3778c6..6f7744a9 100644
+index aa3778c6..55308dd3 100644
 --- a/crates/tunnel/src/smart.rs
 +++ b/crates/tunnel/src/smart.rs
 @@ -5,7 +5,7 @@ use std::sync::Arc;
@@ -3563,13 +3563,17 @@ index aa3778c6..6f7744a9 100644
  use concord_net::{Direction, Meter, RelayEnd, RelayOutcome};
  use concord_platform::is_local_exhaustion;
  use tokio::time::{Instant, timeout_at};
-@@ -17,9 +17,11 @@ use crate::runtime::{Inner, Runtime};
+@@ -17,9 +17,15 @@ use crate::runtime::{Inner, Runtime};
  use crate::table::Tracked;
  use crate::tcp::{DIAL_TIMEOUT, Dialed, FailedDial, dial_once};
  
 -/// The first attempt plus at most four more.
 -const MAX_ATTEMPTS: usize = 5;
  const TLS_RECORD: u8 = 0x16;
++/// How long a server may take to answer a TLS hello or an HTTP request. A request can wait for
++/// the server's own work, so it gets more time.
++const TLS_PATIENCE: u64 = 4000;
++const HTTP_PATIENCE: u64 = 8000;
 +const LATER_WIDTH: usize = 2;
 +/// A dial cut off by the overall deadline counts against its member after this long, or after
 +/// the member's own estimate.
@@ -3577,7 +3581,7 @@ index aa3778c6..6f7744a9 100644
  
  pub(crate) struct SmartMeter<'a> {
      pub tracked: &'a Arc<Tracked>,
-@@ -27,6 +29,14 @@ pub(crate) struct SmartMeter<'a> {
+@@ -27,6 +33,14 @@ pub(crate) struct SmartMeter<'a> {
  }
  
  impl Meter for SmartMeter<'_> {
@@ -3592,7 +3596,38 @@ index aa3778c6..6f7744a9 100644
      fn on_upload(&self, bytes: u64) {
          self.tracked.uploaded(bytes);
          self.flow.on_upload();
-@@ -77,7 +87,7 @@ fn budget_ran_out(err: &io::Error, deadline: Instant, overall: Instant, now: Ins
+@@ -62,6 +76,30 @@ pub(crate) fn classify(tap: SmartFlow, head: &[u8]) -> SmartFlow {
+     tap.with_tls(head.first() == Some(&TLS_RECORD))
+ }
+ 
++/// How long the server may take to answer the bytes the client opened with, in milliseconds.
++/// `None` when they are not known to call for an answer: mail and SSH servers speak first, and
++/// other protocols may only send.
++pub(crate) fn patience(head: &[u8], port: u16) -> Option<u64> {
++    if head.first() == Some(&TLS_RECORD) {
++        return Some(TLS_PATIENCE);
++    }
++    // The client can be too late for the first read, but port 80 carries requests.
++    let request = if head.is_empty() {
++        port == 80
++    } else {
++        is_http_request(head)
++    };
++    request.then_some(HTTP_PATIENCE)
++}
++
++/// A method in capitals and the start of its target, which also takes in the HTTP/2 preface.
++fn is_http_request(head: &[u8]) -> bool {
++    let method = head.iter().take_while(|b| b.is_ascii_uppercase()).count();
++    (3..=7).contains(&method)
++        && head.get(method) == Some(&b' ')
++        && matches!(head.get(method + 1), Some(b'/' | b'*' | b'h'))
++}
++
+ fn attempt_deadline(started: Instant, overall: Instant, budget: Option<Duration>) -> Instant {
+     match budget {
+         Some(budget) => overall.min(started + budget),
+@@ -77,7 +115,7 @@ fn budget_ran_out(err: &io::Error, deadline: Instant, overall: Instant, now: Ins
  /// What a dial's failure is judged against, read as the dial begins.
  #[derive(Clone, Copy)]
  pub(crate) struct Before {
@@ -3601,7 +3636,7 @@ index aa3778c6..6f7744a9 100644
      proxied: u64,
  }
  
-@@ -120,14 +130,6 @@ struct Attempt<'a> {
+@@ -120,14 +158,6 @@ struct Attempt<'a> {
      site: Option<&'a str>,
  }
  
@@ -3616,7 +3651,7 @@ index aa3778c6..6f7744a9 100644
  impl Attempt<'_> {
      fn connected(
          &self,
-@@ -174,147 +176,538 @@ impl Attempt<'_> {
+@@ -174,147 +204,538 @@ impl Attempt<'_> {
          outbounds.smart_dial_failed(before.epoch, chain, self.site, err, elapsed, corroborated);
          outbounds.note_dial_failed(chain, kind, Network::Tcp, err);
      }
@@ -3687,8 +3722,8 @@ index aa3778c6..6f7744a9 100644
 +            deadline: Instant::now() + limit,
 +            round: 0,
 +            swept: false,
-+        }
-+    }
+         }
+     }
 +    /// How many members the next round may dial. Once a whole list has failed, repeating it in
 +    /// full only multiplies dials, while its head still notices a network that came back.
 +    fn width(&self) -> usize {
@@ -3736,7 +3771,7 @@ index aa3778c6..6f7744a9 100644
 +        };
 +        if !out.has_smart(&chain) || (flow.meta.network == Network::Udp && !udp) {
 +            return None;
-         }
++        }
 +        Some(Decision {
 +            direct: out.counts_direct(leaf.as_ref()),
 +            carried: Default::default(),
@@ -3890,7 +3925,7 @@ index aa3778c6..6f7744a9 100644
 +            return Err(last.unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
 +        };
 +        first = next;
-     }
++    }
  }
  
 -/// Dials a flow whose chain has a smart group, redialling the group's next member after a
@@ -4273,8 +4308,40 @@ index aa3778c6..6f7744a9 100644
  #[cfg(test)]
  pub(crate) mod tests {
      mod attached;
+@@ -644,6 +1065,31 @@ rules: ['DOMAIN,nested.org,outer', 'MATCH,s']"
+         assert!(!end.cancelled);
+     }
+ 
++    #[test]
++    fn only_a_tls_hello_or_an_http_request_calls_for_an_answer() {
++        assert_eq!(patience(&[0x16, 3, 1], 8443), Some(TLS_PATIENCE));
++        for head in [
++            &b"GET / HTTP/1.1\r\n"[..],
++            b"OPTIONS * HTTP/1.1\r\n",
++            b"POST http://a.test/ HTTP/1.1\r\n",
++            b"PRI * HTTP/2.0\r\n",
++        ] {
++            assert_eq!(patience(head, 8080), Some(HTTP_PATIENCE));
++        }
++        // Port 80 stands in only for an opening that was not read.
++        assert_eq!(patience(b"", 80), Some(HTTP_PATIENCE));
++        for (head, port) in [
++            (&b""[..], 8080),
++            (b"SSH-2.0-x\r\n", 22),
++            (b"EHLO a\r\n", 25),
++            (b"USER a b c d\r\n", 6667),
++            (b"GET", 8080),
++            (b"\x00\x01", 80),
++        ] {
++            assert_eq!(patience(head, port), None, "{head:?}");
++        }
++    }
++
+     #[test]
+     fn the_attempt_deadline_is_the_shorter_of_budget_and_overall() {
+         let started = Instant::now();
 diff --git a/crates/tunnel/src/table.rs b/crates/tunnel/src/table.rs
-index 1c311045..0c50cef9 100644
+index 1c311045..9e915a83 100644
 --- a/crates/tunnel/src/table.rs
 +++ b/crates/tunnel/src/table.rs
 @@ -113,6 +113,7 @@ use delivery::Delivery;
@@ -4285,7 +4352,7 @@ index 1c311045..0c50cef9 100644
      pub record: Arc<ConnRecord>,
      /// Set once the `Request` is queued; written only under `retired`.
      listed: AtomicBool,
-@@ -121,8 +122,31 @@ pub struct Tracked {
+@@ -121,8 +122,39 @@ pub struct Tracked {
      table: Arc<ConnTable>,
  }
  
@@ -4293,6 +4360,7 @@ index 1c311045..0c50cef9 100644
 +    epoch: u64,
 +    client_failed: AtomicBool,
 +    client_closed: AtomicBool,
++    patience: std::sync::OnceLock<u64>,
 +    metrics: concord_group::SmartMetrics,
 +    out: std::sync::Weak<concord_group::Outbounds>,
 +}
@@ -4310,6 +4378,13 @@ index 1c311045..0c50cef9 100644
 +        }
 +    }
 +
++    /// The client opened with something that the server answers within this many milliseconds.
++    pub(crate) fn expect_reply(&self, patience: u64) {
++        if let Some(m) = self.metrics.get() {
++            let _ = m.patience.set(patience);
++        }
++    }
++
      pub fn uploaded(self: &Arc<Self>, bytes: u64) {
 +        if let Some(m) = self.metrics.get() {
 +            m.metrics.add(false, bytes);
@@ -4317,7 +4392,7 @@ index 1c311045..0c50cef9 100644
          self.record.upload.fetch_add(bytes, Ordering::Relaxed);
          self.table
              .push(Direction::Upload, self.record.direct, bytes);
-@@ -130,7 +154,18 @@ impl Tracked {
+@@ -130,7 +162,18 @@ impl Tracked {
      }
  
      pub fn downloaded(self: &Arc<Self>, bytes: u64) {
@@ -4337,7 +4412,7 @@ index 1c311045..0c50cef9 100644
          self.table
              .push(Direction::Download, self.record.direct, bytes);
          self.mark_dirty();
-@@ -155,10 +190,49 @@ impl Drop for Tracked {
+@@ -155,10 +198,50 @@ impl Drop for Tracked {
  /// Removes the connection from the table when the task that owns it ends, whichever
  /// way it ends, so a connection cannot leak out of `connection.list`.
  pub struct Registration {
@@ -4375,6 +4450,7 @@ index 1c311045..0c50cef9 100644
 +                epoch,
 +                client_failed: AtomicBool::new(false),
 +                client_closed: AtomicBool::new(false),
++                patience: Default::default(),
 +                metrics: Default::default(),
 +                out: Arc::downgrade(outbounds),
 +            }));
@@ -4387,7 +4463,7 @@ index 1c311045..0c50cef9 100644
      pub fn tracked(&self) -> &Arc<Tracked> {
          &self.tracked
      }
-@@ -169,6 +243,19 @@ impl Drop for Registration {
+@@ -169,6 +252,20 @@ impl Drop for Registration {
          let table = &self.tracked.table;
          table.usage.leave(&self.tracked.record);
          self.tracked.record.settle_end();
@@ -4402,12 +4478,13 @@ index 1c311045..0c50cef9 100644
 +            let mut measured = m.metrics.finish(window);
 +            measured.dial_ms = self.dial_ms;
 +            measured.client_closed = m.client_closed.load(Ordering::Relaxed);
++            measured.patience = m.patience.get().copied();
 +            outbounds.smart_closed(m.epoch, &self.tracked.record, measured);
 +        }
          self.tracked.record.close();
          table.retire(&self.tracked);
          // A destructor may deliver events while its caller's panic is still unwinding.
-@@ -278,7 +365,10 @@ impl ConnTable {
+@@ -278,7 +375,10 @@ impl ConnTable {
          }
          self.usage.enter(&record);
          Registration {
@@ -4419,7 +4496,7 @@ index 1c311045..0c50cef9 100644
                  listed: AtomicBool::new(false),
                  retired: Mutex::new(false),
 diff --git a/crates/tunnel/src/tcp.rs b/crates/tunnel/src/tcp.rs
-index 16e4488a..3acd5247 100644
+index 16e4488a..b2e456c4 100644
 --- a/crates/tunnel/src/tcp.rs
 +++ b/crates/tunnel/src/tcp.rs
 @@ -45,6 +45,14 @@ const FIRST_BYTES_MAX: usize = 4 * 1024;
@@ -4437,7 +4514,7 @@ index 16e4488a..3acd5247 100644
      fn on_upload(&self, bytes: u64) {
          self.0.uploaded(bytes);
      }
-@@ -89,6 +97,9 @@ pub(crate) async fn handle(
+@@ -89,8 +97,14 @@ pub(crate) async fn handle(
      let Some(registration) = inner.table.register_since(record, closes) else {
          return;
      };
@@ -4446,8 +4523,13 @@ index 16e4488a..3acd5247 100644
 +        .tcp_counters(&remote, flow.smart_dial_ms);
      let tracked = registration.tracked();
      drop(runtime);
++    if let Some(patience) = smart::patience(&head, tracked.record.meta.dst_port) {
++        tracked.expect_reply(patience);
++    }
      let tap = tap.map(|tap| smart::classify(tap, &head));
-@@ -510,7 +521,9 @@ async fn dial_own(
+     let local: BoxStream = if head.is_empty() {
+         stream
+@@ -510,7 +524,9 @@ async fn dial_own(
      tracing::info!("{}", decision.match_text(&flow, &own.live));
      let registration = inner
          .table
@@ -4458,7 +4540,7 @@ index 16e4488a..3acd5247 100644
      let stream = Box::new(MeteredStream::new(remote, registration));
      Ok((stream, decision, flow))
  }
-@@ -522,27 +535,59 @@ pub(crate) async fn associate_inner(
+@@ -522,27 +538,59 @@ pub(crate) async fn associate_inner(
      own: Own<'_>,
  ) -> io::Result<Arc<dyn PacketSession>> {
      let mut flow = own.flow(Network::Udp, runtime)?;
