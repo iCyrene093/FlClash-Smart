@@ -45,6 +45,10 @@ pub struct Measured {
     pub latency: u64,
     pub dial_ms: Option<u64>,
     pub window: Option<(u64, u64)>,
+    /// Since the last downloaded byte, by the wall clock: a suspended device was idle too.
+    pub idle_ms: Option<u64>,
+    /// The client had closed its side before the connection failed.
+    pub client_closed: bool,
 }
 pub struct Metrics {
     start: Instant,
@@ -60,6 +64,12 @@ impl Default for Metrics {
         }
     }
 }
+fn wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 impl Metrics {
     pub fn add(&self, download: bool, bytes: u64) {
         if bytes == 0 {
@@ -69,19 +79,19 @@ impl Metrics {
             self.first
                 .get_or_init(|| self.start.elapsed().as_millis() as u64);
         }
-        let ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
         let [up, down] = &self.rates;
-        lock(if download { down } else { up }).push(ms, bytes);
+        lock(if download { down } else { up }).push(wall_ms(), bytes);
     }
     pub fn finish(&self, window: Option<(u64, u64)>) -> Measured {
+        let [_, down] = &self.rates;
+        let last = lock(down).last;
         Measured {
             peak: self.rates.each_ref().map(|w| lock(w).peak as f64 / 1024.),
             latency: self.first.get().copied().unwrap_or_default(),
             dial_ms: None,
             window,
+            idle_ms: last.map(|slot| wall_ms().saturating_sub(slot.saturating_mul(100))),
+            client_closed: false,
         }
     }
 }

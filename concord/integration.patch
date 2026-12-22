@@ -138,7 +138,7 @@ index 6d706105..34227bf8 100644
      }
  }
 diff --git a/crates/common/src/stream.rs b/crates/common/src/stream.rs
-index c57d436a..11f51fed 100644
+index c57d436a..bde0e27b 100644
 --- a/crates/common/src/stream.rs
 +++ b/crates/common/src/stream.rs
 @@ -37,6 +37,11 @@ pub trait DirectIo: Send {
@@ -153,7 +153,7 @@ index c57d436a..11f51fed 100644
  }
  
  /// A connection a stack serves from an attached socket.
-@@ -47,6 +52,12 @@ pub trait Attached: Send {
+@@ -47,6 +52,17 @@ pub trait Attached: Send {
      /// Ready once both directions closed, or with the error that ended the connection.
      /// Dropping it before then aborts the connection.
      fn poll_done(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
@@ -161,6 +161,11 @@ index c57d436a..11f51fed 100644
 +    /// Whether the error `poll_done` gave came from the stack's own connection. `false` when it
 +    /// came from the socket or the stack cannot tell.
 +    fn stack_failed(&self) -> bool {
++        false
++    }
++
++    /// Whether the side that did not fail had closed before the error, as far as is known.
++    fn other_closed(&self) -> bool {
 +        false
 +    }
  }
@@ -2555,27 +2560,35 @@ index 8ea56fbf..77ead2c4 100644
      fn default() -> Self {
          ListenSpec {
 diff --git a/crates/net/src/relay.rs b/crates/net/src/relay.rs
-index 5f0a2a4c..5089e4ab 100644
+index 5f0a2a4c..4234d4c0 100644
 --- a/crates/net/src/relay.rs
 +++ b/crates/net/src/relay.rs
-@@ -27,6 +27,9 @@ pub trait Meter: Send + Sync {
+@@ -27,6 +27,13 @@ pub trait Meter: Send + Sync {
      fn on_upload(&self, bytes: u64);
      fn on_download(&self, bytes: u64);
  
 +    /// Only a fault attributable to the first stream, never an ambiguous copy error.
 +    fn on_first_error(&self) {}
 +
++    /// The relay failed after the first stream had closed its side. A peer can answer a close
++    /// with a reset, so the error says nothing about the second stream.
++    fn on_first_closed(&self) {}
++
      /// The increase in the stack's download total. The time of the first byte is unknown.
      fn on_reported_download(&self, bytes: u64) {
          self.on_download(bytes);
-@@ -87,12 +90,26 @@ impl From<io::ErrorKind> for Fault {
+@@ -87,12 +94,30 @@ impl From<io::ErrorKind> for Fault {
  }
  
  impl Fault {
 -    fn end(self, direction: Direction, up: &Half) -> RelayEnd {
-+    /// A combined socket operation does not say which side failed, but a stack knows whether its
-+    /// own connection did. How the relay ended stays as it was.
-+    fn blame_stack<S: Stream + ?Sized>(&self, first: &mut S, meter: &dyn Meter) {
++    /// Tells the meter what the error alone does not: whether the first stream had closed, and
++    /// after a combined socket operation, whether it was a stack's own connection that failed.
++    /// How the relay ended stays as it was.
++    fn explain<S: Stream + ?Sized>(&self, first: &mut S, up: &Half, meter: &dyn Meter) {
++        if matches!(up.phase, Phase::ReadDone | Phase::Finished) {
++            meter.on_first_closed();
++        }
 +        if matches!(self, Fault::Unknown(_))
 +            && first.direct().is_some_and(|direct| direct.stack_failed())
 +        {
@@ -2597,53 +2610,59 @@ index 5f0a2a4c..5089e4ab 100644
          };
          if second && matches!(up.phase, Phase::Reading) {
              RelayEnd::SecondFailed(err)
-@@ -691,7 +708,12 @@ pub async fn relay(
+@@ -691,7 +716,17 @@ pub async fn relay(
              report(handover, &mut up, &mut down, meter);
              match done {
                  Poll::Ready(Ok(())) => return Poll::Ready(RelayEnd::Eof),
 -                Poll::Ready(Err(err)) => return Poll::Ready(RelayEnd::Error(err)),
 +                Poll::Ready(Err(err)) => {
-+                    if handover.stack_first && handover.handle.stack_failed() {
++                    let handle = &handover.handle;
++                    if handover.stack_first && handle.stack_failed() {
 +                        meter.on_first_error();
++                    }
++                    // The stream that did not fail is the first one.
++                    if handover.stack_first != handle.stack_failed() && handle.other_closed() {
++                        meter.on_first_closed();
 +                    }
 +                    return Poll::Ready(RelayEnd::Error(err));
 +                }
                  Poll::Pending => {}
              }
              let tick = ticker.get_or_insert_with(|| Box::pin(sleep(ATTACHED_REPORT)));
-@@ -719,7 +741,8 @@ pub async fn relay(
+@@ -719,7 +754,8 @@ pub async fn relay(
              if !up.finished() {
                  match up.poll(cx, &mut *a, &mut *b, &on_upload) {
                      Poll::Ready(Err(fault)) => {
 -                        return Poll::Ready(fault.end(Direction::Upload, &up));
-+                        fault.blame_stack(&mut *a, meter);
++                        fault.explain(&mut *a, &up, meter);
 +                        return Poll::Ready(fault.end(Direction::Upload, &up, meter));
                      }
                      Poll::Ready(Ok(Step::Progress)) => progressed = true,
                      Poll::Ready(Ok(Step::Finished)) => {
-@@ -731,7 +754,8 @@ pub async fn relay(
+@@ -731,7 +767,8 @@ pub async fn relay(
              if !down.finished() {
                  match down.poll(cx, &mut *b, &mut *a, &on_download) {
                      Poll::Ready(Err(fault)) => {
 -                        return Poll::Ready(fault.end(Direction::Download, &up));
-+                        fault.blame_stack(&mut *a, meter);
++                        fault.explain(&mut *a, &up, meter);
 +                        return Poll::Ready(fault.end(Direction::Download, &up, meter));
                      }
                      Poll::Ready(Ok(Step::Progress)) => progressed = true,
                      Poll::Ready(Ok(Step::Finished)) => {
 diff --git a/crates/net/src/relay/tests.rs b/crates/net/src/relay/tests.rs
-index e2559b6f..047da470 100644
+index e2559b6f..3cef965d 100644
 --- a/crates/net/src/relay/tests.rs
 +++ b/crates/net/src/relay/tests.rs
-@@ -18,6 +18,7 @@ impl Fault {
+@@ -18,6 +18,8 @@ impl Fault {
  struct Counters {
      up: AtomicU64,
      down: AtomicU64,
 +    first_errors: AtomicU64,
++    first_closed: AtomicU64,
  }
  
  impl Meter for Counters {
-@@ -28,6 +29,10 @@ impl Meter for Counters {
+@@ -28,6 +30,14 @@ impl Meter for Counters {
      fn on_download(&self, bytes: u64) {
          self.down.fetch_add(bytes, Ordering::Relaxed);
      }
@@ -2651,10 +2670,14 @@ index e2559b6f..047da470 100644
 +    fn on_first_error(&self) {
 +        self.first_errors.fetch_add(1, Ordering::Relaxed);
 +    }
++
++    fn on_first_closed(&self) {
++        self.first_closed.fetch_add(1, Ordering::Relaxed);
++    }
  }
  
  fn pair(capacity: usize) -> (BoxStream, DuplexStream) {
-@@ -1897,3 +1902,119 @@ async fn peeked_stream_reclassifies_within_one_half_poll_for_direct_and_tcp() {
+@@ -1897,3 +1907,146 @@ async fn peeked_stream_reclassifies_within_one_half_poll_for_direct_and_tcp() {
      #[cfg(any(target_os = "linux", target_os = "android"))]
      assert!(matches!(half.bulk, Bulk::Pipe(_)));
  }
@@ -2774,59 +2797,149 @@ index e2559b6f..047da470 100644
 +        }
 +    }
 +}
++
++#[tokio::test]
++async fn a_reset_after_the_first_stream_closed_is_told_apart() {
++    for closes in [true, false] {
++        let (client, mut client_far) = pair(1024);
++        let (remote, mut remote_far) = crate::test_support::loopback_pair().await;
++        let meter = Counters::default();
++        let cancel = CancellationToken::new();
++        let peers = async {
++            if closes {
++                client_far.shutdown().await.unwrap();
++                assert_eq!(remote_far.read(&mut [0; 1]).await.unwrap(), 0);
++            }
++            remote_far.set_zero_linger().unwrap();
++            drop(remote_far);
++            client_far
++        };
++        let (outcome, _client_far) =
++            tokio::join!(relay(client, Box::new(remote), &meter, &cancel), peers);
++        assert!(!matches!(outcome.end, RelayEnd::Eof));
++        assert_eq!(
++            meter.first_closed.load(Ordering::Relaxed),
++            u64::from(closes)
++        );
++        assert_eq!(meter.first_errors.load(Ordering::Relaxed), 0);
++    }
++}
 diff --git a/crates/netstack/src/attach.rs b/crates/netstack/src/attach.rs
-index aa326fd0..0b258caf 100644
+index aa326fd0..f384aea5 100644
 --- a/crates/netstack/src/attach.rs
 +++ b/crates/netstack/src/attach.rs
-@@ -129,6 +129,8 @@ pub(crate) struct Link {
+@@ -129,19 +129,45 @@ pub(crate) struct Link {
      up: AtomicU64,
      down: AtomicU64,
      cancelled: AtomicBool,
-+    /// Written under `done`, with the result it describes.
-+    stack_failed: AtomicBool,
-     done: Mutex<Option<Result<(), io::ErrorKind>>>,
+-    done: Mutex<Option<Result<(), io::ErrorKind>>>,
++    done: Mutex<Option<Done>>,
      waker: AtomicWaker,
  }
-@@ -137,11 +139,21 @@ impl Link {
-     fn close(&self, state: &mut SharedState, result: Result<(), io::ErrorKind>) {
+ 
++/// How the connection ended, and for an error which side failed.
++#[derive(Clone, Copy)]
++struct Done {
++    result: Result<(), io::ErrorKind>,
++    stack_failed: bool,
++    other_closed: bool,
++}
++
+ impl Link {
+-    fn close(&self, state: &mut SharedState, result: Result<(), io::ErrorKind>) {
++    /// Ends with the stack's own connection, whose error `result` is.
++    fn close(
++        &self,
++        state: &mut SharedState,
++        result: Result<(), io::ErrorKind>,
++        socket_closed: bool,
++    ) {
          let passed = std::mem::take(&mut state.passed);
          self.up.fetch_add(passed, Ordering::Relaxed);
 -        self.finish(result);
-+        self.settle(result, result.is_err());
++        self.settle(Done {
++            result,
++            stack_failed: result.is_err(),
++            other_closed: socket_closed,
++        });
      }
  
      pub fn finish(&self, result: Result<(), io::ErrorKind>) {
 -        lock(&self.done).get_or_insert(result);
-+        self.settle(result, false);
++        self.settle(Done {
++            result,
++            stack_failed: false,
++            other_closed: false,
++        });
 +    }
 +
-+    fn settle(&self, result: Result<(), io::ErrorKind>, stack_failed: bool) {
-+        {
-+            let mut done = lock(&self.done);
-+            if done.is_none() {
-+                self.stack_failed.store(stack_failed, Ordering::Relaxed);
-+                *done = Some(result);
-+            }
-+        }
++    fn settle(&self, done: Done) {
++        lock(&self.done).get_or_insert(done);
          self.waker.wake();
      }
  
-@@ -264,7 +276,7 @@ impl Attachment {
+@@ -193,7 +219,7 @@ impl PendingAttachment {
+     }
+ 
+     pub fn close(&self, state: &mut SharedState, result: Result<(), io::ErrorKind>) {
+-        self.link.close(state, result);
++        self.link.close(state, result, false);
+     }
+ 
+     pub fn activate(self, owner: Option<&dyn SocketOwner>) -> io::Result<Attachment> {
+@@ -235,7 +261,7 @@ impl Attachment {
+ 
+     /// Ends the attachment when its connection goes, counting bytes passed straight through.
+     pub fn close(&self, state: &mut SharedState, result: Result<(), io::ErrorKind>) {
+-        self.link.close(state, result);
++        self.link.close(state, result, self.read_eof);
+     }
+ 
+     /// Moves what both sides allow; true once both directions have closed or the
+@@ -264,7 +290,11 @@ impl Attachment {
          wakes: &mut Wakes,
      ) -> bool {
          if let Some(kind) = state.error {
 -            self.link.finish(Err(kind));
-+            self.link.settle(Err(kind), true);
++            self.link.settle(Done {
++                result: Err(kind),
++                stack_failed: true,
++                other_closed: self.read_eof,
++            });
              return true;
          }
          if let Err(err) = self
-@@ -397,6 +409,10 @@ impl Attached for Handle {
+@@ -272,7 +302,11 @@ impl Attachment {
+             .and_then(|()| self.download(state, pool))
+         {
+             tcb.abort(state, wakes, err.kind());
+-            self.link.finish(Err(err.kind()));
++            self.link.settle(Done {
++                result: Err(err.kind()),
++                stack_failed: false,
++                other_closed: state.recv_eof,
++            });
+             return true;
+         }
+         if self.write_shut && self.read_eof {
+@@ -391,12 +425,20 @@ impl Attached for Handle {
+ 
+     fn poll_done(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+         self.link.waker.register(cx.waker());
+-        match *lock(&self.link.done) {
++        match lock(&self.link.done).map(|done| done.result) {
+             Some(Ok(())) => Poll::Ready(Ok(())),
+             Some(Err(kind)) => Poll::Ready(Err(io::Error::from(kind))),
              None => Poll::Pending,
          }
      }
 +
 +    fn stack_failed(&self) -> bool {
-+        self.link.stack_failed.load(Ordering::Relaxed)
++        lock(&self.link.done).is_some_and(|done| done.stack_failed)
++    }
++
++    fn other_closed(&self) -> bool {
++        lock(&self.link.done).is_some_and(|done| done.other_closed)
 +    }
  }
  
@@ -2845,10 +2958,10 @@ index 19f44cbf..625f45c7 100644
 +    }
  }
 diff --git a/crates/netstack/src/tests.rs b/crates/netstack/src/tests.rs
-index b31349b3..38b55f05 100644
+index b31349b3..cb8a5577 100644
 --- a/crates/netstack/src/tests.rs
 +++ b/crates/netstack/src/tests.rs
-@@ -1213,6 +1213,54 @@ async fn a_socket_handed_over_as_the_connection_resets_is_released() {
+@@ -1213,6 +1213,55 @@ async fn a_socket_handed_over_as_the_connection_resets_is_released() {
          matches!(&done, Poll::Ready(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionReset),
          "{done:?}"
      );
@@ -2898,6 +3011,7 @@ index b31349b3..38b55f05 100644
 +        )
 +        .await;
 +        assert_eq!(attached.stack_failed(), client_resets);
++        assert!(!attached.other_closed(), "neither side had closed");
 +        drop(client);
 +    }
  }
@@ -3402,7 +3516,7 @@ index 3d8b2df1..d7951f0a 100644
      flow.ip_resolved = true;
      let Some(host) = flow.host.clone() else {
 diff --git a/crates/tunnel/src/smart.rs b/crates/tunnel/src/smart.rs
-index aa3778c6..7414c29a 100644
+index aa3778c6..6f7744a9 100644
 --- a/crates/tunnel/src/smart.rs
 +++ b/crates/tunnel/src/smart.rs
 @@ -5,7 +5,7 @@ use std::sync::Arc;
@@ -3428,7 +3542,7 @@ index aa3778c6..7414c29a 100644
  
  pub(crate) struct SmartMeter<'a> {
      pub tracked: &'a Arc<Tracked>,
-@@ -27,6 +29,10 @@ pub(crate) struct SmartMeter<'a> {
+@@ -27,6 +29,14 @@ pub(crate) struct SmartMeter<'a> {
  }
  
  impl Meter for SmartMeter<'_> {
@@ -3436,10 +3550,14 @@ index aa3778c6..7414c29a 100644
 +        self.tracked.client_failed();
 +    }
 +
++    fn on_first_closed(&self) {
++        self.tracked.client_closed();
++    }
++
      fn on_upload(&self, bytes: u64) {
          self.tracked.uploaded(bytes);
          self.flow.on_upload();
-@@ -77,7 +83,7 @@ fn budget_ran_out(err: &io::Error, deadline: Instant, overall: Instant, now: Ins
+@@ -77,7 +87,7 @@ fn budget_ran_out(err: &io::Error, deadline: Instant, overall: Instant, now: Ins
  /// What a dial's failure is judged against, read as the dial begins.
  #[derive(Clone, Copy)]
  pub(crate) struct Before {
@@ -3448,7 +3566,7 @@ index aa3778c6..7414c29a 100644
      proxied: u64,
  }
  
-@@ -120,14 +126,6 @@ struct Attempt<'a> {
+@@ -120,14 +130,6 @@ struct Attempt<'a> {
      site: Option<&'a str>,
  }
  
@@ -3463,7 +3581,7 @@ index aa3778c6..7414c29a 100644
  impl Attempt<'_> {
      fn connected(
          &self,
-@@ -174,147 +172,538 @@ impl Attempt<'_> {
+@@ -174,147 +176,538 @@ impl Attempt<'_> {
          outbounds.smart_dial_failed(before.epoch, chain, self.site, err, elapsed, corroborated);
          outbounds.note_dial_failed(chain, kind, Network::Tcp, err);
      }
@@ -3534,8 +3652,8 @@ index aa3778c6..7414c29a 100644
 +            deadline: Instant::now() + limit,
 +            round: 0,
 +            swept: false,
-         }
-     }
++        }
++    }
 +    /// How many members the next round may dial. Once a whole list has failed, repeating it in
 +    /// full only multiplies dials, while its head still notices a network that came back.
 +    fn width(&self) -> usize {
@@ -3583,7 +3701,7 @@ index aa3778c6..7414c29a 100644
 +        };
 +        if !out.has_smart(&chain) || (flow.meta.network == Network::Udp && !udp) {
 +            return None;
-+        }
+         }
 +        Some(Decision {
 +            direct: out.counts_direct(leaf.as_ref()),
 +            carried: Default::default(),
@@ -3737,7 +3855,7 @@ index aa3778c6..7414c29a 100644
 +            return Err(last.unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
 +        };
 +        first = next;
-+    }
+     }
  }
  
 -/// Dials a flow whose chain has a smart group, redialling the group's next member after a
@@ -4121,7 +4239,7 @@ index aa3778c6..7414c29a 100644
  pub(crate) mod tests {
      mod attached;
 diff --git a/crates/tunnel/src/table.rs b/crates/tunnel/src/table.rs
-index 1c311045..a2582cc2 100644
+index 1c311045..0c50cef9 100644
 --- a/crates/tunnel/src/table.rs
 +++ b/crates/tunnel/src/table.rs
 @@ -113,6 +113,7 @@ use delivery::Delivery;
@@ -4132,13 +4250,14 @@ index 1c311045..a2582cc2 100644
      pub record: Arc<ConnRecord>,
      /// Set once the `Request` is queued; written only under `retired`.
      listed: AtomicBool,
-@@ -121,8 +122,24 @@ pub struct Tracked {
+@@ -121,8 +122,31 @@ pub struct Tracked {
      table: Arc<ConnTable>,
  }
  
 +struct SmartObservation {
 +    epoch: u64,
 +    client_failed: AtomicBool,
++    client_closed: AtomicBool,
 +    metrics: concord_group::SmartMetrics,
 +    out: std::sync::Weak<concord_group::Outbounds>,
 +}
@@ -4150,6 +4269,12 @@ index 1c311045..a2582cc2 100644
 +        }
 +    }
 +
++    pub(crate) fn client_closed(&self) {
++        if let Some(m) = self.metrics.get() {
++            m.client_closed.store(true, Ordering::Relaxed);
++        }
++    }
++
      pub fn uploaded(self: &Arc<Self>, bytes: u64) {
 +        if let Some(m) = self.metrics.get() {
 +            m.metrics.add(false, bytes);
@@ -4157,7 +4282,7 @@ index 1c311045..a2582cc2 100644
          self.record.upload.fetch_add(bytes, Ordering::Relaxed);
          self.table
              .push(Direction::Upload, self.record.direct, bytes);
-@@ -130,7 +147,18 @@ impl Tracked {
+@@ -130,7 +154,18 @@ impl Tracked {
      }
  
      pub fn downloaded(self: &Arc<Self>, bytes: u64) {
@@ -4177,7 +4302,7 @@ index 1c311045..a2582cc2 100644
          self.table
              .push(Direction::Download, self.record.direct, bytes);
          self.mark_dirty();
-@@ -155,10 +183,48 @@ impl Drop for Tracked {
+@@ -155,10 +190,49 @@ impl Drop for Tracked {
  /// Removes the connection from the table when the task that owns it ends, whichever
  /// way it ends, so a connection cannot leak out of `connection.list`.
  pub struct Registration {
@@ -4214,6 +4339,7 @@ index 1c311045..a2582cc2 100644
 +            let _ = self.tracked.metrics.set(Box::new(SmartObservation {
 +                epoch,
 +                client_failed: AtomicBool::new(false),
++                client_closed: AtomicBool::new(false),
 +                metrics: Default::default(),
 +                out: Arc::downgrade(outbounds),
 +            }));
@@ -4226,7 +4352,7 @@ index 1c311045..a2582cc2 100644
      pub fn tracked(&self) -> &Arc<Tracked> {
          &self.tracked
      }
-@@ -169,6 +235,18 @@ impl Drop for Registration {
+@@ -169,6 +243,19 @@ impl Drop for Registration {
          let table = &self.tracked.table;
          table.usage.leave(&self.tracked.record);
          self.tracked.record.settle_end();
@@ -4240,12 +4366,13 @@ index 1c311045..a2582cc2 100644
 +                .and_then(concord_platform::TcpCounters::window);
 +            let mut measured = m.metrics.finish(window);
 +            measured.dial_ms = self.dial_ms;
++            measured.client_closed = m.client_closed.load(Ordering::Relaxed);
 +            outbounds.smart_closed(m.epoch, &self.tracked.record, measured);
 +        }
          self.tracked.record.close();
          table.retire(&self.tracked);
          // A destructor may deliver events while its caller's panic is still unwinding.
-@@ -278,7 +356,10 @@ impl ConnTable {
+@@ -278,7 +365,10 @@ impl ConnTable {
          }
          self.usage.enter(&record);
          Registration {
@@ -4257,10 +4384,10 @@ index 1c311045..a2582cc2 100644
                  listed: AtomicBool::new(false),
                  retired: Mutex::new(false),
 diff --git a/crates/tunnel/src/tcp.rs b/crates/tunnel/src/tcp.rs
-index 16e4488a..54216640 100644
+index 16e4488a..3acd5247 100644
 --- a/crates/tunnel/src/tcp.rs
 +++ b/crates/tunnel/src/tcp.rs
-@@ -45,6 +45,10 @@ const FIRST_BYTES_MAX: usize = 4 * 1024;
+@@ -45,6 +45,14 @@ const FIRST_BYTES_MAX: usize = 4 * 1024;
  pub(crate) struct TrackedMeter<'a>(pub(crate) &'a Arc<Tracked>);
  
  impl Meter for TrackedMeter<'_> {
@@ -4268,10 +4395,14 @@ index 16e4488a..54216640 100644
 +        self.0.client_failed();
 +    }
 +
++    fn on_first_closed(&self) {
++        self.0.client_closed();
++    }
++
      fn on_upload(&self, bytes: u64) {
          self.0.uploaded(bytes);
      }
-@@ -89,6 +93,9 @@ pub(crate) async fn handle(
+@@ -89,6 +97,9 @@ pub(crate) async fn handle(
      let Some(registration) = inner.table.register_since(record, closes) else {
          return;
      };
@@ -4281,7 +4412,7 @@ index 16e4488a..54216640 100644
      let tracked = registration.tracked();
      drop(runtime);
      let tap = tap.map(|tap| smart::classify(tap, &head));
-@@ -510,7 +517,9 @@ async fn dial_own(
+@@ -510,7 +521,9 @@ async fn dial_own(
      tracing::info!("{}", decision.match_text(&flow, &own.live));
      let registration = inner
          .table
@@ -4292,7 +4423,7 @@ index 16e4488a..54216640 100644
      let stream = Box::new(MeteredStream::new(remote, registration));
      Ok((stream, decision, flow))
  }
-@@ -522,27 +531,59 @@ pub(crate) async fn associate_inner(
+@@ -522,27 +535,59 @@ pub(crate) async fn associate_inner(
      own: Own<'_>,
  ) -> io::Result<Arc<dyn PacketSession>> {
      let mut flow = own.flow(Network::Udp, runtime)?;
