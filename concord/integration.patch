@@ -583,6 +583,82 @@ index 0f05a330..6be52c5b 100644
 +    assert_eq!(cfg.general.lgbm_update_interval, 36);
 +    assert_eq!(cfg.smart_collector_bytes, 524288);
  }
+diff --git a/crates/dns/src/doh.rs b/crates/dns/src/doh.rs
+index d93db281..14815f01 100644
+--- a/crates/dns/src/doh.rs
++++ b/crates/dns/src/doh.rs
+@@ -296,11 +296,18 @@ impl Client for DohClient {
+         let mut query = req.clone();
+         query.metadata.id = 0;
+         let bytes = encode(&query)?;
+-        let mut resp = by_deadline(cx, async {
++        let asked: Mutex<Option<H2Sender>> = Mutex::new(None);
++        let note = |sender: &Sender| {
++            if let Sender::H2(sender) = sender {
++                *lock(&asked) = Some(sender.clone());
++            }
++        };
++        let answer = by_deadline(cx, async {
+             let mut found = self.pooled().await;
+             // A pooled connection may have died since its last use, so a query it leaves
+             // unanswered is sent once more. A response that began is the server's answer.
+             if let Ok((sender, ticket)) = found {
++                note(&sender);
+                 match self.attempt(sender, ticket, &query, &bytes).await {
+                     Ok(resp) => return Ok(resp),
+                     Err(Failure::Final(err)) => return Err(err),
+@@ -314,11 +321,23 @@ impl Client for DohClient {
+                 Ok(pooled) => pooled,
+                 Err((resets, ticket)) => (self.dial_into_pool(resets, ticket, cx).await?, ticket),
+             };
++            note(&sender);
+             self.attempt(sender, ticket, &query, &bytes)
+                 .await
+                 .map_err(Failure::into_error)
+         })
+-        .await?;
++        .await;
++        // The path may have died under a connection that looks open, and every later query
++        // would wait on it too, until its ping fails.
++        if answer.is_err()
++            && tokio::time::Instant::now() >= cx.deadline
++            && let Some(asked) = lock(&asked).take()
++        {
++            lock(&self.pool)
++                .h2
++                .take_if(|current| Arc::ptr_eq(current, &asked));
++        }
++        let mut resp = answer?;
+         resp.metadata.id = original;
+         Ok(resp)
+     }
+diff --git a/crates/dns/src/doh/tests.rs b/crates/dns/src/doh/tests.rs
+index e76eb738..bc0714c8 100644
+--- a/crates/dns/src/doh/tests.rs
++++ b/crates/dns/src/doh/tests.rs
+@@ -509,3 +509,22 @@ async fn doh_h1_failure_and_late_h2_failure_do_not_evict_unrelated_or_new_sender
+         "late H2 #1 exchange failure must not evict replacement H2 #2"
+     );
+ }
++
++#[tokio::test]
++async fn a_pooled_h2_connection_that_leaves_a_query_unanswered_is_not_asked_again() {
++    let query = build_query("silent.test", RecordType::A).unwrap();
++    let silent = answering_h2(StatusCode::OK, Vec::new(), || {
++        Box::pin(std::future::pending())
++    })
++    .await;
++    let client = client_with_pool(Vec::new(), Some(silent.clone()));
++    let mut cx = Cx::new(Initiator::App);
++    // Another server answered first: the connection may be fine.
++    tokio::time::timeout(Duration::from_millis(50), client.exchange(&query, cx))
++        .await
++        .unwrap_err();
++    assert!(lock(&client.pool).h2.is_some());
++    cx.deadline = tokio::time::Instant::now() + Duration::from_millis(50);
++    client.exchange(&query, cx).await.unwrap_err();
++    assert!(lock(&client.pool).h2.is_none());
++}
 diff --git a/crates/download/src/fetch.rs b/crates/download/src/fetch.rs
 index 9e79a01a..e2d96609 100644
 --- a/crates/download/src/fetch.rs
@@ -1108,7 +1184,7 @@ index ecd0c045..4a906bf3 100644
      async fn a_refetch_of_a_missing_file_keeps_what_an_update_installed_meanwhile() {
          let dir = tempfile::tempdir().unwrap();
 diff --git a/crates/engine/tests/e2e/smart.rs b/crates/engine/tests/e2e/smart.rs
-index 2e15c512..302e42c7 100644
+index 2e15c512..5e805657 100644
 --- a/crates/engine/tests/e2e/smart.rs
 +++ b/crates/engine/tests/e2e/smart.rs
 @@ -117,9 +117,13 @@ async fn a_smart_group_redials_its_next_member_when_the_first_refuses() {
@@ -1253,7 +1329,7 @@ index 2e15c512..302e42c7 100644
      stream.write_all(&request).await?;
      let mut reply = [0u8; 10];
      stream.read_exact(&mut reply).await?;
-@@ -430,3 +466,423 @@ async fn now_is_the_member_a_new_site_dials_first_while_a_redial_takes_another()
+@@ -430,3 +466,492 @@ async fn now_is_the_member_a_new_site_dials_first_while_a_redial_takes_another()
      );
      rig.engine.shutdown().await;
  }
@@ -1629,19 +1705,32 @@ index 2e15c512..302e42c7 100644
 +}
 +
 +/// The node accepts every flow and passes nothing on, not even that the client left.
-+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-+async fn a_site_leaves_a_node_that_swallows_flows_once_its_client_gives_up() {
++async fn swallowing() -> SocketAddr {
 +    let hole = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-+    let swallowed = hole.local_addr().unwrap();
++    let addr = hole.local_addr().unwrap();
 +    tokio::spawn(async move {
 +        let mut held = Vec::new();
 +        while let Ok((stream, _)) = hole.accept().await {
 +            held.push(stream);
 +        }
 +    });
++    addr
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_site_leaves_a_node_that_swallows_flows_once_its_client_gives_up() {
++    leaves_once_the_client_gives_up(false).await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_site_leaves_a_node_that_swallows_flows_once_its_client_resets() {
++    leaves_once_the_client_gives_up(true).await;
++}
++
++async fn leaves_once_the_client_gives_up(resets: bool) {
 +    let echo = tcp_echo().await;
 +    let (server, _) = http_server(HashMap::from([("/ok", "ok".to_string())])).await;
-+    let first = Switched::new(swallowed, Duration::ZERO).await;
++    let first = Switched::new(swallowing().await, Duration::ZERO).await;
 +    let second = Switched::new(echo, Duration::from_millis(300)).await;
 +    let rig = Rig::new();
 +    let url = format!("http://{server}/ok");
@@ -1668,13 +1757,69 @@ index 2e15c512..302e42c7 100644
 +    };
 +    // Longer than a TLS server may take to answer.
 +    tokio::time::sleep(Duration::from_millis(4300)).await;
++    if resets {
++        client.set_zero_linger().unwrap();
++    }
 +    drop(client);
 +    tokio::time::sleep(Duration::from_millis(300)).await;
-+    assert_eq!(exits(), ["c1"], "the node still holds it");
++    let held: &[&str] = if resets { &[] } else { &["c1"] };
++    assert_eq!(exits(), held, "the node still holds it");
 +    let mut client = socks_connect_to(rig.mixed, "x.com", 443).await.unwrap();
 +    timeout(Duration::from_secs(3), round_trip(&mut client))
 +        .await
 +        .expect("the site moved to the member that answers");
++    rig.engine.shutdown().await;
++}
++
++/// Port 53 over TCP says nothing about who speaks first, and a name less than an address does.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_nameserver_given_by_name_leaves_a_node_that_swallows_its_queries() {
++    let nameserver = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
++    let answers = nameserver.local_addr().unwrap();
++    tokio::spawn(async move {
++        while let Ok((mut client, _)) = nameserver.accept().await {
++            tokio::spawn(async move {
++                let len = client.read_u16().await.ok()?;
++                let mut query = vec![0; usize::from(len)];
++                client.read_exact(&mut query).await.ok()?;
++                // The question alone, answered with 1.2.3.4.
++                let name = query[12..].iter().position(|&byte| byte == 0)?;
++                query.truncate(12 + name + 5);
++                query[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
++                query.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 1, 2, 3, 4]);
++                client.write_u16(query.len() as u16).await.ok()?;
++                client.write_all(&query).await.ok()
++            });
++        }
++    });
++    let (server, _) = http_server(HashMap::from([("/ok", "ok".to_string())])).await;
++    let first = Switched::new(swallowing().await, Duration::ZERO).await;
++    let second = Switched::new(answers, Duration::from_millis(300)).await;
++    let port = port_to_bind_later();
++    let rig = Rig::new();
++    let url = format!("http://{server}/ok");
++    let config = format!(
++        "dns:\n  enable: true\n  listen: 127.0.0.1:{port}\n  enhanced-mode: redir-host\n  ipv6: false\n  default-nameserver: ['127.0.0.1:1']\n  nameserver: ['tcp://dns.example:53#g']\nproxies:\n{}{}proxy-groups:\n  - {{name: g, type: smart, proxies: [c1, c2], url: '{url}', interval: 0}}\nrules:\n  - MATCH,g\n",
++        socks("c1", first.port),
++        socks("c2", second.port),
++    );
++    rig.apply(&config).await.unwrap();
++    rig.engine.start_listeners().await;
++    for name in ["c1", "c2"] {
++        assert!(rig.engine.test_delay(name, &url, 5000).await.value > 0);
++    }
++    let resolves = async |name: &str| {
++        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
++        let to = (Ipv4Addr::LOCALHOST, port);
++        socket.send_to(&dns_query(name), to).await.unwrap();
++        let mut buf = [0u8; 512];
++        let answer = timeout(Duration::from_secs(7), socket.recv_from(&mut buf)).await;
++        answer.is_ok_and(|got| buf[..got.unwrap().0].ends_with(&[1, 2, 3, 4]))
++    };
++    assert!(!resolves("a.example").await);
++    // What it learned is taken in off the query path.
++    tokio::time::sleep(Duration::from_millis(300)).await;
++    assert!(resolves("b.example").await, "the nameserver moved");
 +    rig.engine.shutdown().await;
 +}
 diff --git a/crates/group/Cargo.toml b/crates/group/Cargo.toml
@@ -3960,7 +4105,7 @@ index 3d8b2df1..d7951f0a 100644
      flow.ip_resolved = true;
      let Some(host) = flow.host.clone() else {
 diff --git a/crates/tunnel/src/smart.rs b/crates/tunnel/src/smart.rs
-index aa3778c6..3b86611d 100644
+index aa3778c6..294b6203 100644
 --- a/crates/tunnel/src/smart.rs
 +++ b/crates/tunnel/src/smart.rs
 @@ -5,7 +5,7 @@ use std::sync::Arc;
@@ -3972,7 +4117,7 @@ index aa3778c6..3b86611d 100644
  use concord_net::{Direction, Meter, RelayEnd, RelayOutcome};
  use concord_platform::is_local_exhaustion;
  use tokio::time::{Instant, timeout_at};
-@@ -17,9 +17,15 @@ use crate::runtime::{Inner, Runtime};
+@@ -17,9 +17,17 @@ use crate::runtime::{Inner, Runtime};
  use crate::table::Tracked;
  use crate::tcp::{DIAL_TIMEOUT, Dialed, FailedDial, dial_once};
  
@@ -3983,6 +4128,8 @@ index aa3778c6..3b86611d 100644
 +/// the server's own work, so it gets more time.
 +const TLS_PATIENCE: u64 = 4000;
 +const HTTP_PATIENCE: u64 = 8000;
++/// As for DNS over UDP: a query is dropped as soon as another server has answered it.
++pub(crate) const DNS_PATIENCE: u64 = 2000;
 +const LATER_WIDTH: usize = 2;
 +/// A dial cut off by the overall deadline counts against its member after this long, or after
 +/// the member's own estimate.
@@ -3990,11 +4137,13 @@ index aa3778c6..3b86611d 100644
  
  pub(crate) struct SmartMeter<'a> {
      pub tracked: &'a Arc<Tracked>,
-@@ -27,6 +33,18 @@ pub(crate) struct SmartMeter<'a> {
+@@ -27,6 +35,20 @@ pub(crate) struct SmartMeter<'a> {
  }
  
  impl Meter for SmartMeter<'_> {
 +    fn on_first_error(&self) {
++        // One that had waited long enough gave up like one that closes.
++        self.tracked.client_left();
 +        self.tracked.client_failed();
 +    }
 +
@@ -4009,7 +4158,7 @@ index aa3778c6..3b86611d 100644
      fn on_upload(&self, bytes: u64) {
          self.tracked.uploaded(bytes);
          self.flow.on_upload();
-@@ -62,6 +80,30 @@ pub(crate) fn classify(tap: SmartFlow, head: &[u8]) -> SmartFlow {
+@@ -62,6 +84,30 @@ pub(crate) fn classify(tap: SmartFlow, head: &[u8]) -> SmartFlow {
      tap.with_tls(head.first() == Some(&TLS_RECORD))
  }
  
@@ -4040,7 +4189,7 @@ index aa3778c6..3b86611d 100644
  fn attempt_deadline(started: Instant, overall: Instant, budget: Option<Duration>) -> Instant {
      match budget {
          Some(budget) => overall.min(started + budget),
-@@ -77,7 +119,7 @@ fn budget_ran_out(err: &io::Error, deadline: Instant, overall: Instant, now: Ins
+@@ -77,7 +123,7 @@ fn budget_ran_out(err: &io::Error, deadline: Instant, overall: Instant, now: Ins
  /// What a dial's failure is judged against, read as the dial begins.
  #[derive(Clone, Copy)]
  pub(crate) struct Before {
@@ -4049,7 +4198,7 @@ index aa3778c6..3b86611d 100644
      proxied: u64,
  }
  
-@@ -120,14 +162,6 @@ struct Attempt<'a> {
+@@ -120,14 +166,6 @@ struct Attempt<'a> {
      site: Option<&'a str>,
  }
  
@@ -4064,7 +4213,7 @@ index aa3778c6..3b86611d 100644
  impl Attempt<'_> {
      fn connected(
          &self,
-@@ -174,147 +208,538 @@ impl Attempt<'_> {
+@@ -174,147 +212,538 @@ impl Attempt<'_> {
          outbounds.smart_dial_failed(before.epoch, chain, self.site, err, elapsed, corroborated);
          outbounds.note_dial_failed(chain, kind, Network::Tcp, err);
      }
@@ -4721,7 +4870,7 @@ index aa3778c6..3b86611d 100644
  #[cfg(test)]
  pub(crate) mod tests {
      mod attached;
-@@ -644,6 +1069,31 @@ rules: ['DOMAIN,nested.org,outer', 'MATCH,s']"
+@@ -644,6 +1073,31 @@ rules: ['DOMAIN,nested.org,outer', 'MATCH,s']"
          assert!(!end.cancelled);
      }
  
@@ -4754,7 +4903,7 @@ index aa3778c6..3b86611d 100644
      fn the_attempt_deadline_is_the_shorter_of_budget_and_overall() {
          let started = Instant::now();
 diff --git a/crates/tunnel/src/table.rs b/crates/tunnel/src/table.rs
-index 1c311045..3f977e4c 100644
+index 1c311045..80a569b1 100644
 --- a/crates/tunnel/src/table.rs
 +++ b/crates/tunnel/src/table.rs
 @@ -113,6 +113,7 @@ use delivery::Delivery;
@@ -4765,7 +4914,7 @@ index 1c311045..3f977e4c 100644
      pub record: Arc<ConnRecord>,
      /// Set once the `Request` is queued; written only under `retired`.
      listed: AtomicBool,
-@@ -121,8 +122,64 @@ pub struct Tracked {
+@@ -121,8 +122,65 @@ pub struct Tracked {
      table: Arc<ConnTable>,
  }
  
@@ -4808,6 +4957,7 @@ index 1c311045..3f977e4c 100644
 +    /// reply the client gave up on counts now rather than at an end that may not come.
 +    pub(crate) fn client_left(&self) {
 +        if let Some(m) = self.metrics.get()
++            && !m.abandoned.load(Ordering::Relaxed)
 +            && self.record.download.load(Ordering::Relaxed) == 0
 +            && let Some(out) = m.out.upgrade()
 +            && out.smart_abandoned(m.epoch, &self.record, m.measured(None))
@@ -4830,7 +4980,7 @@ index 1c311045..3f977e4c 100644
          self.record.upload.fetch_add(bytes, Ordering::Relaxed);
          self.table
              .push(Direction::Upload, self.record.direct, bytes);
-@@ -130,7 +187,18 @@ impl Tracked {
+@@ -130,7 +188,18 @@ impl Tracked {
      }
  
      pub fn downloaded(self: &Arc<Self>, bytes: u64) {
@@ -4850,7 +5000,7 @@ index 1c311045..3f977e4c 100644
          self.table
              .push(Direction::Download, self.record.direct, bytes);
          self.mark_dirty();
-@@ -155,10 +223,55 @@ impl Drop for Tracked {
+@@ -155,10 +224,55 @@ impl Drop for Tracked {
  /// Removes the connection from the table when the task that owns it ends, whichever
  /// way it ends, so a connection cannot leak out of `connection.list`.
  pub struct Registration {
@@ -4906,7 +5056,7 @@ index 1c311045..3f977e4c 100644
      pub fn tracked(&self) -> &Arc<Tracked> {
          &self.tracked
      }
-@@ -169,6 +282,19 @@ impl Drop for Registration {
+@@ -169,6 +283,19 @@ impl Drop for Registration {
          let table = &self.tracked.table;
          table.usage.leave(&self.tracked.record);
          self.tracked.record.settle_end();
@@ -4926,7 +5076,7 @@ index 1c311045..3f977e4c 100644
          self.tracked.record.close();
          table.retire(&self.tracked);
          // A destructor may deliver events while its caller's panic is still unwinding.
-@@ -278,7 +404,9 @@ impl ConnTable {
+@@ -278,7 +405,9 @@ impl ConnTable {
          }
          self.usage.enter(&record);
          Registration {
@@ -4937,14 +5087,16 @@ index 1c311045..3f977e4c 100644
                  listed: AtomicBool::new(false),
                  retired: Mutex::new(false),
 diff --git a/crates/tunnel/src/tcp.rs b/crates/tunnel/src/tcp.rs
-index 16e4488a..137a9e67 100644
+index 16e4488a..e6adcda5 100644
 --- a/crates/tunnel/src/tcp.rs
 +++ b/crates/tunnel/src/tcp.rs
-@@ -45,6 +45,18 @@ const FIRST_BYTES_MAX: usize = 4 * 1024;
+@@ -45,6 +45,20 @@ const FIRST_BYTES_MAX: usize = 4 * 1024;
  pub(crate) struct TrackedMeter<'a>(pub(crate) &'a Arc<Tracked>);
  
  impl Meter for TrackedMeter<'_> {
 +    fn on_first_error(&self) {
++        // One that had waited long enough gave up like one that closes.
++        self.0.client_left();
 +        self.0.client_failed();
 +    }
 +
@@ -4959,7 +5111,7 @@ index 16e4488a..137a9e67 100644
      fn on_upload(&self, bytes: u64) {
          self.0.uploaded(bytes);
      }
-@@ -89,8 +101,14 @@ pub(crate) async fn handle(
+@@ -89,8 +103,14 @@ pub(crate) async fn handle(
      let Some(registration) = inner.table.register_since(record, closes) else {
          return;
      };
@@ -4974,7 +5126,7 @@ index 16e4488a..137a9e67 100644
      let tap = tap.map(|tap| smart::classify(tap, &head));
      let local: BoxStream = if head.is_empty() {
          stream
-@@ -510,7 +528,9 @@ async fn dial_own(
+@@ -510,7 +530,13 @@ async fn dial_own(
      tracing::info!("{}", decision.match_text(&flow, &own.live));
      let registration = inner
          .table
@@ -4982,10 +5134,14 @@ index 16e4488a..137a9e67 100644
 +        .register(record_of(&flow, &decision, &remote), 0)
 +        .observe(&runtime.outbounds, flow.smart_epoch)
 +        .tcp_counters(&remote, flow.smart_dial_ms);
++    // Every nameserver answers, whatever its port.
++    if own.lookup.is_some() {
++        registration.tracked().expect_reply(smart::DNS_PATIENCE);
++    }
      let stream = Box::new(MeteredStream::new(remote, registration));
      Ok((stream, decision, flow))
  }
-@@ -522,27 +542,59 @@ pub(crate) async fn associate_inner(
+@@ -522,27 +548,59 @@ pub(crate) async fn associate_inner(
      own: Own<'_>,
  ) -> io::Result<Arc<dyn PacketSession>> {
      let mut flow = own.flow(Network::Udp, runtime)?;
