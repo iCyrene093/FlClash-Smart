@@ -3,7 +3,8 @@
 //! excluding once a third of the group is out, and a rare request never reaches its count, so
 //! either way a site can stay on a member that no longer reaches it. Here one unanswered
 //! connection puts the member last until the site has answered through another one, whatever the
-//! traffic. TCP and UDP are kept apart by the caller.
+//! traffic. A member that leaves one new site after another without a reply is put last for the
+//! others too, or each of them would have to find out by itself. TCP and UDP are kept apart.
 use std::{collections::HashMap, sync::Arc};
 
 const LIMIT: usize = 4096;
@@ -24,6 +25,14 @@ struct Doubt {
 impl Doubt {
     fn holds(&self, now: u64) -> bool {
         !self.blamed || now < self.until
+    }
+    /// Another member got a reply on a connection opened at `start`.
+    fn blame(&mut self, start: u64, now: u64, steps: &[u64]) {
+        if self.at <= start && !self.blamed {
+            self.blamed = true;
+            let step = steps.get(usize::from(self.strikes)).or(steps.last());
+            self.until = now + step.copied().unwrap_or(DAY);
+        }
     }
 }
 /// The member a site last answered through. One lost reply between good ones is common, and
@@ -55,16 +64,41 @@ const CURED: usize = 20;
 const DAY: u64 = 86400;
 /// How long a reply speaks for its member.
 const PROVEN: u64 = 600;
+/// A member without any reply since `last`. A proxy can accept every connection, and even pass the
+/// health check, while nothing behind it answers.
+#[derive(Default)]
+struct Silent {
+    /// The sites it left without a reply, one after another.
+    sites: Vec<String>,
+    since: u64,
+    last: u64,
+    doubt: Option<Doubt>,
+    /// Already started over once, see `OUTAGE`. A second time takes a reply of its own.
+    excused: bool,
+}
+/// When a group that did get replies falls silent as a whole, the local network is the likelier
+/// cause. Its members keep their places for this long, and start over once one gets a reply.
+const OUTAGE: u64 = 300;
+/// Sites in a row that make it the member rather than the sites.
+const SITES: usize = 3;
+/// As `BACKOFF`. The first step is short, because an outage of the local network looks the same.
+const SILENT: [u64; 4] = [120, 900, 14400, 86400];
+
 #[derive(Default)]
 pub struct Doubts {
     sites: HashMap<String, HashMap<Arc<str>, Doubt>>,
     proven: HashMap<String, Proven>,
+    /// By transport.
+    silent: [HashMap<Arc<str>, Silent>; 2],
+    /// When the latest connection that got a reply was opened, by transport.
+    heard: [u64; 2],
 }
 
+const UDP: &str = "u/";
 /// Where a site's marks for one transport are kept.
 pub fn place(site: &str, udp: bool) -> std::borrow::Cow<'_, str> {
     if udp {
-        format!("u/{site}").into()
+        format!("{UDP}{site}").into()
     } else {
         site.into()
     }
@@ -74,13 +108,35 @@ impl Doubts {
     pub fn clear(&mut self) {
         self.sites.clear();
         self.proven.clear();
+        self.silent = Default::default();
+        self.heard = Default::default();
     }
+    /// Whether the group got replies before `silent` stopped, and none since.
+    fn hushed(heard: u64, silent: &Silent) -> bool {
+        heard > 0 && heard < silent.since && !silent.excused
+    }
+    fn heard(&self, site: &str) -> u64 {
+        let [tcp, udp] = self.heard;
+        if site.starts_with(UDP) { udp } else { tcp }
+    }
+    fn silent(&self, site: &str) -> &HashMap<Arc<str>, Silent> {
+        let [tcp, udp] = &self.silent;
+        if site.starts_with(UDP) { udp } else { tcp }
+    }
+    fn silent_mut(&mut self, site: &str) -> &mut HashMap<Arc<str>, Silent> {
+        let [tcp, udp] = &mut self.silent;
+        if site.starts_with(UDP) { udp } else { tcp }
+    }
+    /// Whether `since` can find anything for `site`.
     pub fn contains(&self, site: &str) -> bool {
-        self.sites.contains_key(site)
+        self.sites.contains_key(site) || self.silent(site).values().any(|s| s.doubt.is_some())
     }
     /// Drops what was learned from `since` on, when the local network turns out to be at fault.
     pub fn forget(&mut self, since: u64) {
         self.retain(|d| d.at < since);
+        for nodes in &mut self.silent {
+            nodes.retain(|_, s| s.last < since);
+        }
         for proven in self.proven.values_mut() {
             proven.missed = proven.missed.filter(|&(at, _)| at < since);
             if proven.cuts.last >= since {
@@ -91,6 +147,11 @@ impl Doubts {
     pub fn clean(&mut self, now: u64) {
         self.retain(|d| now.saturating_sub(d.until.max(d.at)) <= DAY);
         self.proven.retain(|_, p| now.saturating_sub(p.at) <= DAY);
+        for nodes in &mut self.silent {
+            nodes.retain(|_, s| {
+                now.saturating_sub(s.doubt.map_or(s.last, |d| d.until.max(d.at))) <= DAY
+            });
+        }
     }
     fn retain(&mut self, keep: impl Fn(&Doubt) -> bool) {
         self.sites.retain(|_, nodes| {
@@ -100,11 +161,67 @@ impl Doubts {
     }
     /// When `node` last failed `site`, for as long as that puts it last.
     pub fn since(&self, site: &str, node: &str, now: u64) -> Option<u64> {
-        let d = self.sites.get(site)?.get(node)?;
-        d.holds(now).then_some(d.at)
+        let own = self.sites.get(site).and_then(|nodes| nodes.get(node));
+        if let Some(d) = own.filter(|d| d.holds(now)) {
+            return Some(d.at);
+        }
+        let silent = self.silent(site).get(node)?;
+        let d = silent.doubt?;
+        let heard = self.heard(site);
+        if Self::hushed(heard, silent) && now.saturating_sub(heard) <= OUTAGE {
+            return None;
+        }
+        // Not for a site that did get its replies through this member. It finds out by itself.
+        let proven = self
+            .proven
+            .get(site)
+            .is_some_and(|p| *p.node == *node && now.saturating_sub(p.at) <= DAY);
+        (!proven && d.holds(now)).then_some(d.at)
+    }
+    fn no_reply(&mut self, site: &str, node: &Arc<str>, start: u64, now: u64) {
+        let nodes = self.silent_mut(site);
+        if nodes.len() >= LIMIT && !nodes.contains_key(node) {
+            return;
+        }
+        let silent = nodes.entry(node.clone()).or_default();
+        // Connections of one moment can all fail to the same short fault.
+        if start < silent.last {
+            return;
+        }
+        if let Some(d) = &mut silent.doubt {
+            silent.last = now;
+            d.strikes = d.strikes.saturating_add(u8::from(d.blamed));
+            d.at = now;
+            d.blamed = false;
+        } else if !silent.sites.iter().any(|s| s == site) {
+            silent.last = now;
+            if silent.sites.is_empty() {
+                silent.since = now;
+            }
+            silent.sites.push(site.to_owned());
+            if silent.sites.len() >= SITES {
+                silent.sites = Vec::new();
+                silent.doubt = Some(Doubt {
+                    at: now,
+                    until: 0,
+                    strikes: 0,
+                    blamed: false,
+                });
+            }
+        }
+    }
+    fn replied(&mut self, site: &str, node: &Arc<str>, start: u64) {
+        let [tcp, udp] = &mut self.heard;
+        let heard = if site.starts_with(UDP) { udp } else { tcp };
+        *heard = start.max(*heard);
+        let nodes = self.silent_mut(site);
+        if nodes.get(node).is_some_and(|s| s.last <= start) {
+            nodes.remove(node);
+        }
     }
     /// A connection opened at `start` ended without any reply.
     pub fn unanswered(&mut self, site: &str, node: &Arc<str>, start: u64, now: u64) {
+        self.no_reply(site, node, start, now);
         if let Some(proven) = self.proven.get_mut(site)
             && proven.node == *node
             && now.saturating_sub(proven.at) <= PROVEN
@@ -128,6 +245,7 @@ impl Doubts {
     }
     /// A connection opened at `start` got a part of a reply before it failed.
     pub fn cut(&mut self, site: &str, node: &Arc<str>, start: u64, now: u64) {
+        self.replied(site, node, start);
         let Some(proven) = self.proven.get_mut(site) else {
             return;
         };
@@ -185,6 +303,22 @@ impl Doubts {
     }
     /// A connection opened at `start` got a reply.
     pub fn answered(&mut self, site: &str, node: &Arc<str>, start: u64, now: u64) {
+        let heard = self.heard(site);
+        self.replied(site, node, start);
+        for (name, silent) in self.silent_mut(site) {
+            if name == node || silent.last > start {
+                continue;
+            }
+            if Self::hushed(heard, silent) {
+                *silent = Silent {
+                    last: silent.last,
+                    excused: true,
+                    ..Default::default()
+                };
+            } else if let Some(d) = &mut silent.doubt {
+                d.blame(start, now, &SILENT);
+            }
+        }
         if let Some(proven) = self.proven.get_mut(site) {
             if proven.at <= start {
                 proven.node = node.clone();
@@ -223,10 +357,8 @@ impl Doubts {
             nodes.remove(node);
         }
         for (name, d) in nodes.iter_mut() {
-            if name != node && d.at <= start && !d.blamed {
-                d.blamed = true;
-                let step = usize::from(d.strikes).min(BACKOFF.len() - 1);
-                d.until = now + BACKOFF.get(step).copied().unwrap_or(86400);
+            if name != node {
+                d.blame(start, now, &BACKOFF);
             }
         }
         if nodes.is_empty() {
@@ -407,6 +539,63 @@ mod tests {
         d.forget(5);
         d.cut(SITE, &names[0], 14, 15);
         assert!(!d.contains(SITE));
+    }
+
+    #[test]
+    fn a_member_that_answers_no_site_is_put_last_for_new_ones() {
+        let (a, b): (Arc<str>, Arc<str>) = ("a".into(), "b".into());
+        let mut d = Doubts::default();
+        d.answered("known", &a, 1, 2);
+        // Sites that failed at the same moment, or the same one again, count once.
+        for (site, start, end) in [("1", 10, 15), ("2", 11, 16), ("1", 20, 25), ("3", 30, 35)] {
+            d.unanswered(site, &a, start, end);
+        }
+        assert_eq!(d.since("new", &a, 36), None);
+        // One reply is enough to start over.
+        d.answered("4", &a, 40, 41);
+        for i in 0..3 {
+            assert_eq!(d.since("new", &a, 100), None);
+            d.unanswered(&format!("x{i}"), &a, 50 + i * 10, 55 + i * 10);
+        }
+        // The whole group went silent, so it takes a reply through another member, or time.
+        assert!(d.contains("new"));
+        assert_eq!(d.since("new", &a, 100), None);
+        assert_eq!(d.since("new", &a, 41 + OUTAGE), Some(75));
+        // Neither UDP nor a site it did answer.
+        assert_eq!(d.since(&place("new", true), &a, 100), None);
+        assert_eq!(d.since("known", &a, 100), None);
+        // That reply ends the outage, and it starts over.
+        d.answered("new", &b, 80, 81);
+        assert_eq!(d.since("other", &a, 82), None);
+        // Silent while the other member works: a try after 2 minutes, then ever less often.
+        for i in 0..3 {
+            assert_eq!(d.since("other", &a, 100), None);
+            d.unanswered(&format!("v{i}"), &a, 82 + i * 5, 83 + i * 5);
+            d.answered("new", &b, 84 + i * 5, 85 + i * 5);
+        }
+        assert!(d.since("other", &a, 100).is_some());
+        let mut now = 95;
+        for step in [120, 900, 14400, 86400, 86400] {
+            if step != 120 {
+                d.answered("new", &b, now, now + 1);
+            }
+            assert!(d.since("other", &a, now + step - 5).is_some());
+            assert_eq!(d.since("other", &a, now + 1 + step), None);
+            now += step + 10;
+            d.unanswered(&format!("y{now}"), &a, now, now + 5);
+            assert!(d.since("other", &a, now + 5).is_some());
+            now += 10;
+        }
+        d.answered("z", &a, now, now + 1);
+        assert_eq!(d.since("other", &a, now + 1), None);
+        // A local outage takes it back.
+        for i in 0..3 {
+            d.unanswered(&format!("w{i}"), &a, now + 50 + i * 10, now + 55 + i * 10);
+        }
+        let later = now + 1 + OUTAGE;
+        assert!(d.since("other", &a, later).is_some());
+        d.forget(now + 60);
+        assert_eq!(d.since("other", &a, later), None);
     }
 
     #[test]
