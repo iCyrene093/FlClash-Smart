@@ -54,6 +54,11 @@ pub struct Failure {
     pub until: u64,
 }
 impl Failure {
+    pub fn has_traffic_evidence(&self, now: u64) -> bool {
+        matches!(self.code, 3..=6) && self.until > now
+            || (self.errors > 0 || self.strikes > 0) && now.saturating_sub(self.last) <= 300
+    }
+
     pub fn note(&mut self, code: u8, now: u64, udp: bool, max: u32) -> bool {
         self.record(code, now, udp, max, 0)
     }
@@ -72,7 +77,13 @@ impl Failure {
             return false;
         }
         if self.code != code && code != 5 {
+            // A late error may start a new count, but must not shorten an
+            // exclusion already in force for this member.
+            let until = self.until;
             *self = Self::default();
+            if code == 3 && until > now {
+                self.until = until;
+            }
         }
         if gap > 14400 {
             self.answers = 0;

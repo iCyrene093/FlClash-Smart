@@ -2,7 +2,11 @@
 //! vernesong/mihomo component/smart/response.go and exit.go.
 use super::exits::Subject;
 use concord_download::{FetchError, FetchErrorKind, FetchHead};
-use std::{collections::HashMap, sync::Arc, time::UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Action {
     Ignore,
@@ -16,6 +20,8 @@ pub struct Verdict {
     pub ttl: std::time::Duration,
     pub control: bool,
     pub unproven: bool,
+    /// This member was asked only to check another member's response.
+    pub comparison: bool,
 }
 impl Verdict {
     pub fn regional(&self) -> bool {
@@ -25,7 +31,7 @@ impl Verdict {
         )
     }
     /// No answer came back at all, which is the member's fault if the site answers anyone else.
-    fn silent(&self) -> bool {
+    pub(super) fn silent(&self) -> bool {
         self.unproven || self.reason == "probe timed out"
     }
     fn untrusted(&self) -> bool {
@@ -46,6 +52,7 @@ fn ignore(reason: &'static str) -> Verdict {
         ttl: std::time::Duration::ZERO,
         control: false,
         unproven: false,
+        comparison: false,
     }
 }
 fn record(ttl: u64, reason: &'static str) -> Verdict {
@@ -216,9 +223,17 @@ pub struct Throttle {
     windows: HashMap<String, (u64, u8)>,
     hosts: HashMap<String, Hold>,
     trials: HashMap<String, Trial>,
-    vouched: HashMap<String, (Arc<str>, u64)>,
+    vouched: HashMap<String, (Arc<str>, u64, SystemTime)>,
 }
 impl Throttle {
+    /// Only overlapping probes can corroborate a new connection. The site
+    /// may have changed its policy since an earlier successful request.
+    pub fn require_since(&mut self, host: &str, end: SystemTime) {
+        if self.vouched.get(host).is_some_and(|(_, _, at)| *at <= end) {
+            self.vouched.remove(host);
+        }
+    }
+
     pub fn allow(&mut self, site: &str, node: &Arc<str>, now: u64) -> bool {
         let key = (site.to_owned(), node.clone());
         if let Some(n) = self.nodes.get(&key) {
@@ -322,10 +337,11 @@ impl Throttle {
             self.trials.remove(host);
             if self.vouched.len() >= LIMIT {
                 self.vouched
-                    .retain(|_, (_, at)| now.saturating_sub(*at) <= VOUCHED);
+                    .retain(|_, (_, at, _)| now.saturating_sub(*at) <= VOUCHED);
             }
             if self.vouched.len() < LIMIT || self.vouched.contains_key(host) {
-                self.vouched.insert(host.into(), (sub.node.clone(), now));
+                self.vouched
+                    .insert(host.into(), (sub.node.clone(), now, SystemTime::now()));
             }
             return Judged {
                 own: true,
@@ -333,7 +349,8 @@ impl Throttle {
                 compare: false,
             };
         }
-        // A control that got no answer carried no traffic, so it only passes the question on.
+        // Keep timeouts in the trial for the host's backoff. An unanswered
+        // control is never applied as evidence against that member.
         if v.action == Action::Record || v.unproven && !control {
             if self.held(host, now) {
                 return Judged {
@@ -344,7 +361,7 @@ impl Throttle {
             if self
                 .vouched
                 .get(host)
-                .is_some_and(|(node, at)| *node != sub.node && now.saturating_sub(*at) <= VOUCHED)
+                .is_some_and(|(node, at, _)| *node != sub.node && now.saturating_sub(*at) <= VOUCHED)
             {
                 return Judged {
                     own: true,

@@ -1062,6 +1062,10 @@ impl Worker {
         {
             return Vec::new();
         }
+        let v = super::response::Verdict {
+            comparison: control && v.action != Action::Reachable,
+            ..v
+        };
         let judged = r.throttle.judge(&sub, v, control, at);
         // A control the site refused while serving others is refused like any member.
         let own = if v.action == Action::Reachable {
@@ -1144,7 +1148,8 @@ impl Worker {
         let at = self.learning.time();
         let limit = (members.nodes().len() / 3).max(2);
         if let exits::Answer::Verdict(v) = answer {
-            if v.action == Action::Ignore && !v.unproven
+            if v.comparison && v.silent()
+                || v.action == Action::Ignore && !v.unproven
                 || members.find(node).is_none()
                 || self.selections.get(g).is_some()
                 || r.blocked(site, false, limit, at)
@@ -1169,6 +1174,16 @@ impl Worker {
                 return;
             }
             let scope = Records::scope(site, false);
+            // An auxiliary refusal may have waited for several other probes. Recheck
+            // here so it cannot replace a traffic failure learned in the meantime.
+            if v.comparison
+                && r.hosts
+                    .get(&scope)
+                    .and_then(|m| m.get(node))
+                    .is_some_and(|f| f.has_traffic_evidence(at))
+            {
+                return;
+            }
             if matches!(kind, exits::Kind::Control) {
                 // It carried no traffic, so its own failures stand.
             } else if v.action == Action::Reachable {
@@ -1770,16 +1785,20 @@ impl Worker {
                 // The verdict decides once it has been compared, see `compare`.
                 if records.throttle.allow(&s.host, node, at)
                     && let Some(jobs) = self.probes.as_mut()
+                    && jobs.launch(&sub, exits::Kind::Status)
+                    && let Some(end) = record.and_then(|r| r.end())
                 {
-                    jobs.launch(&sub, exits::Kind::Status);
+                    records.throttle.require_since(&s.raw_host, end.at);
                 }
             }
         }
+        // A low score still unpins the member below, but a failed connection
+        // must keep advancing the same error counter as its first failure.
         let blocked = records.mark_failure(super::store::FailureEvent {
             site: &s.host,
             target: &key,
             node,
-            code,
+            code: if code == 4 && s.failed { 3 } else { code },
             udp: s.udp,
             now: at,
             max: p.max,
