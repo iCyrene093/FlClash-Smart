@@ -76,10 +76,19 @@ index 8b38ef82..6b6bed92 100644
          removed: report.removed,
          host_effects: report.host_effects,
 diff --git a/crates/common/src/lib.rs b/crates/common/src/lib.rs
-index dfd0facd..a33c45a5 100644
+index dfd0facd..9951714a 100644
 --- a/crates/common/src/lib.rs
 +++ b/crates/common/src/lib.rs
-@@ -80,7 +80,7 @@ pub use addr::{Address, Host, IpVersion, Network, ip4p_target};
+@@ -59,6 +59,8 @@ pub mod scripts;
+ #[cfg(feature = "io")]
+ pub mod serve;
+ #[cfg(feature = "io")]
++pub mod silence;
++#[cfg(feature = "io")]
+ pub mod stream;
+ #[cfg(feature = "io")]
+ pub mod stream_buffer;
+@@ -80,7 +82,7 @@ pub use addr::{Address, Host, IpVersion, Network, ip4p_target};
  pub use clock::ClockOffset;
  pub use meta::{
      DnsMode, FlowKey, FlowMeta, HttpFacts, InboundInfo, InboundKind, ProcessInfo, RouteState,
@@ -137,6 +146,158 @@ index 6d706105..34227bf8 100644
          }
      }
  }
+diff --git a/crates/common/src/silence.rs b/crates/common/src/silence.rs
+new file mode 100644
+index 00000000..5ff7f304
+--- /dev/null
++++ b/crates/common/src/silence.rs
+@@ -0,0 +1,146 @@
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::time::Duration;
++
++use tokio::time::Instant;
++
++use crate::sync::lock;
++
++/// How long a peer may leave everything asked of it unanswered.
++pub const SILENT_AFTER: Duration = Duration::from_secs(5);
++
++/// Whether the peer of a connection that many flows share has gone silent. A NAT that forgot the
++/// connection, or a device that slept through its end, leaves it open here for as long as TCP
++/// retries, and every flow put on it is lost. New flows then take another connection, while
++/// those already on it go on, and it serves again once anything arrives.
++#[derive(Debug)]
++pub struct Silence {
++    base: Instant,
++    /// When the oldest unanswered request went out, in ms since `base` plus one; 0 for none.
++    asked: AtomicU64,
++    /// When a request was last answered, counted alike; 0 for never.
++    answered: AtomicU64,
++}
++
++impl Default for Silence {
++    fn default() -> Self {
++        Silence {
++            base: Instant::now(),
++            asked: AtomicU64::new(0),
++            answered: AtomicU64::new(0),
++        }
++    }
++}
++
++impl Silence {
++    fn now(&self) -> u64 {
++        u64::try_from(self.base.elapsed().as_millis()).map_or(u64::MAX, |ms| ms.saturating_add(1))
++    }
++
++    /// The peer is about to be asked for something.
++    pub fn asked(&self) {
++        let _ = self
++            .asked
++            .compare_exchange(0, self.now(), Ordering::Relaxed, Ordering::Relaxed);
++    }
++
++    /// The peer sent something, whatever it was.
++    pub fn heard(&self) {
++        if self.asked.load(Ordering::Relaxed) != 0 {
++            self.asked.store(0, Ordering::Relaxed);
++            self.answered.store(self.now(), Ordering::Relaxed);
++        }
++    }
++
++    pub fn silent(&self) -> bool {
++        self.silent_for().is_some()
++    }
++
++    /// How long ago the oldest unanswered request went out, once the peer counts as silent.
++    pub fn silent_for(&self) -> Option<Duration> {
++        let asked = self.asked.load(Ordering::Relaxed);
++        (asked != 0)
++            .then(|| Duration::from_millis(self.now().saturating_sub(asked)))
++            .filter(|waited| *waited >= SILENT_AFTER)
++    }
++
++    /// How long ago the peer last answered a request, or was connected to if it never has.
++    pub fn answered_for(&self) -> Duration {
++        let answered = self.answered.load(Ordering::Relaxed);
++        Duration::from_millis(self.now().saturating_sub(answered.max(1)))
++    }
++}
++
++/// Whether the path of a QUIC connection that many streams share is dead. A live peer
++/// acknowledges what it is sent whether or not a target answers, so new streams can leave a
++/// connection that hears nothing well before its idle timeout.
++#[derive(Default)]
++pub struct PathWatch(Mutex<Option<Mark>>);
++
++/// The datagrams a connection had moved when it last had something new to show.
++struct Mark {
++    received: u64,
++    sent: u64,
++    at: Instant,
++}
++
++impl PathWatch {
++    /// Asked before each stream goes on the connection, with the datagrams it has moved so far.
++    pub fn answers(&self, received: u64, sent: u64) -> bool {
++        let mut mark = lock(&self.0);
++        match mark.as_ref() {
++            // One datagram may have only just gone out; a lost one is probed for again.
++            Some(last) if last.received == received => {
++                sent < last.sent + 2 || last.at.elapsed() < SILENT_AFTER
++            }
++            _ => {
++                *mark = Some(Mark {
++                    received,
++                    sent,
++                    at: Instant::now(),
++                });
++                true
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test(start_paused = true)]
++    async fn a_path_is_dead_once_what_it_sends_goes_unacknowledged_for_long_enough() {
++        let path = PathWatch::default();
++        assert!(path.answers(10, 10));
++        tokio::time::advance(SILENT_AFTER).await;
++        assert!(path.answers(10, 11), "nothing had to be acknowledged yet");
++        assert!(!path.answers(10, 12));
++        assert!(path.answers(11, 13), "it was heard again");
++        tokio::time::advance(SILENT_AFTER - Duration::from_millis(1)).await;
++        assert!(path.answers(11, 20));
++        tokio::time::advance(Duration::from_millis(1)).await;
++        assert!(!path.answers(11, 20));
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn a_peer_is_silent_once_the_oldest_request_has_waited_and_until_it_is_heard() {
++        let peer = Silence::default();
++        tokio::time::advance(SILENT_AFTER * 2).await;
++        assert!(!peer.silent(), "nothing was asked of it");
++        peer.asked();
++        tokio::time::advance(SILENT_AFTER - Duration::from_millis(1)).await;
++        peer.asked();
++        assert!(!peer.silent());
++        tokio::time::advance(Duration::from_millis(1)).await;
++        assert!(peer.silent(), "a later request does not restart the wait");
++        assert_eq!(peer.answered_for(), SILENT_AFTER * 3);
++        peer.heard();
++        assert!(!peer.silent());
++        assert!(peer.answered_for().is_zero());
++        tokio::time::advance(SILENT_AFTER).await;
++        peer.heard();
++        assert!(!peer.silent());
++        assert_eq!(peer.answered_for(), SILENT_AFTER, "nothing was asked since");
++    }
++}
 diff --git a/crates/common/src/stream.rs b/crates/common/src/stream.rs
 index c57d436a..dc197948 100644
 --- a/crates/common/src/stream.rs
@@ -658,6 +819,159 @@ index e76eb738..bc0714c8 100644
 +    cx.deadline = tokio::time::Instant::now() + Duration::from_millis(50);
 +    client.exchange(&query, cx).await.unwrap_err();
 +    assert!(lock(&client.pool).h2.is_none());
++}
+diff --git a/crates/dns/src/doh3.rs b/crates/dns/src/doh3.rs
+index 342d5479..e7850150 100644
+--- a/crates/dns/src/doh3.rs
++++ b/crates/dns/src/doh3.rs
+@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
+ use async_trait::async_trait;
+ use bytes::{Buf, Bytes};
+ use concord_common::sync::lock;
+-use concord_quic::TrackedRuntime;
++use concord_quic::{PathWatch, TrackedRuntime};
+ use hickory_proto::op::Message;
+ use quinn::crypto::rustls::QuicClientConfig;
+ 
+@@ -22,6 +22,7 @@ type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+ struct Session {
+     _endpoint: quinn::Endpoint,
+     conn: quinn::Connection,
++    path: PathWatch,
+     requests: Requests,
+ }
+ 
+@@ -80,6 +81,7 @@ impl Doh3Client {
+         Ok(Session {
+             _endpoint: endpoint,
+             conn,
++            path: PathWatch::default(),
+             requests,
+         })
+     }
+@@ -121,7 +123,7 @@ impl Client for Doh3Client {
+         let mut resp = by_deadline(
+             cx,
+             self.session.exchange(
+-                |session| session.conn.close_reason().is_none(),
++                |session| concord_quic::usable(&session.conn, &session.path),
+                 || self.dial(cx),
+                 async |session| {
+                     let answer = self.round_trip(session.requests.clone(), &bytes).await?;
+diff --git a/crates/dns/src/doq.rs b/crates/dns/src/doq.rs
+index fe140809..ebfe1ef0 100644
+--- a/crates/dns/src/doq.rs
++++ b/crates/dns/src/doq.rs
+@@ -2,7 +2,7 @@ use std::io;
+ use std::sync::Arc;
+ 
+ use async_trait::async_trait;
+-use concord_quic::TrackedRuntime;
++use concord_quic::{PathWatch, TrackedRuntime};
+ use hickory_proto::op::Message;
+ use quinn::crypto::rustls::QuicClientConfig;
+ 
+@@ -13,7 +13,7 @@ use crate::shared_dial::SharedDial;
+ 
+ const ALPN: &str = "doq";
+ 
+-type Session = (quinn::Endpoint, quinn::Connection);
++type Session = (quinn::Endpoint, quinn::Connection, PathWatch);
+ 
+ /// `quic://`: one QUIC connection kept between queries, a stream per query.
+ pub(crate) struct DoqClient {
+@@ -64,7 +64,7 @@ impl DoqClient {
+             .map_err(io::Error::other)?
+             .await
+             .map_err(io::Error::other)?;
+-        Ok((endpoint, conn))
++        Ok((endpoint, conn, PathWatch::default()))
+     }
+ 
+     async fn round_trip(conn: &quinn::Connection, query: &[u8]) -> io::Result<Message> {
+@@ -103,7 +103,7 @@ impl Client for DoqClient {
+         let mut resp = by_deadline(
+             cx,
+             self.session.exchange(
+-                |(_, conn)| conn.close_reason().is_none(),
++                |(_, conn, path)| concord_quic::usable(conn, path),
+                 || self.dial(cx),
+                 async |session| checked(&query, Self::round_trip(&session.1, &bytes).await?),
+                 close,
+diff --git a/crates/dns/src/dot.rs b/crates/dns/src/dot.rs
+index ae274ce1..d0b69579 100644
+--- a/crates/dns/src/dot.rs
++++ b/crates/dns/src/dot.rs
+@@ -1,4 +1,5 @@
+ use std::io;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex};
+ 
+ use async_trait::async_trait;
+@@ -6,6 +7,7 @@ use concord_common::BoxStream;
+ use concord_common::sync::lock;
+ use concord_tls::{TlsConnector, TlsOptions};
+ use hickory_proto::op::Message;
++use tokio::time::Instant;
+ 
+ use crate::client::{Client, Params, by_deadline, exchange_framed, host_port, with_random_id};
+ use crate::dialer::{Connector, Cx};
+@@ -106,7 +108,8 @@ impl Client for DotClient {
+     async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
+         let original = req.metadata.id;
+         let req = with_random_id(req);
+-        by_deadline(cx, async {
++        let on_reused = AtomicBool::new(false);
++        let answer = by_deadline(cx, async {
+             loop {
+                 let (mut conn, ticket, reused) = match self.take_idle() {
+                     Ok((conn, ticket)) => (conn, ticket, true),
+@@ -115,6 +118,7 @@ impl Client for DotClient {
+                         (conn, ticket, false)
+                     }
+                 };
++                on_reused.store(reused, Ordering::Relaxed);
+                 match exchange_framed(&mut conn, &req).await {
+                     Ok(mut resp) => {
+                         resp.metadata.id = original;
+@@ -126,7 +130,12 @@ impl Client for DotClient {
+                 }
+             }
+         })
+-        .await
++        .await;
++        // The connections left idle for longer are no better than one that went silent.
++        if answer.is_err() && on_reused.load(Ordering::Relaxed) && Instant::now() >= cx.deadline {
++            lock(&self.idle).conns.clear();
++        }
++        answer
+     }
+ 
+     fn address(&self) -> String {
+diff --git a/crates/dns/src/dot/tests.rs b/crates/dns/src/dot/tests.rs
+index 8ca8a1e6..9dcf5444 100644
+--- a/crates/dns/src/dot/tests.rs
++++ b/crates/dns/src/dot/tests.rs
+@@ -64,3 +64,20 @@ async fn reset_never_leaves_an_old_idle_connection_beside_a_new_ticket() {
+     assert!(!observer.1.load(Ordering::Relaxed));
+     assert!(lock(&observer.0.idle).conns.is_empty());
+ }
++
++#[tokio::test]
++async fn a_query_unanswered_on_a_kept_connection_drops_the_ones_kept_beside_it() {
++    let client = client("tls://localhost");
++    let peers: Vec<_> = (0..3)
++        .map(|_| {
++            let (socket, peer) = tokio::io::duplex(1024);
++            lock(&client.idle).conns.push(Box::new(socket));
++            peer
++        })
++        .collect();
++    let mut cx = Cx::new(concord_common::Initiator::Direct);
++    cx.deadline = Instant::now() + std::time::Duration::from_millis(50);
++    assert!(client.exchange(&Message::query(), cx).await.is_err());
++    assert!(lock(&client.idle).conns.is_empty());
++    drop(peers);
 +}
 diff --git a/crates/download/src/fetch.rs b/crates/download/src/fetch.rs
 index 9e79a01a..e2d96609 100644
@@ -1183,6 +1497,108 @@ index ecd0c045..4a906bf3 100644
      #[tokio::test]
      async fn a_refetch_of_a_missing_file_keeps_what_an_update_installed_meanwhile() {
          let dir = tempfile::tempdir().unwrap();
+diff --git a/crates/engine/tests/e2e/inbounds.rs b/crates/engine/tests/e2e/inbounds.rs
+index 71e4eca5..8dc08e52 100644
+--- a/crates/engine/tests/e2e/inbounds.rs
++++ b/crates/engine/tests/e2e/inbounds.rs
+@@ -1,5 +1,6 @@
+ use super::*;
+ use concord_engine::Service;
++use concord_test_support::forgetful::Forgetful;
+ 
+ async fn closed(port: u16) -> bool {
+     TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+@@ -2438,3 +2439,90 @@ async fn socks5_udp_control_close_immediately_tears_down_tunnel_session() {
+ 
+     rig.engine.shutdown().await;
+ }
++
++/// Flows share a connection to the node with each of these, so all of them are lost with it.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn new_flows_leave_a_shared_connection_that_went_silent() {
++    let muxed = |port: u16, protocol: &str| {
++        (
++            format!(
++                "{{name: in, type: shadowsocks, listen: 127.0.0.1, port: {port}, cipher: aes-128-gcm, password: secret, mux-option: {{padding: false}}}}"
++            ),
++            format!(
++                "{{name: out, type: ss, server: 127.0.0.1, port: {port}, cipher: aes-128-gcm, password: secret, udp: true, smux: {{enabled: true, protocol: {protocol}, max-connections: 1}}}}"
++            ),
++        )
++    };
++    let mut cases = Vec::new();
++    for protocol in ["h2mux", "smux", "yamux"] {
++        let port = port_to_bind_later();
++        cases.push((port, muxed(port, protocol)));
++    }
++    for kind in [
++        "network: grpc",
++        "type: tuic",
++        "type: hysteria2",
++        "type: anytls",
++        "type: mieru",
++    ] {
++        let port = port_to_bind_later();
++        let (listener, client, _) = protocol_cases(port)
++            .into_iter()
++            .find(|(_, client, _)| client.contains(kind))
++            .unwrap();
++        cases.push((port, (listener, client)));
++    }
++    let mut checks = tokio::task::JoinSet::new();
++    for (port, (listener, client)) in cases {
++        checks.spawn(leaves_a_silent_connection(port, listener, client));
++    }
++    while let Some(check) = checks.join_next().await {
++        check.unwrap();
++    }
++}
++
++async fn leaves_a_silent_connection(port: u16, listener: String, client: String) {
++    let (tcp, udp) = (tcp_echo().await, udp_echo().await);
++    let relay = Forgetful::to((Ipv4Addr::LOCALHOST, port).into()).await;
++    let through = client.replace(
++        &format!("port: {port}"),
++        &format!("port: {}", relay.addr.port()),
++    );
++    let rig = Rig::new();
++    rig.apply(&format!(
++        "proxies:\n  - {through}\nlisteners:\n  - {listener}\nrules:\n  - IN-NAME,in,DIRECT\n  - MATCH,out\n"
++    ))
++    .await
++    .unwrap();
++    rig.engine.start_listeners().await;
++    let echoes = async || {
++        let work = async {
++            let mut stream = socks_connect(rig.mixed, tcp).await.ok()?;
++            stream.write_all(b"ping").await.ok()?;
++            stream.read_exact(&mut [0; 4]).await.ok()
++        };
++        let answer = timeout(Duration::from_secs(2), work).await;
++        answer.is_ok_and(|got| got.is_some())
++    };
++    assert!(echoes().await, "{client}");
++    assert!(associate(rig.mixed).await.echoes(udp).await, "{client}");
++    relay.forget();
++    tokio::time::sleep(Duration::from_millis(100)).await;
++    // Until it counts as silent, flows may still go on it.
++    let forgotten = std::time::Instant::now();
++    while forgotten.elapsed() < Duration::from_secs(8) {
++        // Some keep a connection for each network.
++        let association = associate(rig.mixed).await;
++        if matches!(
++            tokio::join!(echoes(), association.echoes(udp)),
++            (true, true)
++        ) {
++            tokio::time::sleep(Duration::from_millis(200)).await;
++        }
++    }
++    for _ in 0..5 {
++        assert!(echoes().await, "still on the silent connection: {client}");
++    }
++    assert!(associate(rig.mixed).await.echoes(udp).await, "{client}");
++    rig.engine.shutdown().await;
++}
 diff --git a/crates/engine/tests/e2e/smart.rs b/crates/engine/tests/e2e/smart.rs
 index 2e15c512..5e805657 100644
 --- a/crates/engine/tests/e2e/smart.rs
@@ -3838,6 +4254,713 @@ index 604be552..7512c02b 100644
      }
  
      pub struct ServiceFault {
+diff --git a/crates/proxy/src/anytls/owner.rs b/crates/proxy/src/anytls/owner.rs
+index ec876e4a..631bbf69 100644
+--- a/crates/proxy/src/anytls/owner.rs
++++ b/crates/proxy/src/anytls/owner.rs
+@@ -37,17 +37,30 @@ impl Drop for SessionCloseGuard {
+ }
+ 
+ #[derive(Default)]
+-pub(super) struct OpenWatch(Mutex<Option<JoinHandle<()>>>);
++pub(super) struct OpenWatch {
++    task: Mutex<Option<JoinHandle<()>>>,
++    /// The peer has sent nothing since the last stream opened on a reused connection.
++    unanswered: AtomicBool,
++}
+ 
+ impl OpenWatch {
++    pub(super) fn asked(&self) {
++        self.unanswered.store(true, Ordering::Relaxed);
++    }
++
++    pub(super) fn unanswered(&self) -> bool {
++        self.unanswered.load(Ordering::Relaxed)
++    }
++
+     pub(super) fn replace(&self, watch: Option<JoinHandle<()>>) {
+-        let old = std::mem::replace(&mut *lock(&self.0), watch);
++        let old = std::mem::replace(&mut *lock(&self.task), watch);
+         if let Some(old) = old {
+             old.abort();
+         }
+     }
+ 
+     pub(super) fn disarm(&self) {
++        self.unanswered.store(false, Ordering::Relaxed);
+         self.replace(None);
+     }
+ }
+diff --git a/crates/proxy/src/anytls/pool.rs b/crates/proxy/src/anytls/pool.rs
+index c5502709..e4d3dbce 100644
+--- a/crates/proxy/src/anytls/pool.rs
++++ b/crates/proxy/src/anytls/pool.rs
+@@ -66,13 +66,15 @@ impl Pool {
+         }
+     }
+ 
+-    /// The newest idle session.
++    /// The newest idle session, but for those whose last stream was given up before the peer sent
++    /// anything: the connection may be dead, and another stream on it would put off finding out.
+     pub(super) fn take_idle(&self) -> Option<ClientSession> {
+         let mut all = lock(&self.all);
+         let newest = all
+             .idle
+             .iter()
+             .enumerate()
++            .filter(|(_, (session, _))| !session.unanswered())
+             .max_by_key(|(_, (session, _))| session.client_seq())
+             .map(|(index, _)| index)?;
+         Some(all.idle.swap_remove(newest).0)
+@@ -118,6 +120,20 @@ impl Pool {
+         }
+     }
+ 
++    /// Closes the sessions idle since before `asked`, when one that then took a stream turned out
++    /// to be silent: they are likely gone the same way, and each would cost a flow to find out.
++    pub(super) fn close_idle_since(&self, asked: Instant) {
++        let older: Vec<_> = {
++            let mut all = lock(&self.all);
++            all.idle
++                .extract_if(.., |(_, since)| *since < asked)
++                .collect()
++        };
++        for (session, _) in older {
++            session.close();
++        }
++    }
++
+     pub(super) fn start_cleaner(self: &Arc<Self>, interval: Duration, timeout: Duration) {
+         if self.disable_reuse {
+             return;
+diff --git a/crates/proxy/src/anytls/session.rs b/crates/proxy/src/anytls/session.rs
+index f9df19df..df98914e 100644
+--- a/crates/proxy/src/anytls/session.rs
++++ b/crates/proxy/src/anytls/session.rs
+@@ -558,18 +558,31 @@ impl Session {
+ 
+ impl ClientSession {
+     pub(super) fn arm_synack_watch(&self, sid: u32) {
+-        if sid < 2 || self.peer_version() < 2 {
++        if sid < 2 {
++            return;
++        }
++        self.side.watch.asked();
++        if self.peer_version() < 2 {
+             return;
+         }
+         let deadline = tokio::time::Instant::now() + SYNACK_DEADLINE;
++        let asked = std::time::Instant::now();
+         let session = self.session.clone();
++        let pool = self.side.pool.clone();
+         let watch = self.side.tasks.spawn(async move {
+             tokio::time::sleep_until(deadline).await;
+             session.close();
++            if let Some(pool) = pool.upgrade() {
++                pool.close_idle_since(asked);
++            }
+         });
+         self.side.watch.replace(Some(watch));
+     }
+ 
++    pub(super) fn unanswered(&self) -> bool {
++        self.side.watch.unanswered()
++    }
++
+     pub(super) fn client_seq(&self) -> u64 {
+         self.side.seq
+     }
+@@ -4677,6 +4690,31 @@ mod tests {
+         (pool, session, peer, ctrl, cursor, tracker)
+     }
+ 
++    #[tokio::test(start_paused = true)]
++    async fn a_session_given_up_before_its_peer_answered_takes_no_stream_until_it_does() {
++        let (pool, session, mut peer, ctrl, mut cursor, _tracker) = settle_pooled_v2(1).await;
++        let s2 = opened(&session, b"dst2".to_vec()).await;
++        wait_for_syn(&ctrl, &mut cursor, 2).await;
++        drop(s2);
++        let _ = collect_until_frame(&ctrl, &mut cursor, CMD_FIN, 2).await;
++        assert_eq!(pool.idle_count(), 1);
++        assert!(pool.take_idle().is_none(), "nothing came back for stream 2");
++
++        peer.write_all(&frame(CMD_HEART_REQUEST, 9, &[]))
++            .await
++            .unwrap();
++        let _ = collect_until_heart(&ctrl, &mut cursor, 9).await;
++        let session = pool.take_idle().expect("the peer was heard from again");
++
++        let s3 = opened(&session, b"dst3".to_vec()).await;
++        wait_for_syn(&ctrl, &mut cursor, 3).await;
++        drop(s3);
++        let _ = collect_until_frame(&ctrl, &mut cursor, CMD_FIN, 3).await;
++        tokio::time::advance(WATCH_EXPECTED).await;
++        wait_die(&session).await;
++        assert_eq!(pool.idle_count(), 0);
++    }
++
+     #[tokio::test(start_paused = true)]
+     async fn second_stream_watchdog_arms_only_after_writer_ownership_and_fires_on_silence() {
+         // Part A1: sid == 1 never arms watchdog even when peer_version == 2 is already settled.
+@@ -4918,8 +4956,8 @@ mod tests {
+             ctrl3.wait_read_bytes(base3 + 6).await;
+             drop(s2_3);
+             let _ = collect_until_frame(&ctrl3, &mut cur3, CMD_FIN, 2).await;
+-            let reused3 = pool3.take_idle().unwrap();
+-            let _s3 = opened(&reused3, b"dst3".to_vec()).await;
++            assert!(pool3.take_idle().is_none(), "six bytes are no answer");
++            let _s3 = opened(&s3_sess, b"dst3".to_vec()).await;
+             wait_for_syn(&ctrl3, &mut cur3, 3).await;
+             peer3.write_all(&hdr[6..]).await.unwrap();
+             ctrl3.wait_read_bytes(base3 + HEADER).await;
+diff --git a/crates/proxy/src/anytls/tests.rs b/crates/proxy/src/anytls/tests.rs
+index 4c98fd99..2fa5b2fe 100644
+--- a/crates/proxy/src/anytls/tests.rs
++++ b/crates/proxy/src/anytls/tests.rs
+@@ -305,6 +305,14 @@ async fn sid_exhaustion_retires_session_and_dials_fresh_connection() {
+             .unwrap(),
+         (1, u32::MAX - 1)
+     );
++    // The answer to the stream has to be read before the session takes another.
++    tokio::time::timeout(Duration::from_secs(2), async {
++        while session1.unanswered() {
++            tokio::time::sleep(Duration::from_millis(2)).await;
++        }
++    })
++    .await
++    .unwrap();
+     drop(s_prev);
+     tokio::time::timeout(Duration::from_secs(2), async {
+         while outbound.pool.idle_count() != 1 {
+diff --git a/crates/proxy/src/masque/h3.rs b/crates/proxy/src/masque/h3.rs
+index 6cd63550..23117a6d 100644
+--- a/crates/proxy/src/masque/h3.rs
++++ b/crates/proxy/src/masque/h3.rs
+@@ -65,7 +65,7 @@ impl Client {
+     }
+ 
+     pub(super) fn usable(&self) -> bool {
+-        self.quic.conn.close_reason().is_none()
++        self.quic.usable()
+     }
+ 
+     pub(super) async fn request(
+diff --git a/crates/proxy/src/masque/tests.rs b/crates/proxy/src/masque/tests.rs
+index 5dd0f7aa..15d26509 100644
+--- a/crates/proxy/src/masque/tests.rs
++++ b/crates/proxy/src/masque/tests.rs
+@@ -415,3 +415,37 @@ async fn the_hosts_tcp_buffer_ceilings_reach_the_stack() {
+     let config = super::config::Config::new(opts, egress, &ctx).unwrap();
+     assert_eq!(config.tcp_buffers, ceilings);
+ }
++
++#[tokio::test]
++async fn a_tunnel_whose_path_is_forgotten_is_replaced_before_it_times_out() {
++    for network in ["h3", "h3-l4proxy"] {
++        let mut server = fixture::h3_server(network != "h3", 200).await;
++        let relay = concord_test_support::forgetful::Forgetful::to(server.addr).await;
++        server.addr = relay.addr;
++        let node = client(&server, network, json!({}));
++        let target = Address::new("10.8.0.1", 7);
++        let env = test_env();
++        let works = async || {
++            let within = tokio::time::Instant::now() + Duration::from_secs(2);
++            let cx = DialCx::new(&env, Initiator::Direct, Some(within));
++            let work = async {
++                let mut stream = node.connect(&cx, &target).await.ok()?;
++                stream.write_all(b"ping").await.ok()?;
++                stream.flush().await.ok()?;
++                let mut back = [0; 4];
++                stream.read_exact(&mut back).await.ok()
++            };
++            tokio::time::timeout_at(within, work)
++                .await
++                .ok()
++                .flatten()
++                .is_some()
++        };
++        assert!(works().await, "{network}");
++        relay.forget();
++        let forgotten = std::time::Instant::now();
++        while !works().await {
++            assert!(forgotten.elapsed() < Duration::from_secs(12), "{network}");
++        }
++    }
++}
+diff --git a/crates/proxy/src/masque/tunnel.rs b/crates/proxy/src/masque/tunnel.rs
+index ac564551..c7a8f590 100644
+--- a/crates/proxy/src/masque/tunnel.rs
++++ b/crates/proxy/src/masque/tunnel.rs
+@@ -20,6 +20,8 @@ use crate::wireguard::dns::RemoteDns;
+ pub(super) struct Tunnel {
+     pub(super) stack: Arc<Stack>,
+     pub(super) dns: RemoteDns,
++    /// What an HTTP/3 tunnel runs over.
++    client: Option<Arc<Client>>,
+     stop: CancellationToken,
+     _driver: StackDriver,
+     _send: JoinHandle<()>,
+@@ -34,7 +36,7 @@ impl Drop for Tunnel {
+ 
+ impl Tunnel {
+     pub(super) fn usable(&self) -> bool {
+-        !self.stop.is_cancelled()
++        !self.stop.is_cancelled() && self.client.as_ref().is_none_or(|client| client.usable())
+     }
+     pub(super) fn close(&self) {
+         self.stop.cancel();
+@@ -69,6 +71,7 @@ impl Tunnel {
+             capsule::send(&mut write, 3, &capsule::routes()).await?;
+         }
+         let stop = tasks.child_token();
++        let client = h3.as_ref().map(|(client, _)| client.clone());
+         let (send, recv) = if let Some((client, id)) = h3 {
+             h3_operations(wired.send, wired.recv, read, write, client, id)
+         } else {
+@@ -81,6 +84,7 @@ impl Tunnel {
+                 config.dns.clone(),
+                 config.addrs.iter().any(|ip| ip.is_ipv6()),
+             ),
++            client,
+             stop,
+             _driver: wired.driver,
+             _send: send,
+diff --git a/crates/proxy/src/mieru/mod.rs b/crates/proxy/src/mieru/mod.rs
+index 670d9793..1f200367 100644
+--- a/crates/proxy/src/mieru/mod.rs
++++ b/crates/proxy/src/mieru/mod.rs
+@@ -18,6 +18,7 @@ mod tests;
+ 
+ use std::io;
+ use std::sync::{Arc, Mutex};
++use std::time::Duration;
+ 
+ use async_trait::async_trait;
+ use concord_common::{
+@@ -71,7 +72,11 @@ impl Pool {
+         if factor == 0 {
+             return None;
+         }
+-        let active: Vec<_> = underlays.live.iter().filter(|wire| wire.usable()).collect();
++        // One that last answered before another went silent is likely gone the same way.
++        let silent = underlays.live.iter().filter_map(|wire| wire.silent_for());
++        let silent = silent.max().unwrap_or(Duration::MAX);
++        let usable = |wire: &&Arc<dyn Wire>| wire.usable() && wire.answered_for() <= silent;
++        let active: Vec<_> = underlays.live.iter().filter(usable).collect();
+         let reuse = active.len() * factor;
+         let pick = rand::rng().random_range(0..=reuse);
+         active.get(pick / factor).copied().cloned()
+diff --git a/crates/proxy/src/mieru/packet.rs b/crates/proxy/src/mieru/packet.rs
+index cd909bfb..cbe982d8 100644
+--- a/crates/proxy/src/mieru/packet.rs
++++ b/crates/proxy/src/mieru/packet.rs
+@@ -7,6 +7,7 @@ use std::time::Duration;
+ 
+ use concord_common::addr::unmap;
+ use concord_common::packet::{PacketSession, recv_packet, send_packet};
++use concord_common::silence::Silence;
+ use concord_common::{Address, PacketBuf, Tasks};
+ use rand::RngExt;
+ use tokio::net::UdpSocket;
+@@ -205,6 +206,7 @@ pub(super) struct PacketUnderlay {
+     idle_limit: Duration,
+     volume_limit: u64,
+     bytes: AtomicU64,
++    silence: Silence,
+     pub(super) tasks: Tasks,
+ }
+ 
+@@ -235,6 +237,7 @@ impl PacketUnderlay {
+             idle_limit: IDLE_BASE + Duration::from_secs(rand::rng().random_range(0..61)),
+             volume_limit: (512u64 << 20) << factor.min(8),
+             bytes: AtomicU64::new(0),
++            silence: Silence::default(),
+             tasks: tasks.clone(),
+         });
+         tasks.spawn(read_loop(underlay.clone()));
+@@ -409,6 +412,7 @@ impl Wire for PacketUnderlay {
+         sessions.insert(id, inbound);
+         drop(sessions);
+         *lock(&self.last_used) = Instant::now();
++        self.silence.asked();
+         self.tasks
+             .spawn(Session::new(me, id, events, inbound_rx).run(out_rx));
+         Ok((out, events_rx))
+@@ -420,6 +424,7 @@ impl Wire for PacketUnderlay {
+ 
+     fn usable(&self) -> bool {
+         if self.is_closed()
++            || self.silence.silent()
+             || self.born.elapsed() >= KEY_LIFE
+             || self.bytes.load(Ordering::Relaxed) > self.volume_limit
+         {
+@@ -427,6 +432,14 @@ impl Wire for PacketUnderlay {
+         }
+         !(lock(&self.sessions).is_empty() && lock(&self.last_used).elapsed() > self.idle_limit)
+     }
++
++    fn silent_for(&self) -> Option<Duration> {
++        self.silence.silent_for()
++    }
++
++    fn answered_for(&self) -> Duration {
++        self.silence.answered_for()
++    }
+ }
+ 
+ async fn read_loop(underlay: Arc<PacketUnderlay>) {
+@@ -458,7 +471,10 @@ async fn read_loop(underlay: Arc<PacketUnderlay>) {
+                     underlay.bytes.fetch_add(len as u64, Ordering::Relaxed);
+                     let Some(raw) = buf.get(..len) else { continue };
+                     match parse(&underlay.datagrams.cipher, raw) {
+-                        Ok(segment) => underlay.dispatch(segment).await?,
++                        Ok(segment) => {
++                            underlay.silence.heard();
++                            underlay.dispatch(segment).await?;
++                        }
+                         Err(err) => tracing::trace!(%err, "mieru: dropped a datagram"),
+                     }
+                 }
+diff --git a/crates/proxy/src/mieru/tests.rs b/crates/proxy/src/mieru/tests.rs
+index 5ac22979..c1038302 100644
+--- a/crates/proxy/src/mieru/tests.rs
++++ b/crates/proxy/src/mieru/tests.rs
+@@ -639,6 +639,14 @@ impl Wire for Candidate {
+     fn usable(&self) -> bool {
+         self.usable
+     }
++
++    fn silent_for(&self) -> Option<Duration> {
++        None
++    }
++
++    fn answered_for(&self) -> Duration {
++        Duration::ZERO
++    }
+ }
+ 
+ #[test]
+diff --git a/crates/proxy/src/mieru/underlay.rs b/crates/proxy/src/mieru/underlay.rs
+index 275efc0a..596b2615 100644
+--- a/crates/proxy/src/mieru/underlay.rs
++++ b/crates/proxy/src/mieru/underlay.rs
+@@ -7,6 +7,7 @@ use std::task::{Context, Poll, ready};
+ use std::time::{Duration, Instant};
+ 
+ use bytes::{Bytes, BytesMut};
++use concord_common::silence::Silence;
+ use concord_common::{BoxRead, BoxStream, BoxWrite, Tasks};
+ use rand::RngExt;
+ use tokio::io::{AsyncReadExt, AsyncWriteExt};
+@@ -75,6 +76,10 @@ pub(super) trait Wire: Link {
+     fn open_session(&self, id: u32) -> io::Result<Queues>;
+     fn is_closed(&self) -> bool;
+     fn usable(&self) -> bool;
++    /// [`Silence::silent_for`] of the peer.
++    fn silent_for(&self) -> Option<Duration>;
++    /// [`Silence::answered_for`] of the peer.
++    fn answered_for(&self) -> Duration;
+ }
+ 
+ pub(crate) enum Out {
+@@ -324,6 +329,7 @@ pub(super) struct Dialed {
+     idle_limit: Duration,
+     volume_limit: u64,
+     bytes: AtomicU64,
++    silence: Silence,
+ }
+ 
+ impl End for Dialed {
+@@ -349,6 +355,7 @@ impl End for Dialed {
+     }
+ 
+     fn read_segment(&self, len: usize) {
++        self.silence.heard();
+         self.bytes.fetch_add(len as u64, Ordering::Relaxed);
+     }
+ 
+@@ -375,6 +382,7 @@ impl Underlay<Dialed> {
+             idle_limit: IDLE_BASE + Duration::from_secs(rand::rng().random_range(0..61)),
+             volume_limit: (512u64 << 20) << factor.min(8),
+             bytes: AtomicU64::new(0),
++            silence: Silence::default(),
+         };
+         let (underlay, queue) = Underlay::new(end, tasks);
+         let (source, sink) = conn.into_split();
+@@ -395,6 +403,7 @@ impl Wire for Underlay<Dialed> {
+     fn open_session(&self, id: u32) -> io::Result<Queues> {
+         let (_, events) = self.register(id, true)?;
+         *lock(&self.end.last_used) = Instant::now();
++        self.end.silence.asked();
+         Ok((self.sender(), events))
+     }
+ 
+@@ -404,11 +413,22 @@ impl Wire for Underlay<Dialed> {
+ 
+     fn usable(&self) -> bool {
+         let end = &self.end;
+-        if self.is_closed() || end.bytes.load(Ordering::Relaxed) > end.volume_limit {
++        if self.is_closed()
++            || end.silence.silent()
++            || end.bytes.load(Ordering::Relaxed) > end.volume_limit
++        {
+             return false;
+         }
+         lock(&end.last_used).elapsed() <= end.idle_limit || !self.sessions.none_live()
+     }
++
++    fn silent_for(&self) -> Option<Duration> {
++        self.end.silence.silent_for()
++    }
++
++    fn answered_for(&self) -> Duration {
++        self.end.silence.answered_for()
++    }
+ }
+ 
+ /// The sending half of a TCP underlay, which both ends batch and fragment alike.
+diff --git a/crates/proxy/src/naive/h3.rs b/crates/proxy/src/naive/h3.rs
+index 89e1cd4c..6faea695 100644
+--- a/crates/proxy/src/naive/h3.rs
++++ b/crates/proxy/src/naive/h3.rs
+@@ -124,7 +124,7 @@ impl Session {
+     }
+ 
+     pub(super) fn usable(&self) -> bool {
+-        self.quic.conn.close_reason().is_none() && !self.going_away.load(Ordering::Relaxed)
++        self.quic.usable() && !self.going_away.load(Ordering::Relaxed)
+     }
+ 
+     /// A stream the server never processed (RFC 9114 §5.2, §8.1) may go again; only a GOAWAY
+diff --git a/crates/proxy/src/ssh/mod.rs b/crates/proxy/src/ssh/mod.rs
+index 7e71dc60..11625f4c 100644
+--- a/crates/proxy/src/ssh/mod.rs
++++ b/crates/proxy/src/ssh/mod.rs
+@@ -11,6 +11,7 @@ use std::task::{Context, Poll, ready};
+ use async_trait::async_trait;
+ use base64::Engine;
+ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
++use concord_common::silence::Silence;
+ use concord_common::{
+     Address, BoxStream, CoreError, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
+     Tasks,
+@@ -79,10 +80,16 @@ struct Ssh {
+     key: Option<Key>,
+     host_keys: Vec<Vec<u8>>,
+     config: Arc<client::Config>,
+-    session: SessionSlot<Handle<HostKeys>>,
++    session: SessionSlot<Session>,
+     tasks: Tasks,
+ }
+ 
++/// The one connection every flow of the node has a channel on. The server answers each open.
++struct Session {
++    handle: Handle<HostKeys>,
++    silence: Arc<Silence>,
++}
++
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ enum IdFlush {
+     BeforeWrite,
+@@ -94,13 +101,15 @@ enum IdFlush {
+ /// identification, so a buffered transport beneath `connect_stream` never holds the tail.
+ struct FlushBeforeFirstRead<S> {
+     inner: S,
++    silence: Arc<Silence>,
+     state: IdFlush,
+ }
+ 
+ impl<S> FlushBeforeFirstRead<S> {
+-    fn new(inner: S) -> Self {
++    fn new(inner: S, silence: Arc<Silence>) -> Self {
+         Self {
+             inner,
++            silence,
+             state: IdFlush::BeforeWrite,
+         }
+     }
+@@ -126,7 +135,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FlushBeforeFirstRead<S> {
+         if this.state == IdFlush::NeedsFlush {
+             ready!(this.poll_flush_inner(cx))?;
+         }
+-        Pin::new(&mut this.inner).poll_read(cx, buf)
++        let read = Pin::new(&mut this.inner).poll_read(cx, buf);
++        if read.is_ready() {
++            this.silence.heard();
++        }
++        read
+     }
+ }
+ 
+@@ -158,19 +171,20 @@ fn auth_error(err: russh::Error) -> io::Error {
+ }
+ 
+ impl Ssh {
+-    async fn handle(&self, cx: &DialCx<'_>) -> io::Result<Arc<Handle<HostKeys>>> {
++    async fn session(&self, cx: &DialCx<'_>) -> io::Result<Arc<Session>> {
+         self.session
+             .offer(
+                 cx,
+-                |handle| !handle.is_closed(),
++                |session| !session.handle.is_closed() && !session.silence.silent(),
+                 async |cx| self.establish(cx).await,
+                 drop,
+             )
+             .await
+     }
+ 
+-    async fn establish(&self, cx: &DialCx<'_>) -> io::Result<Arc<Handle<HostKeys>>> {
+-        let raw = FlushBeforeFirstRead::new(self.link.open(cx).await?);
++    async fn establish(&self, cx: &DialCx<'_>) -> io::Result<Arc<Session>> {
++        let silence = Arc::<Silence>::default();
++        let raw = FlushBeforeFirstRead::new(self.link.open(cx).await?, silence.clone());
+         let (ended, session_ended) = oneshot::channel();
+         self.tasks.spawn_to_end(async move {
+             let _ = session_ended.await;
+@@ -236,7 +250,7 @@ impl Ssh {
+                 "ssh: unable to authenticate",
+             ));
+         }
+-        Ok(Arc::new(handle))
++        Ok(Arc::new(Session { handle, silence }))
+     }
+ }
+ 
+@@ -251,12 +265,14 @@ impl Outbound for Ssh {
+     }
+ 
+     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
+-        let handle = self.handle(cx).await?;
++        let session = self.session(cx).await?;
+         let host = match dst {
+             Address::Domain(host, _) => host.to_string(),
+             Address::Socket(addr) => addr.ip().to_string(),
+         };
+-        let channel = handle
++        session.silence.asked();
++        let channel = session
++            .handle
+             .channel_open_direct_tcpip(host, u32::from(dst.port()), "127.0.0.1", 0)
+             .await
+             .map_err(|err| match err {
+diff --git a/crates/proxy/src/ssh/tests.rs b/crates/proxy/src/ssh/tests.rs
+index dce92fc7..59eec752 100644
+--- a/crates/proxy/src/ssh/tests.rs
++++ b/crates/proxy/src/ssh/tests.rs
+@@ -605,7 +605,8 @@ async fn flush_before_first_read_flushes_ssh_id_over_gun_with_backpressured_h2_w
+         drop(raw);
+ 
+         // Positive control: FlushBeforeFirstRead flushes the SSH id before reading peer's id.
+-        let mut wrapped = FlushBeforeFirstRead::new(gun.dial(&Default::default()).await.unwrap());
++        let mut wrapped =
++            FlushBeforeFirstRead::new(gun.dial(&Default::default()).await.unwrap(), Arc::default());
+         wrapped.write_all(b"SSH-2.0-concord\r\n").await.unwrap();
+         wrapped.read_exact(&mut peer).await.unwrap();
+         assert_eq!(&peer, b"SSH-2.0-peer\r\n");
+@@ -733,3 +734,26 @@ async fn multiline_host_key_pins_tab_separated_first_key_not_second() {
+         "must pin the tab-separated first key, not skip to the second"
+     );
+ }
++
++#[tokio::test]
++async fn a_flow_leaves_a_session_that_answers_nothing() {
++    let key = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]);
++    let accepted = Arc::new(AtomicUsize::new(0));
++    let port = serve_passwords(key.into(), accepted.clone()).await;
++    let server = std::net::SocketAddr::from(([127, 0, 0, 1], port));
++    let relay = concord_test_support::forgetful::Forgetful::to(server).await;
++    let target = echo_server().await;
++    let options = json!({"server": "localhost", "password": "hunter2"});
++    let outbound = client(relay.addr.port(), options).unwrap();
++    echo_through(&*outbound, target, 5).await.unwrap();
++    relay.forget();
++    let forgotten = std::time::Instant::now();
++    let within = Duration::from_secs(2);
++    while !tokio::time::timeout(within, echo_through(&*outbound, target, 5))
++        .await
++        .is_ok_and(|echoed| echoed.is_ok())
++    {
++        assert!(forgotten.elapsed() < Duration::from_secs(12));
++    }
++    assert_eq!(accepted.load(Ordering::SeqCst), 2);
++}
+diff --git a/crates/proxy/src/tuic/conn.rs b/crates/proxy/src/tuic/conn.rs
+index f6f16ac2..cc8ac9f9 100644
+--- a/crates/proxy/src/tuic/conn.rs
++++ b/crates/proxy/src/tuic/conn.rs
+@@ -62,7 +62,7 @@ impl Drop for Live {
+ 
+ impl Live {
+     pub(super) fn alive(&self) -> bool {
+-        self.quic.conn.close_reason().is_none()
++        self.quic.usable()
+     }
+ 
+     #[cfg(test)]
+diff --git a/crates/quic/src/lib.rs b/crates/quic/src/lib.rs
+index 6da07136..acdb80d4 100644
+--- a/crates/quic/src/lib.rs
++++ b/crates/quic/src/lib.rs
+@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
+ use std::task::{Context, Poll};
+ use std::time::Duration;
+ 
++pub use concord_common::silence::PathWatch;
+ use concord_common::{BoxRead, BoxWrite, Stream, Tasks};
+ use quinn::congestion::{CubicConfig, NewRenoConfig};
+ use quinn::{AsyncUdpSocket, Endpoint, RecvStream, SendStream};
+@@ -94,9 +95,19 @@ pub fn io_error(err: impl std::error::Error + Send + Sync + 'static) -> io::Erro
+     io::Error::other(err)
+ }
+ 
++/// Whether a new stream should go on `conn`, whose path `path` watches.
++pub fn usable(conn: &quinn::Connection, path: &PathWatch) -> bool {
++    if conn.close_reason().is_some() {
++        return false;
++    }
++    let stats = conn.stats();
++    path.answers(stats.udp_rx.datagrams, stats.udp_tx.datagrams)
++}
++
+ /// A QUIC connection and the endpoint that carries it.
+ pub struct QuicConn {
+     pub conn: quinn::Connection,
++    path: PathWatch,
+     endpoint: Endpoint,
+     pub tasks: Tasks,
+     congestion: Option<Arc<SwitchFactory>>,
+@@ -106,12 +117,18 @@ impl QuicConn {
+     pub fn new(conn: quinn::Connection, endpoint: Endpoint, tasks: Tasks) -> Self {
+         QuicConn {
+             conn,
++            path: PathWatch::default(),
+             endpoint,
+             tasks,
+             congestion: None,
+         }
+     }
+ 
++    /// Whether a new stream should go on this connection.
++    pub fn usable(&self) -> bool {
++        usable(&self.conn, &self.path)
++    }
++
+     pub fn with_congestion(mut self, congestion: Arc<SwitchFactory>) -> Self {
+         self.congestion = Some(congestion);
+         self
+diff --git a/crates/quic/src/shared.rs b/crates/quic/src/shared.rs
+index c43ea1ed..58fcced7 100644
+--- a/crates/quic/src/shared.rs
++++ b/crates/quic/src/shared.rs
+@@ -39,7 +39,7 @@ impl<H: DatagramHub> SharedConn<H> {
+     }
+ 
+     pub fn alive(&self) -> bool {
+-        self.quic.conn.close_reason().is_none()
++        self.quic.usable()
+     }
+ 
+     pub fn close(&self) {
 diff --git a/crates/rpc/src/session.rs b/crates/rpc/src/session.rs
 index 15a7a773..cf48f7fc 100644
 --- a/crates/rpc/src/session.rs
@@ -3902,6 +5025,703 @@ index 893c810c..8d841037 100644
      pub fn provider_memory(&self) -> Option<(usize, u64)> {
          self.providers.upgrade()?.memory_usage()
      }
+diff --git a/crates/test-support/src/forgetful.rs b/crates/test-support/src/forgetful.rs
+new file mode 100644
+index 00000000..2db6106e
+--- /dev/null
++++ b/crates/test-support/src/forgetful.rs
+@@ -0,0 +1,123 @@
++//! A relay that forgets its flows, as a NAT does and as a device that slept finds it.
++#![allow(
++    clippy::disallowed_methods,
++    reason = "a loopback test peer is never protected"
++)]
++
++use std::collections::HashMap;
++use std::collections::hash_map::Entry;
++use std::net::{Ipv4Addr, SocketAddr};
++use std::sync::Arc;
++
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
++use tokio::net::{TcpListener, TcpStream, UdpSocket};
++use tokio::sync::watch;
++
++/// Carries TCP and UDP to one address, both from the same port.
++pub struct Forgetful {
++    pub addr: SocketAddr,
++    epoch: watch::Sender<u32>,
++}
++
++impl Forgetful {
++    pub async fn to(target: SocketAddr) -> Self {
++        let (tcp, udp) = loop {
++            let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
++            if let Ok(tcp) = TcpListener::bind(udp.local_addr().unwrap()).await {
++                break (tcp, Arc::new(udp));
++            }
++        };
++        let addr = udp.local_addr().unwrap();
++        let (epoch, _) = watch::channel(0);
++        tokio::spawn(carry_tcp(tcp, target, epoch.subscribe()));
++        tokio::spawn(carry_udp(udp, target, epoch.subscribe()));
++        Self { addr, epoch }
++    }
++
++    /// Flows open until now stay open and carry nothing from here on. New ones work.
++    pub fn forget(&self) {
++        self.epoch.send_modify(|epoch| *epoch += 1);
++    }
++}
++
++async fn carry_tcp(listener: TcpListener, target: SocketAddr, epoch: watch::Receiver<u32>) {
++    while let Ok((near, _)) = listener.accept().await {
++        let Ok(far) = TcpStream::connect(target).await else {
++            continue;
++        };
++        let ((near_read, near_write), (far_read, far_write)) =
++            (near.into_split(), far.into_split());
++        tokio::spawn(pump(near_read, far_write, epoch.clone()));
++        tokio::spawn(pump(far_read, near_write, epoch.clone()));
++    }
++}
++
++async fn pump(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, mut epoch: watch::Receiver<u32>) {
++    epoch.mark_unchanged();
++    let carry = async {
++        let mut buf = vec![0; 16384];
++        loop {
++            match from.read(&mut buf).await {
++                Ok(n) if n > 0 => {
++                    if to.write_all(&buf[..n]).await.is_err() {
++                        return;
++                    }
++                }
++                _ => {
++                    let _ = to.shutdown().await;
++                    return;
++                }
++            }
++        }
++    };
++    tokio::select! {
++        biased;
++        forgotten = epoch.changed() => if forgotten.is_ok() {
++            // Holds both halves open for the rest of the test.
++            std::future::pending::<()>().await;
++        },
++        () = carry => {}
++    }
++}
++
++async fn carry_udp(front: Arc<UdpSocket>, target: SocketAddr, epoch: watch::Receiver<u32>) {
++    let mut flows: HashMap<SocketAddr, (Arc<UdpSocket>, u32)> = HashMap::new();
++    let mut buf = vec![0; 65536];
++    loop {
++        let Ok((n, from)) = front.recv_from(&mut buf).await else {
++            continue;
++        };
++        let now = *epoch.borrow();
++        let (back, born) = match flows.entry(from) {
++            Entry::Occupied(flow) => flow.into_mut(),
++            Entry::Vacant(flow) => {
++                let back = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
++                back.connect(target).await.unwrap();
++                tokio::spawn(answer(front.clone(), back.clone(), from, epoch.clone()));
++                flow.insert((back, now))
++            }
++        };
++        if *born == now {
++            let _ = back.send(&buf[..n]).await;
++        }
++    }
++}
++
++/// Carries what comes back to `client` until the flow is forgotten.
++async fn answer(
++    front: Arc<UdpSocket>,
++    back: Arc<UdpSocket>,
++    client: SocketAddr,
++    epoch: watch::Receiver<u32>,
++) {
++    let born = *epoch.borrow();
++    let mut buf = vec![0; 65536];
++    while *epoch.borrow() == born {
++        if let Ok(n) = back.recv(&mut buf).await
++            && *epoch.borrow() == born
++        {
++            let _ = front.send_to(&buf[..n], client).await;
++        }
++    }
++}
+diff --git a/crates/test-support/src/lib.rs b/crates/test-support/src/lib.rs
+index 14796c68..02bcced7 100644
+--- a/crates/test-support/src/lib.rs
++++ b/crates/test-support/src/lib.rs
+@@ -11,6 +11,7 @@ use std::time::Duration;
+ use tokio::net::{TcpListener, TcpStream, UdpSocket};
+ 
+ pub mod ech;
++pub mod forgetful;
+ pub mod fuzz_seeds;
+ pub mod tap;
+ 
+diff --git a/crates/transport/src/gun/mod.rs b/crates/transport/src/gun/mod.rs
+index af0f46d1..545f7b16 100644
+--- a/crates/transport/src/gun/mod.rs
++++ b/crates/transport/src/gun/mod.rs
+@@ -87,10 +87,11 @@ impl GunClient {
+ 
+     fn pick(&self) -> (Arc<ClientSlot>, StreamGuard) {
+         let mut pool = lock(&self.pool);
+-        pool.retain(|slot| !slot.is_dead());
++        pool.retain(|slot| !slot.is_dead() && (slot.streams() > 0 || !slot.silent()));
++        let answering = pool.iter().filter(|slot| !slot.silent()).count();
+         let available = pool
+             .iter()
+-            .filter(|slot| slot.has_capacity())
++            .filter(|slot| slot.has_capacity() && !slot.silent())
+             .min_by_key(|slot| slot.streams())
+             .cloned();
+         let reuse = available.filter(|slot| {
+@@ -99,7 +100,7 @@ impl GunClient {
+                 return true;
+             }
+             if self.opts.max_connections > 0 {
+-                pool.len() >= self.opts.max_connections || streams < self.opts.min_streams
++                answering >= self.opts.max_connections || streams < self.opts.min_streams
+             } else {
+                 self.opts.max_streams > 0 && streams < self.opts.max_streams
+             }
+diff --git a/crates/transport/src/h2io.rs b/crates/transport/src/h2io.rs
+index 4144e231..4b1031a7 100644
+--- a/crates/transport/src/h2io.rs
++++ b/crates/transport/src/h2io.rs
+@@ -1,7 +1,7 @@
+ use bytes::{Buf, Bytes};
+ use concord_common::H2WindowLimit;
+ use concord_common::stream_buffer::StreamBuffer;
+-use concord_common::{BoxRead, BoxStream, BoxWrite, Stream};
++use concord_common::{BoxRead, BoxWrite, Stream};
+ use h2::client::ResponseFuture;
+ use h2::{RecvStream, ResetHandle, SendStream};
+ use std::io;
+@@ -82,23 +82,6 @@ pub fn client_builder_within(limit: Option<H2WindowLimit>) -> h2::client::Builde
+     builder
+ }
+ 
+-/// Splits `io` into directional halves and runs a split-I/O HTTP/2 client handshake so
+-/// inbound frame reads stay on the connection task while `H2Writer` writes DATA frames
+-/// directly to the outbound write half under peer flow control.
+-async fn handshake_split(
+-    builder: &h2::client::Builder,
+-    io: BoxStream,
+-) -> io::Result<(
+-    h2::client::SendRequest<Bytes>,
+-    h2::client::SplitConnection<BoxRead, Bytes>,
+-)> {
+-    let (read, write) = io.into_split();
+-    builder
+-        .handshake_split(read, write)
+-        .await
+-        .map_err(h2_io_error)
+-}
+-
+ pub enum Incoming {
+     Response(ResponseFuture),
+     /// A CONNECT's body, from the task that owns its open.
+diff --git a/crates/transport/src/h2io/drive.rs b/crates/transport/src/h2io/drive.rs
+index 07a87da5..83c407ad 100644
+--- a/crates/transport/src/h2io/drive.rs
++++ b/crates/transport/src/h2io/drive.rs
+@@ -6,12 +6,13 @@ use std::task::{Context, Poll};
+ use std::time::Duration;
+ 
+ use bytes::Bytes;
++use concord_common::silence::Silence;
+ use concord_common::{BoxRead, BoxStream, Tasks};
+ use h2::client::{SendRequest, SplitConnection};
+ use tokio::io::{AsyncRead, ReadBuf};
+ use tokio::time::Instant;
+ 
+-use super::{h2_io_error, handshake_split};
++use super::h2_io_error;
+ 
+ const PING_TIMEOUT: Duration = Duration::from_secs(15);
+ const AT_RISK: Duration = Duration::from_secs(10);
+@@ -26,6 +27,7 @@ pub struct Activity {
+     closing: AtomicBool,
+     signal: tokio::sync::Notify,
+     reset_unanswered: AtomicBool,
++    silence: Silence,
+ }
+ 
+ impl Activity {
+@@ -37,6 +39,7 @@ impl Activity {
+             closing: AtomicBool::new(false),
+             signal: tokio::sync::Notify::new(),
+             reset_unanswered: AtomicBool::new(false),
++            silence: Silence::default(),
+         })
+     }
+ 
+@@ -81,9 +84,19 @@ impl Activity {
+         }
+     }
+ 
++    /// A request is about to go out.
++    pub(crate) fn asked(&self) {
++        self.silence.asked();
++    }
++
++    pub(crate) fn silent(&self) -> bool {
++        self.silence.silent()
++    }
++
+     fn touch(&self) {
+         let ms = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
+         self.last_ms.store(ms, Ordering::Relaxed);
++        self.silence.heard();
+     }
+ 
+     fn idle(&self) -> Duration {
+@@ -117,10 +130,7 @@ pub async fn spawn_handshake(
+ ) -> io::Result<(SendRequest<Bytes>, Arc<Activity>)> {
+     let activity = Activity::new();
+     let ping_interval = ping_interval.filter(|interval| !interval.is_zero());
+-    let (sender, conn) = match ping_interval {
+-        Some(_) => stamped_handshake(builder, io, &activity).await?,
+-        None => handshake_split(builder, io).await?,
+-    };
++    let (sender, conn) = stamped_handshake(builder, io, &activity).await?;
+     let owned = activity.clone();
+     tasks.spawn(async move {
+         let _end = EndOnDrop(owned.clone());
+@@ -129,6 +139,9 @@ pub async fn spawn_handshake(
+     Ok((sender, activity))
+ }
+ 
++/// Splits `io` into directional halves and runs a split-I/O HTTP/2 client handshake so
++/// inbound frame reads stay on the connection task while `H2Writer` writes DATA frames
++/// directly to the outbound write half under peer flow control.
+ /// Stamps `activity` on every socket read, so frames without DATA count too.
+ pub(super) async fn stamped_handshake(
+     builder: &h2::client::Builder,
+diff --git a/crates/transport/src/h2io/slot.rs b/crates/transport/src/h2io/slot.rs
+index 5d0526d4..ac3cb1d3 100644
+--- a/crates/transport/src/h2io/slot.rs
++++ b/crates/transport/src/h2io/slot.rs
+@@ -142,6 +142,13 @@ impl ClientSlot {
+         !self.is_dead() && self.streams().saturating_add(need) <= self.peer_max_streams()
+     }
+ 
++    /// The connection answers nothing, so that a new request should go on another.
++    pub(crate) fn silent(&self) -> bool {
++        concord_common::sync::lock(&self.live)
++            .as_ref()
++            .is_some_and(|live| live.activity.silent())
++    }
++
+     pub(crate) fn close(&self) {
+         concord_common::sync::lock(&self.live).take();
+     }
+@@ -210,7 +217,10 @@ impl ClientSlot {
+                 }
+             };
+             match current.ready().await {
+-                Ok(ready) => return Ok(ready),
++                Ok(ready) => {
++                    activity.asked();
++                    return Ok(ready);
++                }
+                 Err(err) if attempt == 1 => return Err(h2_io_error(err)),
+                 Err(_) => {
+                     let _guard = self.dial_lock.lock().await;
+diff --git a/crates/transport/src/h2io/tests.rs b/crates/transport/src/h2io/tests.rs
+index 08863018..5a95a36a 100644
+--- a/crates/transport/src/h2io/tests.rs
++++ b/crates/transport/src/h2io/tests.rs
+@@ -3,6 +3,7 @@ use std::task::{Poll, Wake, Waker};
+ 
+ use std::time::Duration;
+ 
++use concord_common::stream::BoxStream;
+ use concord_common::stream_buffer::ReadBufferOptions;
+ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+ use tokio::time::Instant;
+@@ -34,6 +35,20 @@ impl<F: FnMut()> Drop for OnDrop<F> {
+     }
+ }
+ 
++async fn handshake_split(
++    builder: &h2::client::Builder,
++    io: BoxStream,
++) -> io::Result<(
++    h2::client::SendRequest<Bytes>,
++    h2::client::SplitConnection<BoxRead, Bytes>,
++)> {
++    let (read, write) = io.into_split();
++    builder
++        .handshake_split(read, write)
++        .await
++        .map_err(h2_io_error)
++}
++
+ #[tokio::test]
+ async fn client_slot_reports_dead_for_poisoned_sender_even_before_activity_ends() {
+     let (near, far) = duplex(1 << 20);
+diff --git a/crates/transport/src/h2io/tests/opening.rs b/crates/transport/src/h2io/tests/opening.rs
+index 0bb46862..0671e595 100644
+--- a/crates/transport/src/h2io/tests/opening.rs
++++ b/crates/transport/src/h2io/tests/opening.rs
+@@ -11,8 +11,9 @@ use tokio::time::{Instant, advance, timeout};
+ use tokio_util::sync::CancellationToken;
+ use tokio_util::task::TaskTracker;
+ 
+-use super::super::{H2Body, ResponseCheck, client_builder_within, handshake_split};
++use super::super::{H2Body, ResponseCheck, client_builder_within};
+ use super::direct_write::controlled_duplex;
++use super::handshake_split;
+ 
+ fn any_status() -> ResponseCheck {
+     Box::new(|_| Ok(()))
+diff --git a/crates/transport/src/singmux/mod.rs b/crates/transport/src/singmux/mod.rs
+index 05647c7c..84aaa157 100644
+--- a/crates/transport/src/singmux/mod.rs
++++ b/crates/transport/src/singmux/mod.rs
+@@ -51,6 +51,10 @@ trait MuxSession: Send + Sync {
+     fn reset_unanswered(&self) -> bool {
+         false
+     }
++    /// Whether the peer answers nothing, so that a new stream should go elsewhere.
++    fn silent(&self) -> bool {
++        false
++    }
+ }
+ 
+ /// Dials the node for one mux session; the address is always the fixed
+diff --git a/crates/transport/src/singmux/pool.rs b/crates/transport/src/singmux/pool.rs
+index 5efb1558..1a186b97 100644
+--- a/crates/transport/src/singmux/pool.rs
++++ b/crates/transport/src/singmux/pool.rs
+@@ -43,7 +43,7 @@ pub(super) struct SessionPool {
+ impl SessionPool {
+     fn prune(&mut self) {
+         self.sessions.retain(|session| {
+-            let closed = session.is_closed();
++            let closed = session.is_closed() || (session.silent() && session.streams() == 0);
+             if closed {
+                 session.close();
+             }
+@@ -101,7 +101,9 @@ impl SingMuxClient {
+             .sessions
+             .iter()
+             .filter(|session| {
+-                session.can_take_new_request() && (brutal || !session.reset_unanswered())
++                session.can_take_new_request()
++                    && !session.silent()
++                    && (brutal || !session.reset_unanswered())
+             })
+             .map(|session| (session.streams(), Pick::Ready(session)));
+         let nested = DIALING.try_with(|_| ()).is_ok();
+diff --git a/crates/transport/src/singmux/smux.rs b/crates/transport/src/singmux/smux.rs
+index 18be9fae..85b75257 100644
+--- a/crates/transport/src/singmux/smux.rs
++++ b/crates/transport/src/singmux/smux.rs
+@@ -9,6 +9,7 @@ use std::time::Duration;
+ 
+ use bytes::Bytes;
+ use concord_common::quota::{OwnedQuotaGuard, Quota};
++use concord_common::silence::Silence;
+ use concord_common::sync::lock;
+ use concord_common::{BoxRead, BoxStream, BoxWrite, Stream, Tasks};
+ use futures_util::future::BoxFuture;
+@@ -68,6 +69,7 @@ struct Core {
+     writer: Arc<FrameWriter>,
+     bucket: AtomicI64,
+     bucket_notify: Notify,
++    silence: Silence,
+     mode: Mode,
+     tasks: Tasks,
+ }
+@@ -185,6 +187,7 @@ impl SmuxSession {
+             writer: FrameWriter::new(write),
+             bucket: AtomicI64::new(MAX_RECEIVE_BUFFER),
+             bucket_notify: Notify::new(),
++            silence: Silence::default(),
+             mode,
+             tasks: tasks.clone(),
+         });
+@@ -218,6 +221,7 @@ async fn read_loop(core: &Arc<Core>, mut io: BoxRead) -> io::Result<()> {
+         }
+         let mut rest = [0u8; 7];
+         io.read_exact(&mut rest).await?;
++        core.silence.heard();
+         let [version] = first;
+         let [cmd, l0, l1, s0, s1, s2, s3] = rest;
+         if version != VERSION {
+@@ -357,6 +361,7 @@ impl MuxSession for SmuxSession {
+                 }
+             };
+             self.core.close_on_err(sent)?;
++            self.core.silence.asked();
+             let mut stream = SmuxStream::new(id, self.core.clone(), inbox, None);
+             stream.write.port.queued();
+             Ok(Box::new(stream) as BoxStream)
+@@ -378,6 +383,10 @@ impl MuxSession for SmuxSession {
+         self.task.iter().for_each(JoinHandle::abort);
+     }
+ 
++    fn silent(&self) -> bool {
++        self.core.silence.silent()
++    }
++
+     fn can_take_new_request(&self) -> bool {
+         next_id(self.core.last_id.load(Ordering::Relaxed)).is_some()
+     }
+diff --git a/crates/transport/src/singmux/yamux.rs b/crates/transport/src/singmux/yamux.rs
+index 0e02159e..b6c9d717 100644
+--- a/crates/transport/src/singmux/yamux.rs
++++ b/crates/transport/src/singmux/yamux.rs
+@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ 
+ use bytes::Bytes;
++use concord_common::silence::Silence;
+ use concord_common::sync::lock;
+ use concord_common::{BoxRead, BoxStream, BoxWrite, Tasks};
+ use futures_util::future::BoxFuture;
+@@ -188,6 +189,7 @@ struct Core {
+     /// The keepalive ping awaiting its acknowledgement.
+     ping: Mutex<Option<(u32, oneshot::Sender<()>)>>,
+     tasks: Tasks,
++    silence: Silence,
+     /// Where a peer's SYN goes on a session that serves; None on one that only opens.
+     accept: Mutex<Option<mpsc::Sender<BoxStream>>>,
+ }
+@@ -357,6 +359,7 @@ impl YamuxSession {
+             remote_go_away: AtomicBool::new(false),
+             ping: Mutex::new(None),
+             tasks: tasks.clone(),
++            silence: Silence::default(),
+             accept: Mutex::new(accept),
+         });
+         let reader = {
+@@ -471,6 +474,7 @@ async fn read_loop(core: &Arc<Core>, mut io: BoxRead) -> io::Result<()> {
+     loop {
+         let mut raw = [0u8; 12];
+         io.read_exact(&mut raw).await?;
++        core.silence.heard();
+         let [version, kind, f0, f1, s0, s1, s2, s3, l0, l1, l2, l3] = raw;
+         if version != 0 {
+             return Err(invalid("yamux: invalid protocol version"));
+@@ -750,6 +754,7 @@ impl YamuxSession {
+         self.core
+             .after_stream_timeout(&entry, deadline, given_up, open_expired);
+         let stream = YamuxStream::new(self.core.clone(), entry);
++        self.core.silence.asked();
+         self.core.enqueue(place, opening_frame(FLAG_SYN, id))?;
+         Ok(stream)
+     }
+@@ -776,6 +781,10 @@ impl MuxSession for YamuxSession {
+         self.core.close();
+     }
+ 
++    fn silent(&self) -> bool {
++        self.core.silence.silent()
++    }
++
+     fn can_take_new_request(&self) -> bool {
+         !self.core.remote_go_away.load(Ordering::Relaxed)
+             && after(self.core.next_id.load(Ordering::Relaxed)).is_some()
+diff --git a/crates/transport/src/xhttp/h3.rs b/crates/transport/src/xhttp/h3.rs
+index 059262c3..49e35cb6 100644
+--- a/crates/transport/src/xhttp/h3.rs
++++ b/crates/transport/src/xhttp/h3.rs
+@@ -4,6 +4,7 @@ use std::io as stdio;
+ use std::sync::Arc;
+ 
+ use bytes::Bytes;
++use concord_common::silence::PathWatch;
+ use futures_util::future::BoxFuture;
+ use tokio::io::AsyncReadExt;
+ 
+@@ -24,10 +25,21 @@ pub type QuicDialFn = Arc<
+ 
+ struct Session {
+     conn: quinn::Connection,
++    path: PathWatch,
+     requests: Requests,
+     driver: tokio::task::JoinHandle<()>,
+ }
+ 
++impl Session {
++    fn usable(&self) -> bool {
++        let stats = self.conn.stats();
++        self.conn.close_reason().is_none()
++            && self
++                .path
++                .answers(stats.udp_rx.datagrams, stats.udp_tx.datagrams)
++    }
++}
++
+ impl Drop for Session {
+     fn drop(&mut self) {
+         self.conn.close(quinn::VarInt::from_u32(0x100), b"");
+@@ -75,6 +87,7 @@ impl H3Transport {
+         });
+         Ok(Arc::new(Session {
+             conn,
++            path: PathWatch::default(),
+             requests,
+             driver: task,
+         }))
+@@ -85,7 +98,7 @@ impl H3Transport {
+             return self.dial_session(scope, false).await;
+         }
+         let mut slot = self.session.lock().await;
+-        if let Some(session) = slot.as_ref().filter(|s| s.conn.close_reason().is_none()) {
++        if let Some(session) = slot.as_ref().filter(|s| s.usable()) {
+             return Ok(session.clone());
+         }
+         let session = self.dial_session(scope, true).await?;
+diff --git a/crates/transport/src/xhttp/transport.rs b/crates/transport/src/xhttp/transport.rs
+index 825a791a..a4e910e2 100644
+--- a/crates/transport/src/xhttp/transport.rs
++++ b/crates/transport/src/xhttp/transport.rs
+@@ -220,6 +220,11 @@ impl Transport {
+             Transport::H1(_) | Transport::H3(_) => false,
+         }
+     }
++
++    /// HTTP/3 replaces a silent connection itself.
++    fn silent(&self) -> bool {
++        matches!(self, Transport::H2(t) if t.slot.silent())
++    }
+ }
+ 
+ struct Entry {
+@@ -344,7 +349,10 @@ impl ReuseManager {
+             // `reuse.go`, and until then it still counts toward `max-connections`.
+             let idle = entry.open_usage.load(Ordering::SeqCst) == 0;
+             if entry.transport.is_dead()
+-                || (idle && (entry.left_requests.load(Ordering::SeqCst) <= 0 || entry.expired(now)))
++                || (idle
++                    && (entry.left_requests.load(Ordering::SeqCst) <= 0
++                        || entry.expired(now)
++                        || entry.transport.silent()))
+             {
+                 entry.close();
+                 return false;
+@@ -358,6 +366,7 @@ impl ReuseManager {
+         for entry in entries {
+             if entry.closed.load(Ordering::SeqCst)
+                 || entry.transport.is_dead()
++                || entry.transport.silent()
+                 || entry.spent()
+                 || (self.max_concurrency > 0
+                     && usize::try_from(entry.open_usage.load(Ordering::SeqCst))
+diff --git a/crates/transport/tests/interop/h3.rs b/crates/transport/tests/interop/h3.rs
+index faf61996..00a35637 100644
+--- a/crates/transport/tests/interop/h3.rs
++++ b/crates/transport/tests/interop/h3.rs
+@@ -105,6 +105,26 @@ fn quic_dial(
+     server: Arc<XhttpServer>,
+     accepts: Arc<AtomicUsize>,
+ ) -> (QuicDialFn, tokio::task::JoinHandle<()>) {
++    let (remote, client, handle) = quic_serve(server, accepts);
++    let dial: QuicDialFn = Arc::new(move || {
++        let client = client.clone();
++        Box::pin(async move {
++            let conn = client.connect(remote, "localhost").unwrap().await.unwrap();
++            Ok((conn, Arc::new(client) as Arc<dyn Send + Sync>))
++        })
++    });
++    (dial, handle)
++}
++
++/// Where the server listens, and an endpoint that trusts it.
++fn quic_serve(
++    server: Arc<XhttpServer>,
++    accepts: Arc<AtomicUsize>,
++) -> (
++    std::net::SocketAddr,
++    quinn::Endpoint,
++    tokio::task::JoinHandle<()>,
++) {
+     let (endpoint, client) = endpoints();
+     let remote = endpoint.local_addr().unwrap();
+     let handle = tokio::spawn(async move {
+@@ -127,14 +147,7 @@ fn quic_dial(
+             });
+         }
+     });
+-    let dial: QuicDialFn = Arc::new(move || {
+-        let client = client.clone();
+-        Box::pin(async move {
+-            let conn = client.connect(remote, "localhost").unwrap().await.unwrap();
+-            Ok((conn, Arc::new(client) as Arc<dyn Send + Sync>))
+-        })
+-    });
+-    (dial, handle)
++    (remote, client, handle)
+ }
+ 
+ #[tokio::test]
+@@ -224,3 +237,53 @@ async fn xhttp_h3_xmux_reuses_connections_and_reset_dials_again() {
+     client.reset_sessions();
+     peer.abort();
+ }
++
++#[tokio::test]
++async fn xhttp_h3_leaves_a_connection_whose_path_was_forgotten() {
++    let accepts = Arc::new(AtomicUsize::new(0));
++    let (behind, first, first_peer) = quic_serve(Arc::default(), accepts.clone());
++    let (direct, second, second_peer) = quic_serve(Arc::default(), accepts.clone());
++    let relay = concord_test_support::forgetful::Forgetful::to(behind).await;
++    let routes = [(relay.addr, first), (direct, second)];
++    let dials = Arc::new(AtomicUsize::new(0));
++    let dial: QuicDialFn = Arc::new(move || {
++        let (remote, client) = routes[dials.fetch_add(1, Ordering::SeqCst)].clone();
++        Box::pin(async move {
++            let conn = client.connect(remote, "localhost").unwrap().await.unwrap();
++            Ok((conn, Arc::new(client) as Arc<dyn Send + Sync>))
++        })
++    });
++    let mut options = xhttp_opts("stream-one");
++    options.reuse = Some(XhttpReuse {
++        max_connections: "1".into(),
++        ..XhttpReuse::default()
++    });
++    let client = XhttpClient::with_windows(
++        options,
++        XhttpDial::Quic(dial),
++        None,
++        concord_common::Tasks::current(Default::default(), Default::default()),
++        None,
++    )
++    .unwrap();
++    let echoes = async || {
++        let work = async {
++            let mut stream = client.dial(&Default::default()).await.ok()?;
++            stream.write_all(b"hello").await.ok()?;
++            stream.flush().await.ok()?;
++            let mut got = [0; 5];
++            stream.read_exact(&mut got).await.ok()
++        };
++        let answer = tokio::time::timeout(Duration::from_secs(2), work).await;
++        answer.is_ok_and(|got| got.is_some())
++    };
++    assert!(echoes().await);
++    relay.forget();
++    let forgotten = std::time::Instant::now();
++    while !echoes().await {
++        assert!(forgotten.elapsed() < Duration::from_secs(12));
++    }
++    assert_eq!(accepts.load(Ordering::SeqCst), 2);
++    first_peer.abort();
++    second_peer.abort();
++}
 diff --git a/crates/tunnel/src/dns_upstream.rs b/crates/tunnel/src/dns_upstream.rs
 index 7d315957..2b392574 100644
 --- a/crates/tunnel/src/dns_upstream.rs
