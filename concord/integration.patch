@@ -1762,9 +1762,18 @@ index 9665f6c6..5f90e83c 100644
          let mut table: HashMap<Arc<str>, Entry> = HashMap::new();
          let mut node_order: Vec<Arc<str>> = Vec::new();
 diff --git a/crates/group/src/outbounds/smart.rs b/crates/group/src/outbounds/smart.rs
-index af3a415a..eb35099b 100644
+index af3a415a..ea479414 100644
 --- a/crates/group/src/outbounds/smart.rs
 +++ b/crates/group/src/outbounds/smart.rs
+@@ -2,7 +2,7 @@ use std::io;
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
+-use concord_common::{CoreError, FlowMeta, Network, is_refused};
++use concord_common::{CoreError, FlowMeta, Network, OutboundKind, is_refused};
+ use concord_platform::is_local_exhaustion;
+ 
+ use super::{Chains, Outbounds, Resolved, non_route};
 @@ -45,8 +45,7 @@ fn fail_kind(err: &io::Error) -> Option<FailKind> {
      })
  }
@@ -1775,7 +1784,7 @@ index af3a415a..eb35099b 100644
  fn pinned(group: &Group, members: &Members) -> bool {
      group
          .shared()
-@@ -55,7 +54,183 @@ fn pinned(group: &Group, members: &Members) -> bool {
+@@ -55,7 +54,208 @@ fn pinned(group: &Group, members: &Members) -> bool {
          .is_some_and(|pin| members.find(&pin).is_some())
  }
  
@@ -1938,6 +1947,31 @@ index af3a415a..eb35099b 100644
 +        true
 +    }
 +
++    /// Whether every path through `node` leaves by a proxy, so that asking a site through it
++    /// never shows the site to the local network.
++    pub(crate) fn always_proxied(&self, node: &Node) -> bool {
++        match node {
++            Node::Leaf(leaf) => {
++                !self.counts_direct(leaf.outbound().as_ref())
++                    && !matches!(
++                        leaf.info().kind,
++                        OutboundKind::Reject
++                            | OutboundKind::RejectDrop
++                            | OutboundKind::Compatible
++                            | OutboundKind::Pass
++                            | OutboundKind::PassRule
++                            | OutboundKind::Dns
++                            | OutboundKind::Rematch
++                    )
++            }
++            Node::Group(group) => {
++                let members = group.members();
++                !members.nodes().is_empty()
++                    && members.nodes().iter().all(|node| self.always_proxied(node))
++            }
++        }
++    }
++
 +    pub fn smart_learning(&self) -> bool {
 +        self.shared.learning.get().is_some()
 +    }
@@ -1959,7 +1993,7 @@ index af3a415a..eb35099b 100644
      /// Smart groups on `chain`, innermost first.
      fn smart_on<'a>(&'a self, chain: &'a [Arc<str>]) -> impl Iterator<Item = OnChain<'a>> {
          chain
-@@ -87,6 +262,28 @@ impl Outbounds {
+@@ -87,6 +287,28 @@ impl Outbounds {
          self.smart_on(chain).next().is_some()
      }
  
@@ -1988,7 +2022,7 @@ index af3a415a..eb35099b 100644
      pub fn network_epoch(&self) -> u64 {
          self.shared.network.current()
      }
-@@ -185,7 +382,10 @@ impl Outbounds {
+@@ -185,7 +407,10 @@ impl Outbounds {
  
      pub fn network_changed(&self) {
          let now = Stamp::now();
@@ -2000,7 +2034,7 @@ index af3a415a..eb35099b 100644
              self.groups
                  .iter()
                  .filter_map(|group| Some((group, group.smart()?.state().reset_network(now))))
-@@ -197,9 +397,15 @@ impl Outbounds {
+@@ -197,9 +422,15 @@ impl Outbounds {
      }
  
      pub fn smart_retryable(err: &io::Error) -> bool {
@@ -2017,7 +2051,7 @@ index af3a415a..eb35099b 100644
          )
      }
  
-@@ -235,6 +441,58 @@ impl Outbounds {
+@@ -235,6 +466,58 @@ impl Outbounds {
          self.smart_on(chain).next().map(|on| on.member.clone())
      }
  
@@ -2076,7 +2110,7 @@ index af3a415a..eb35099b 100644
      pub fn smart_retry(
          &self,
          chain: &[Arc<str>],
-@@ -242,17 +500,50 @@ impl Outbounds {
+@@ -242,17 +525,50 @@ impl Outbounds {
          host: Option<&str>,
          tried: &[Arc<str>],
      ) -> Option<(Resolved, Arc<str>)> {
@@ -2137,7 +2171,7 @@ index af3a415a..eb35099b 100644
      }
  
      fn has_route(
-@@ -265,7 +556,7 @@ impl Outbounds {
+@@ -265,7 +581,7 @@ impl Outbounds {
          order.iter().any(|&index| {
              members.nodes().get(index).is_some_and(|node| {
                  matches!(
@@ -2146,7 +2180,7 @@ index af3a415a..eb35099b 100644
                      Resolved::Route { .. }
                  )
              })
-@@ -277,7 +568,7 @@ impl Outbounds {
+@@ -277,7 +593,7 @@ impl Outbounds {
          &self,
          on: &OnChain<'_>,
          members: &Members,
@@ -2155,7 +2189,7 @@ index af3a415a..eb35099b 100644
          meta: &FlowMeta,
          host: Option<&str>,
          touch: Touch,
-@@ -293,7 +584,7 @@ impl Outbounds {
+@@ -293,7 +609,7 @@ impl Outbounds {
                  provider_chain: walked_providers,
                  exit_group,
                  udp,
@@ -2164,7 +2198,7 @@ index af3a415a..eb35099b 100644
              else {
                  continue;
              };
-@@ -303,9 +594,16 @@ impl Outbounds {
+@@ -303,9 +619,16 @@ impl Outbounds {
                  .find(|group| group.is_load_balance())
                  .map(|group| group.name().clone())
                  .or(exit_group);

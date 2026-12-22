@@ -939,7 +939,7 @@ impl Jobs {
         }
     }
     fn launch(&mut self, subject: &exits::Subject, kind: exits::Kind) -> bool {
-        let status = matches!(kind, exits::Kind::Status);
+        let status = kind.is_status();
         if !matches!(kind, exits::Kind::Node) && !exits::probe_host(&subject.host) {
             return false;
         }
@@ -1001,6 +1001,125 @@ struct Worker {
 }
 impl Worker {
     fn answer(&mut self, epoch: u64, (sub, kind, answer): ProbeResult) {
+        let exits::Answer::Verdict(v) = answer else {
+            return self.apply(epoch, (sub, kind, answer));
+        };
+        for (sub, kind, v) in self.compare(epoch, sub, kind, v) {
+            self.apply(epoch, (sub, kind, exits::Answer::Verdict(v)));
+        }
+    }
+    /// The verdicts that count now that this one is in. A refusal waits for another member's
+    /// answer and is dropped when the site refuses them too.
+    fn compare(
+        &mut self,
+        epoch: u64,
+        sub: exits::Subject,
+        kind: exits::Kind,
+        v: super::response::Verdict,
+    ) -> Vec<(exits::Subject, exits::Kind, super::response::Verdict)> {
+        use super::{response::Action, store::Records};
+        let Some(out) = self.out.upgrade() else {
+            return Vec::new();
+        };
+        let Some(group) = out.group(&sub.group) else {
+            return Vec::new();
+        };
+        let members = group.members();
+        let control = matches!(kind, exits::Kind::Control);
+        // Looks into nested groups, so it runs before any record is locked.
+        let mut candidates: Vec<Arc<str>> = if v.action != Action::Reachable
+            && (control || v.unproven || v.action == Action::Record)
+        {
+            members
+                .nodes()
+                .iter()
+                .filter(|n| {
+                    *n.name() != sub.node
+                        && n.health().alive_for(group.url())
+                        && out.always_proxied(n)
+                })
+                .map(|n| n.name().clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let Some(m) = self.learning.state.groups.get(&sub.group) else {
+            return Vec::new();
+        };
+        let _guard = lock(&self.learning.state.update);
+        if !self.learning.accepts(epoch) {
+            return Vec::new();
+        }
+        let mut r = lock(m);
+        let at = self.learning.time();
+        let limit = (members.nodes().len() / 3).max(2);
+        if !control {
+            r.throttle.finish(&sub.site, &sub.node, v, at);
+        }
+        if members.find(&sub.node).is_none()
+            || self.selections.get(&sub.group).is_some()
+            || r.blocked(&sub.site, false, limit, at)
+        {
+            return Vec::new();
+        }
+        let judged = r.throttle.judge(&sub, v, control, at);
+        // A control the site refused while serving others is refused like any member.
+        let own = if v.action == Action::Reachable {
+            kind
+        } else {
+            exits::Kind::Status
+        };
+        let counted: Vec<_> = judged
+            .own
+            .then(|| (sub.clone(), own, v))
+            .into_iter()
+            .chain(
+                judged
+                    .others
+                    .into_iter()
+                    .map(|(sub, v)| (sub, exits::Kind::Status, v)),
+            )
+            .collect();
+        if !judged.compare {
+            return counted;
+        }
+        candidates.retain(|name| !r.status(&sub.site, &sub.target, name, false, at));
+        // A refusal by region is best compared with an exit known to be elsewhere.
+        let region = |name: &str| r.exits.get(name).map_or("", |l| l.region.as_str());
+        let here = region(&sub.node);
+        candidates.sort_by_key(|name| {
+            let there = region(name);
+            here.is_empty() || there.is_empty() || there == here
+        });
+        if let Some(node) = r.throttle.next_control(&sub.host, &candidates) {
+            let other = exits::Subject {
+                node,
+                ..sub.clone()
+            };
+            if !self
+                .probes
+                .as_mut()
+                .is_some_and(|j| j.launch(&other, exits::Kind::Control))
+            {
+                r.throttle.skip_control(&other.host, &other.node);
+            }
+            return counted;
+        }
+        for spared in r.throttle.settle(&sub.host, at).unwrap_or_default() {
+            let scope = Records::scope(&spared.site, false);
+            if let Some(map) = r.hosts.get_mut(&scope)
+                && map.get(&spared.node).is_some_and(|f| f.code == 2)
+            {
+                map.remove(&spared.node);
+                if let Some(map) = r.answer_hosts.get_mut(&spared.site) {
+                    map.remove(&spared.node);
+                }
+                self.changes += 1;
+            }
+        }
+        counted
+    }
+    fn apply(&mut self, epoch: u64, (sub, kind, answer): ProbeResult) {
         use super::{response::Action, store::Records};
         let exits::Subject {
             group: g,
@@ -1025,17 +1144,34 @@ impl Worker {
         let at = self.learning.time();
         let limit = (members.nodes().len() / 3).max(2);
         if let exits::Answer::Verdict(v) = answer {
-            r.throttle.finish(site, node, v, at);
-            if v.action == Action::Ignore
+            if v.action == Action::Ignore && !v.unproven
                 || members.find(node).is_none()
                 || self.selections.get(g).is_some()
                 || r.blocked(site, false, limit, at)
-                || r.throttle.backoff(host, node, v, at)
             {
                 return;
             }
+            if v.unproven {
+                r.mark_failure(super::store::FailureEvent {
+                    site,
+                    target: key,
+                    node,
+                    code: 6,
+                    udp: false,
+                    now: at,
+                    max: 1,
+                    limit,
+                });
+                if r.status(key, key, node, false, at) {
+                    r.unpin_target(key, false, node);
+                }
+                self.changes += 1;
+                return;
+            }
             let scope = Records::scope(site, false);
-            if v.action == Action::Reachable {
+            if matches!(kind, exits::Kind::Control) {
+                // It carried no traffic, so its own failures stand.
+            } else if v.action == Action::Reachable {
                 if let Some(map) = r.answer_hosts.get_mut(site) {
                     map.remove(node);
                 }
@@ -1622,7 +1758,6 @@ impl Worker {
         if excluded && code >= 5 {
             code = 0;
         }
-        let mut probe_stalled = false;
         if matches!(code, 0 | 5)
             && !manual
             && !host_blocked
@@ -1632,17 +1767,11 @@ impl Worker {
         {
             code = 0;
             if !records.throttle.held(&s.raw_host, at) {
-                if records.throttle.allow(&s.host, node, at) {
-                    if self
-                        .probes
-                        .as_mut()
-                        .is_some_and(|j| j.launch(&sub, exits::Kind::Status))
-                    {
-                        records.throttle.pending(&s.host, node, at);
-                    }
-                } else if s.eligible() && records.throttle.stalled(&s.host, node, at) {
-                    code = 6;
-                    probe_stalled = true;
+                // The verdict decides once it has been compared, see `compare`.
+                if records.throttle.allow(&s.host, node, at)
+                    && let Some(jobs) = self.probes.as_mut()
+                {
+                    jobs.launch(&sub, exits::Kind::Status);
                 }
             }
         }
@@ -1660,7 +1789,7 @@ impl Worker {
         let [tcp, udp] = &mut h.weights;
         let weight = if s.udp { udp } else { tcp };
         *weight = ranking::ema(*weight, score);
-        if blocked || code == 4 || (probe_stalled && records.status(&key, &key, node, s.udp, at)) {
+        if blocked || code == 4 {
             records.unpin_member(&PinKey::new(&key, &s), node);
         }
         records.store_history(key, node.clone(), h, at);
@@ -1669,7 +1798,7 @@ impl Worker {
         self.changes += 1;
         if collect && let Some(f) = features {
             let mut w = score / factor;
-            if blocked || (!probe_stalled && matches!(code, 4..=6)) {
+            if blocked || matches!(code, 4..=6) {
                 if w >= super::weight::ALLOWED {
                     w *= 0.1;
                 } else if w == 0. {
@@ -2179,6 +2308,31 @@ proxy-groups:
             200,
             &[],
             "ip=192.0.2.1\nloc=JP",
+        );
+        let answered = super::super::response::classify(
+            &concord_download::FetchHead {
+                status: 204,
+                headers: vec![],
+            },
+            b"",
+            now(),
+        );
+        // The site serves the other member, so refusing this one says something about it.
+        let other = exits::Subject {
+            group: "s".into(),
+            node: "b".into(),
+            site: site.into(),
+            target: site.into(),
+            host: host.into(),
+            prefer: false,
+        };
+        r.worker.answer(
+            0,
+            (
+                other,
+                exits::Kind::Control,
+                exits::Answer::Verdict(answered),
+            ),
         );
         let (tx, mut rx) = mpsc::channel(6);
         let mut jobs = Jobs::new(group.shared(), &r.worker.learning, CancellationToken::new());

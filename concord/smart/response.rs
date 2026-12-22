@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! vernesong/mihomo component/smart/response.go and exit.go.
+use super::exits::Subject;
 use concord_download::{FetchError, FetchErrorKind, FetchHead};
 use std::{collections::HashMap, sync::Arc, time::UNIX_EPOCH};
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -23,12 +24,19 @@ impl Verdict {
             "region unavailable" | "forbidden" | "origin error"
         )
     }
+    /// No answer came back at all, which is the member's fault if the site answers anyone else.
+    fn silent(&self) -> bool {
+        self.unproven || self.reason == "probe timed out"
+    }
+    fn untrusted(&self) -> bool {
+        matches!(
+            self.reason,
+            "unknown certificate authority" | "certificate hostname mismatch"
+        )
+    }
+    #[cfg(test)]
     fn refusal(&self) -> bool {
-        self.regional()
-            || matches!(
-                self.reason,
-                "unknown certificate authority" | "certificate hostname mismatch"
-            )
+        self.regional() || self.untrusted()
     }
 }
 fn ignore(reason: &'static str) -> Verdict {
@@ -163,21 +171,52 @@ const LIMIT: usize = 4096;
 struct Node {
     at: u64,
     failed: u64,
+    #[cfg(test)]
     pending: Option<u64>,
+    #[cfg(test)]
     unproven: bool,
 }
 #[derive(Default)]
 struct Hold {
+    #[cfg(test)]
     seen: HashMap<Arc<str>, u64>,
     updated: u64,
     until: u64,
+    #[cfg(test)]
     probation: bool,
+}
+/// Members asked after the first refusal before a site counts as refusing everyone.
+const CONTROLS: usize = 3;
+/// A trial outlives its probes only when their answers were lost.
+const TRIAL: u64 = 60;
+/// How long an answer through one member vouches for the site against another's refusal.
+const VOUCHED: u64 = 120;
+/// Members one host refused or left without an answer, until another member shows whether the
+/// host serves others.
+#[derive(Default)]
+struct Trial {
+    since: u64,
+    refused: Vec<(Subject, Verdict)>,
+    asked: Vec<Arc<str>>,
+    waiting: usize,
+}
+/// What one verdict settles.
+#[derive(Default)]
+pub struct Judged {
+    /// The verdict itself counts.
+    pub own: bool,
+    /// Earlier ones it proves to be the member's fault.
+    pub others: Vec<(Subject, Verdict)>,
+    /// Only another member can tell the member's fault from the host's own rule.
+    pub compare: bool,
 }
 #[derive(Default)]
 pub struct Throttle {
     nodes: HashMap<(String, Arc<str>), Node>,
     windows: HashMap<String, (u64, u8)>,
     hosts: HashMap<String, Hold>,
+    trials: HashMap<String, Trial>,
+    vouched: HashMap<String, (Arc<str>, u64)>,
 }
 impl Throttle {
     pub fn allow(&mut self, site: &str, node: &Arc<str>, now: u64) -> bool {
@@ -214,6 +253,7 @@ impl Throttle {
         self.nodes.entry(key).or_default().at = now;
         true
     }
+    #[cfg(test)]
     pub fn pending(&mut self, site: &str, node: &Arc<str>, now: u64) {
         if let Some(n) = self.nodes.get_mut(&(site.into(), node.clone())) {
             n.pending = Some(now);
@@ -222,13 +262,17 @@ impl Throttle {
     }
     pub fn finish(&mut self, site: &str, node: &Arc<str>, verdict: Verdict, now: u64) {
         if let Some(n) = self.nodes.get_mut(&(site.into(), node.clone())) {
-            n.pending = None;
-            n.unproven = verdict.unproven;
+            #[cfg(test)]
+            {
+                n.pending = None;
+                n.unproven = verdict.unproven;
+            }
             if verdict.unproven || verdict.action == Action::Record {
                 n.failed = now
             }
         }
     }
+    #[cfg(test)]
     pub fn stalled(&mut self, site: &str, node: &Arc<str>, now: u64) -> bool {
         self.nodes
             .get_mut(&(site.into(), node.clone()))
@@ -240,6 +284,149 @@ impl Throttle {
     pub fn held(&self, host: &str, now: u64) -> bool {
         self.hosts.get(host).is_some_and(|v| v.until > now)
     }
+    /// Hosts refuse `/robots.txt` to everyone as often as they refuse one exit, so a verdict
+    /// counts against a member only once the host has treated another one better: any answer
+    /// proves a silent probe wrong, but only a plain one proves a refusal wrong.
+    pub fn judge(&mut self, sub: &Subject, v: Verdict, control: bool, now: u64) -> Judged {
+        let host = sub.host.as_str();
+        if self
+            .trials
+            .get(host)
+            .is_some_and(|t| now.saturating_sub(t.since) > TRIAL)
+        {
+            self.trials.remove(host);
+        }
+        let reachable = v.action == Action::Reachable;
+        let mut others = Vec::new();
+        if let Some(trial) = self.trials.get_mut(host) {
+            if control {
+                trial.waiting = trial.waiting.saturating_sub(1);
+            }
+            if !v.silent() && !v.untrusted() {
+                let mut open = Vec::new();
+                for (other, verdict) in std::mem::take(&mut trial.refused) {
+                    if other.node == sub.node {
+                        continue;
+                    }
+                    if reachable || verdict.silent() {
+                        others.push((other, verdict));
+                    } else {
+                        open.push((other, verdict));
+                    }
+                }
+                trial.refused = open;
+            }
+        }
+        if reachable {
+            self.hosts.remove(host);
+            self.trials.remove(host);
+            if self.vouched.len() >= LIMIT {
+                self.vouched
+                    .retain(|_, (_, at)| now.saturating_sub(*at) <= VOUCHED);
+            }
+            if self.vouched.len() < LIMIT || self.vouched.contains_key(host) {
+                self.vouched.insert(host.into(), (sub.node.clone(), now));
+            }
+            return Judged {
+                own: true,
+                others,
+                compare: false,
+            };
+        }
+        // A control that got no answer carried no traffic, so it only passes the question on.
+        if v.action == Action::Record || v.unproven && !control {
+            if self.held(host, now) {
+                return Judged {
+                    others,
+                    ..Default::default()
+                };
+            }
+            if self
+                .vouched
+                .get(host)
+                .is_some_and(|(node, at)| *node != sub.node && now.saturating_sub(*at) <= VOUCHED)
+            {
+                return Judged {
+                    own: true,
+                    others,
+                    compare: false,
+                };
+            }
+            if self.trials.len() >= LIMIT && !self.trials.contains_key(host) {
+                self.trials
+                    .retain(|_, t| now.saturating_sub(t.since) <= TRIAL);
+                if self.trials.len() >= LIMIT {
+                    return Judged {
+                        others,
+                        ..Default::default()
+                    };
+                }
+            }
+            let trial = self.trials.entry(host.into()).or_insert_with(|| Trial {
+                since: now,
+                ..Default::default()
+            });
+            trial.refused.retain(|(other, _)| other.node != sub.node);
+            trial.refused.push((sub.clone(), v));
+            if !trial.asked.contains(&sub.node) {
+                trial.asked.push(sub.node.clone());
+            }
+        } else if self
+            .trials
+            .get(host)
+            .is_some_and(|t| t.refused.is_empty() && t.waiting == 0)
+        {
+            self.trials.remove(host);
+        }
+        Judged {
+            own: false,
+            others,
+            compare: self.trials.get(host).is_some_and(|t| !t.refused.is_empty()),
+        }
+    }
+    /// The next member to ask, spread over `candidates` because neighbors often share an exit.
+    pub fn next_control(&mut self, host: &str, candidates: &[Arc<str>]) -> Option<Arc<str>> {
+        let trial = self.trials.get_mut(host)?;
+        if trial.asked.len() > CONTROLS {
+            return None;
+        }
+        let left: Vec<_> = candidates
+            .iter()
+            .filter(|name| !trial.asked.contains(name))
+            .collect();
+        let step = 2 * trial.asked.len().saturating_sub(1) + 1;
+        let node = Arc::clone(left.get(step * left.len() / (2 * CONTROLS))?);
+        trial.asked.push(node.clone());
+        trial.waiting += 1;
+        Some(node)
+    }
+    /// The probe of `node` could not start.
+    pub fn skip_control(&mut self, host: &str, node: &str) {
+        if let Some(trial) = self.trials.get_mut(host) {
+            trial.asked.retain(|name| &**name != node);
+            trial.waiting = trial.waiting.saturating_sub(1);
+        }
+    }
+    /// Ends a trial nobody is left to ask in: stop asking about the host for a while and return
+    /// the members it refused, none of them at fault. `None` while a control is still out.
+    pub fn settle(&mut self, host: &str, now: u64) -> Option<Vec<Subject>> {
+        if self.trials.get(host)?.waiting > 0 {
+            return None;
+        }
+        let refused = self.trials.remove(host)?.refused;
+        if self.hosts.len() >= LIMIT {
+            self.hosts
+                .retain(|_, h| now.saturating_sub(h.updated) <= 3600);
+        }
+        if self.hosts.len() < LIMIT || self.hosts.contains_key(host) {
+            let hold = self.hosts.entry(host.into()).or_default();
+            hold.updated = now;
+            hold.until = now + if refused.len() >= CONTROLS { 1800 } else { 600 };
+        }
+        Some(refused.into_iter().map(|(sub, _)| sub).collect())
+    }
+    /// The reference's rule, kept to check the shared bookkeeping against it.
+    #[cfg(test)]
     pub fn backoff(&mut self, host: &str, node: &Arc<str>, v: Verdict, now: u64) -> bool {
         if v.action == Action::Reachable {
             self.hosts.remove(host);
@@ -347,3 +534,137 @@ const PHRASES: &[&str] = &[
     "お住まいの国",
     "地域ではご利用",
 ];
+
+#[cfg(test)]
+mod trial_tests {
+    use super::*;
+
+    const HOST: &str = "api.example.org";
+    const T: u64 = 1_000_000;
+
+    fn sub(node: &str) -> Subject {
+        Subject {
+            group: "s".into(),
+            node: node.into(),
+            target: String::new(),
+            site: "*.example.org".into(),
+            host: HOST.into(),
+            prefer: false,
+        }
+    }
+    fn status(status: u16) -> Verdict {
+        classify(
+            &FetchHead {
+                status,
+                headers: Vec::new(),
+            },
+            b"",
+            T,
+        )
+    }
+    fn failed(kind: FetchErrorKind) -> Verdict {
+        error(&FetchError::new(kind, "x".to_owned()))
+    }
+    fn names(list: &[(Subject, Verdict)]) -> Vec<&str> {
+        list.iter().map(|(sub, _)| &*sub.node).collect()
+    }
+    fn members(n: usize) -> Vec<Arc<str>> {
+        (0..n).map(|i| Arc::from(format!("n{i:02}"))).collect()
+    }
+
+    /// Asks members until the trial ends, and returns who is at fault and who was asked.
+    fn run(first: Verdict, others: impl Fn(&str) -> Verdict) -> (Vec<String>, Vec<Arc<str>>) {
+        let mut t = Throttle::default();
+        let mut fault = Vec::new();
+        let mut asked = Vec::new();
+        let mut judged = t.judge(&sub("n00"), first, false, T);
+        assert!(!judged.own);
+        while judged.compare {
+            let Some(node) = t.next_control(HOST, &members(12)) else {
+                assert!(t.settle(HOST, T).is_some());
+                assert!(t.held(HOST, T));
+                break;
+            };
+            asked.push(node.clone());
+            let v = others(&node);
+            judged = t.judge(&sub(&node), v, true, T);
+            fault.extend(names(&judged.others).into_iter().map(str::to_owned));
+            if judged.own && v.action == Action::Record {
+                fault.push(node.to_string());
+            }
+        }
+        (fault, asked)
+    }
+
+    #[test]
+    fn a_site_that_treats_everyone_alike_blames_nobody() {
+        for v in [
+            status(403),
+            status(500),
+            status(429),
+            failed(FetchErrorKind::Timeout),
+            failed(FetchErrorKind::Connection),
+        ] {
+            let (fault, asked) = run(v, |_| v);
+            assert!(fault.is_empty(), "{} {fault:?}", v.reason);
+            assert_eq!(asked.len(), CONTROLS);
+        }
+    }
+
+    #[test]
+    fn a_site_that_answers_another_member_blames_the_refused_ones() {
+        for v in [
+            status(403),
+            status(500),
+            failed(FetchErrorKind::Timeout),
+            failed(FetchErrorKind::Connection),
+        ] {
+            let (fault, asked) = run(v, |_| status(200));
+            assert_eq!(fault, ["n00"], "{}", v.reason);
+            assert_eq!(asked.len(), 1);
+        }
+        // The first control shares the refusal, the second shows it is not the site's rule.
+        let first = run(status(403), |_| status(403)).1[0].clone();
+        let (fault, _) = run(status(403), |n| {
+            status(if n == &*first { 403 } else { 200 })
+        });
+        assert_eq!(fault, ["n00", &*first]);
+    }
+
+    #[test]
+    fn any_answer_shows_a_silent_probe_was_the_members_fault() {
+        let silent = failed(FetchErrorKind::Connection);
+        assert_eq!(run(silent, |_| status(302)).0, ["n00"]);
+        assert_eq!(run(silent, |_| status(403)).0, ["n00"]);
+        // A redirect does not prove that a refusal is unfair.
+        assert!(run(status(403), |_| status(302)).0.is_empty());
+    }
+
+    #[test]
+    fn a_recent_answer_vouches_for_the_site_and_an_old_one_does_not() {
+        let mut t = Throttle::default();
+        assert!(t.judge(&sub("n01"), status(200), false, T).own);
+        assert!(!t.judge(&sub("n01"), status(403), false, T + 1).own);
+        assert!(t.judge(&sub("n00"), status(403), false, T + VOUCHED).own);
+        assert!(
+            !t.judge(&sub("n00"), status(403), false, T + VOUCHED + 1)
+                .own
+        );
+    }
+
+    #[test]
+    fn nobody_is_blamed_without_someone_to_compare_with() {
+        let mut t = Throttle::default();
+        assert!(t.judge(&sub("n00"), status(403), false, T).compare);
+        assert!(t.next_control(HOST, &[]).is_none());
+        assert_eq!(t.settle(HOST, T).unwrap().len(), 1);
+        assert!(t.held(HOST, T + 599) && !t.held(HOST, T + 600));
+        // A probe that could not start leaves the member to be asked later.
+        let mut t = Throttle::default();
+        t.judge(&sub("n00"), status(403), false, T);
+        let node = t.next_control(HOST, &members(2)).unwrap();
+        assert!(t.settle(HOST, T).is_none(), "still waiting for {node}");
+        t.skip_control(HOST, &node);
+        assert_eq!(t.next_control(HOST, &members(2)), Some(node));
+    }
+}
