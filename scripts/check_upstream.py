@@ -8,7 +8,7 @@ CLIENT = "concord-net/FlClash"
 # Reviewed source for the category tables of new releases and parity tests.
 SMART_BASELINE = "8bd579896f77c7f4515eb0c2524ad0029c08a82c"
 # Bump for a local Rust port release, even when the upstream tags have not moved.
-PORT_REVISION = 10
+PORT_REVISION = 11
 
 
 def api(path):
