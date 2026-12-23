@@ -9,7 +9,7 @@ FlClash-Smart 将 mihomo Smart 的选路算法移植到 FlClash 的 Concord 内�
 
 [下载最新版本](https://github.com/iCyrene093/FlClash-Smart/releases/latest) · [发布记录](https://github.com/iCyrene093/FlClash-Smart/releases) · [构建状态](https://github.com/iCyrene093/FlClash-Smart/actions/workflows/sync-and-build.yml)
 
-各平台均内置内核、评分模型和 ASN 数据库，应用内更新来自本仓库。以 `0.9.7.2` 为例，`0.9.7` 是 FlClash 稳定版号，末位 `2` 是本仓库的修订号。
+各平台均内置内核、评分模型和 ASN 数据库，应用内更新来自本仓库。以 `0.9.7.3` 为例，`0.9.7` 是 FlClash 稳定版号，末位 `3` 是本仓库的修订号。
 
 | 平台 | 架构 | 安装包 |
 | --- | --- | --- |
@@ -50,7 +50,7 @@ TCP 和 UDP 分别选择节点和保存评分，但共享部分连接统计。�
 
 ## FlClash v0.9.7 适配说明
 
-从上游 v0.9.7 到本仓库 v0.9.7.2，主要变化如下。
+以下是从上游 v0.9.7 到本仓库 v0.9.7.3 的主要改动。仅查看本次更新，请参阅 [v0.9.7.3 发布说明](https://github.com/iCyrene093/FlClash-Smart/releases/tag/v0.9.7.3)。
 
 ### 连接与切换节点
 
@@ -60,14 +60,19 @@ TCP 和 UDP 分别选择节点和保存评分，但共享部分连接统计。�
 - **取消请求或唤醒设备**　以前闲置连接断开也可能让节点被扣分。现在会检查哪一方断开、之前是否收到回复，减少误判。
 - **网页一直加载**　部分协议会让新请求反复使用已失效的连接。现在请求持续无回应时，后续请求会改走其他连接。域名查询超时后也会重建失效的连接。
 - **游戏和语音**　以前连接不同服务器时可能频繁更换出口 IP。现在尽量沿用有回复的节点，失效后再换。
+- **WARP 等 MASQUE 节点**　以前，UDP 连接空闲几秒后再发包，回复还没到，内核就可能断开连接。现在会保留仍在工作的连接。线路失效时，新连接会先避开它，已有连接可能要等约 30 秒才会因空闲超时结束。
+- **Smart 节点评分**　以前，一条异常记录可能让所有 Smart 组停止更新评分。现在会跳过这条记录，其他记录继续参与评分，无需重启内核。
 
 首次读取旧版记录时，Smart 会清理可能误记的故障，部分节点需要重新积累使用记录。
 
-### 代理设置
+### 订阅更新与代理设置
 
 - **启动代理**　以前端口未就绪时，订阅更新可能立即失败。现在应用最多等待 5 秒。系统代理优先用混合端口，不可用时改用 HTTP 端口。
-- **桌面端**　虚拟网卡（TUN）启动失败时，首页会提示未生效。若系统代理也没开，可点提示开启。Windows 复制的代理命令可直接在 PowerShell 中执行。
-- **Android**　以前关闭 IPv6 后，VPN 仍可能接管这类连接，导致应用刚连上就断开。现在会按设置跳过这些连接。更改代理端口后，请按提示重启 VPN。
+- **更新订阅**　重新加载同一份配置失败时，应用会提示错误，并沿用上次可用的配置，保留现有连接。切换到另一份配置、撤销入站信任或减少 Tailscale 开放端口时，若新配置无法使用，会停止转发，避免继续沿用旧权限。
+- **桌面端恢复代理**　Windows、macOS 和 Linux 上，内核意外退出后，应用会在约 1 秒后尝试重启并恢复代理。启动失败时会逐步延长重试间隔，最多连续尝试 10 次。若内核已启动但配置无法应用，需先修正配置。
+- **桌面端设置**　虚拟网卡（TUN）启动失败时，首页会提示未生效。若系统代理也没开，可点提示开启。Windows 复制的代理命令可直接在 PowerShell 中执行。
+- **Android 系统代理**　开启 VPN 的“系统代理”后，如果切换配置或更新订阅使 VPN 仍指向已关闭的旧端口，FlClash 会自动重启一次 VPN，期间连接会短暂中断。若应用在后台，回到前台后才会重启。5 秒后仍未生效时，再按提示手动重启。
+- **Android IPv6**　以前关闭 IPv6 后，VPN 仍可能接管这类连接，导致应用刚连上就断开。现在会按设置跳过这些连接。
 
 <details>
 <summary>混合端口填 0 是什么意思？</summary>
@@ -135,11 +140,11 @@ proxy-groups:
 <details>
 <summary>维护者说明（上游同步、发布和补建）</summary>
 
-- **自动构建**　每天北京时间 08:00 检查 FlClash 稳定版和 [GoKernelSmart 的 main-smart 分支](https://github.com/iCyrene093/GoKernelSmart/tree/main-smart)。上游版本或分支提交变化会触发构建。单独发布本地移植更新时递增 [`PORT_REVISION`](scripts/check_upstream.py)。
-- **源码同步**　构建采用客户端指定的 Concord，应用[集成补丁](concord/integration.patch)和 [Smart 的 Rust 实现](concord/smart)。分类表取自本次构建锁定的 GoKernelSmart 提交。算法参考 [Smart 实现](https://github.com/iCyrene093/GoKernelSmart/tree/8bd579896f77c7f4515eb0c2524ad0029c08a82c/component/smart)和[选路代码](https://github.com/iCyrene093/GoKernelSmart/blob/8bd579896f77c7f4515eb0c2524ad0029c08a82c/adapter/outboundgroup/smart.go)，新算法仍需手动移植。
+- **自动构建**　每天北京时间 08:00 检查 FlClash 稳定版。发现新的兼容版本或本仓库递增 [`PORT_REVISION`](scripts/check_upstream.py) 时自动构建。
+- **源码同步**　构建采用客户端指定的 Concord，应用[集成补丁](concord/integration.patch)和 [Smart 的 Rust 实现](concord/smart)。新版本的分类表取自已审核的 GoKernelSmart 提交，重建同一版本时沿用原提交。算法参考 [Smart 实现](https://github.com/iCyrene093/GoKernelSmart/tree/8bd579896f77c7f4515eb0c2524ad0029c08a82c/component/smart)和[选路代码](https://github.com/iCyrene093/GoKernelSmart/blob/8bd579896f77c7f4515eb0c2524ad0029c08a82c/adapter/outboundgroup/smart.go)，新算法仍需手动移植。
 - **发布**　校验 15 个安装包的名称、大小和 SHA-256，生成 `manifest.json` 和校验清单。单独构建部分平台时，新版本未集齐安装包会保留为草稿。构建任务失败时会跳过发布。
 - **补建**　手动运行发布工作流时选择 `all`，在 `resume_run` 填入历史运行 ID，多个用逗号分隔。仅复用同分支、同版本、源码检查通过且未过期的产物。修改内核或源码生成脚本后需完整重建。
-- **变更提醒**　独立工作流每天从[适配基准](https://github.com/iCyrene093/GoKernelSmart/commit/8bd579896f77c7f4515eb0c2524ad0029c08a82c)或上次提醒的提交开始检查 Smart 源码变化。每个目标提交最多创建一个 Issue，默认通知仓库所有者，可用 Actions 变量 `SMART_NOTIFY_USER` 指定接收人。单独更新模型文件不会触发提醒。
+- **变更提醒**　每天检查 [GoKernelSmart 的 main-smart 分支](https://github.com/iCyrene093/GoKernelSmart/tree/main-smart)。发现新的分支提交时只发 Issue 提醒，注明是否检测到 Smart 相关改动，不触发构建。每个目标提交最多提醒一次，默认通知仓库所有者，可用 Actions 变量 `SMART_NOTIFY_USER` 指定接收人。
 
 </details>
 
