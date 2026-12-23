@@ -1092,6 +1092,74 @@ index b4510e47..d853526f 100644
              state: Arc::new(AsyncMutex::new(None)),
              accepted: Arc::new(AsyncMutex::new(None)),
              tun: AsyncMutex::new(TunSlot::new(owner.clone())),
+diff --git a/crates/engine/src/engine/candidate.rs b/crates/engine/src/engine/candidate.rs
+index 7777e13b..afbf82f3 100644
+--- a/crates/engine/src/engine/candidate.rs
++++ b/crates/engine/src/engine/candidate.rs
+@@ -8,6 +8,7 @@ use concord_platform::HomeDir;
+ use super::{Engine, peer_ports};
+ use crate::accepted::GeneralPatch;
+ use crate::apply::{self, Applied};
++use crate::compose::InForce;
+ use crate::error::Failure;
+ 
+ /// What an apply installs: the profile its request asked for, or the built-in default in place
+@@ -46,7 +47,8 @@ pub(super) enum Input {
+ 
+ impl Engine {
+     /// Reads and builds the request's profile in `home`, with `patch` set over it. A core that owns its profile keeps the config it runs over a rejected one, as
+-    /// mihomo does; a host, or a core running nothing, gets the built-in default.
++    /// mihomo does, and so does a host whose running profile was only read again. A host that
++    /// asked for another profile, or a core running nothing, gets the built-in default.
+     #[expect(
+         clippy::too_many_arguments,
+         reason = "one apply's inputs, read once under the config guard"
+@@ -60,9 +62,11 @@ impl Engine {
+         selections: &Arc<SelectionStore>,
+         options: &CoreOptions,
+         previous: Option<&Applied>,
++        recipe: Option<&InForce>,
+     ) -> Result<Candidate, Failure> {
+         let standalone = matches!(ports, peer_ports::Source::Profile);
+-        let keep_running = standalone && previous.is_some();
++        let keep_running =
++            previous.is_some_and(|previous| standalone || remakes(previous, recipe, ports));
+         let source = match input {
+             Input::Profile(source) => *source,
+             Input::Default(reason) => {
+@@ -173,6 +177,32 @@ impl Engine {
+     }
+ }
+ 
++/// Whether `recipe` makes the profile `previous` runs again: a subscription that updated or a
++/// setting that changed, not a switch to another profile, which must not keep serving this one.
++/// Nor does a request that closes ports the running config has open, which would stay open.
++fn remakes(previous: &Applied, recipe: Option<&InForce>, ports: &peer_ports::Source<'_>) -> bool {
++    let open = &previous.peer_ports;
++    let closes_ports = match ports {
++        peer_ports::Source::Host(asked) => {
++            !open.tcp.is_subset(&asked.tcp) || !open.udp.is_subset(&asked.udp)
++        }
++        peer_ports::Source::Profile => false,
++    };
++    !previous.fell_back
++        && !closes_ports
++        && previous
++            .recipe
++            .as_deref()
++            .zip(recipe)
++            .is_some_and(|(running, asked)| {
++                let (from, to) = (&running.recipe.source, &asked.recipe.source);
++                from.path == to.path
++                    && (to.inbounds || !from.inbounds)
++                    && (to.system || !from.system)
++                    && running.recipe.host_effects == asked.recipe.host_effects
++            })
++}
++
+ /// Sets what `patch` saves over `profile`, before anything is built from it.
+ fn set_over(patch: &GeneralPatch, profile: &mut Profile) {
+     super::update::assign(&mut profile.general, &mut profile.tun, patch);
 diff --git a/crates/engine/src/engine/lifecycle.rs b/crates/engine/src/engine/lifecycle.rs
 index 5b31ef5c..355fccf1 100644
 --- a/crates/engine/src/engine/lifecycle.rs
@@ -1252,6 +1320,18 @@ index 866e8060..ac633d8d 100644
          self.faults.set_listeners(Vec::new());
          if self.shared.host.tun == TunOwner::Core {
              self.tun.lock().await.close().await;
+diff --git a/crates/engine/src/engine/setup.rs b/crates/engine/src/engine/setup.rs
+index 3222d53e..d7e93598 100644
+--- a/crates/engine/src/engine/setup.rs
++++ b/crates/engine/src/engine/setup.rs
+@@ -207,6 +207,7 @@ impl Engine {
+                 &selections,
+                 &plan.options,
+                 previous,
++                plan.recipe.as_deref(),
+             )
+             .await?;
+         (built.applied.recipe, built.applied.patch) = (plan.recipe.clone(), plan.patch);
 diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
 index ba3f3883..3f8fc98c 100644
 --- a/crates/engine/src/lib.rs
