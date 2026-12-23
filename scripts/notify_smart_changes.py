@@ -1,4 +1,4 @@
-"""Notify the maintainer when GoKernelSmart sources need port review."""
+"""Notify the maintainer of each new GoKernelSmart head and highlight Smart changes."""
 import argparse
 import json
 import os
@@ -39,7 +39,7 @@ def changes(base, head):
         git("init", "--quiet")
         for commit in dict.fromkeys((base, head)):
             git("fetch", "--quiet", "--depth=1", UPSTREAM + ".git", commit)
-        paths = git("diff", "--name-only", base, head).splitlines()
+        paths = git("diff", "--no-renames", "--name-only", base, head).splitlines()
         result = []
         for path in paths:
             if watched(path):
@@ -50,25 +50,30 @@ def changes(base, head):
                          if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))]
                 if any(CONFIG_KEY.search(line) for line in lines):
                     result.append(path)
-        return result
+        # Every new head deserves a notification, even a merge with no tree
+        # changes. Only the Smart subset needs a detailed file list.
+        summary = [f"本次共变更 {len(paths)} 个文件。"]
+        if result:
+            summary.append(f"其中 {len(result)} 个文件可能涉及 Smart，需人工检查 Rust 适配。")
+            summary.append("")
+            summary.extend(f"- `{path[:300]}`" for path in result[:100])
+            if len(result) > 100:
+                summary.append("仅列出前 100 个文件，其余请查看完整差异。")
+        else:
+            summary.append("按现有检测规则，未发现涉及 Smart 的源码变化。")
+        return summary
 
 
-def review_body(owner, base, head, files):
-    listing = "\n".join(f"- `{path}`" for path in files)
+def review_body(owner, base, head, summary):
+    listing = "\n".join(summary)
     return f"""<!-- concord-smart-review-iCyrene093: {head} -->
-@{owner}，GoKernelSmart 的 Smart 相关源码发生变化，需要人工评估并适配 Concord 的 Rust 实现。
-
-本次比较从 `{base}` 到 `{head}`，对应上游 `main-smart` 分支。
+@{owner}，GoKernelSmart 的 `main-smart` 分支已更新。
 
 [查看完整差异]({UPSTREAM}/compare/{base}...{head}) · [查看目标提交]({UPSTREAM}/commit/{head})
 
-涉及以下文件。
-
 {listing}
 
-请重点检查 LightGBM 特征和模型格式、节点评分、连接统计、采集字段及配置语义，并视需要更新本仓库的 `concord/smart/` 和 `concord/integration.patch`。
-
-自动构建只提取上游分类表，Go 算法不会自动移植成 Rust。本提醒依据源码变化，可能包含注释、重构或分类表调整，需人工判断实际适配范围。关闭此 Issue 不会自动修改内核，也不会针对同一目标提交重复提醒。
+上游提交仅触发通知。构建使用固定版本的分类表，Go 代码不会自动移植到 Rust。如需发布适配结果，请在完成审查和验证后递增 `PORT_REVISION`。
 """
 
 
@@ -93,15 +98,18 @@ def main(dry_run=False):
         match = MARKER.search(issue.get("body") or "")
         if match:
             previous.append(match[1])
-    if head == BASELINE or head in previous:
-        print(f"No new Smart revision to notify: {head}")
+    if head in previous or (not previous and head == BASELINE):
+        print(f"Already reviewed or notified: {head}")
         return
     base = previous[0] if previous else BASELINE
-    files = changes(base, head)
-    if not files:
-        print(f"No Smart source changes between {base} and {head}")
+    try:
+        summary = changes(base, head)
+    except subprocess.CalledProcessError:
+        # A rewritten branch can make the previous commit unreachable.
+        summary = ["无法比较上游源码，请手动检查本次更新是否需要适配。"]
+    if not summary:
         return
-    body = review_body(owner, base, head, files)
+    body = review_body(owner, base, head, summary)
     if dry_run:
         print(body)
         return
@@ -110,7 +118,7 @@ def main(dry_run=False):
         path = Path(directory, "issue.md")
         path.write_text(body, encoding="utf-8")
         print(gh("issue", "create", "--repo", repo, "--title",
-                 f"Concord Smart 需人工适配上游更新（{head[:12]}）", "--body-file", str(path)).strip())
+                 f"GoKernelSmart 上游更新（{head[:12]}）", "--body-file", str(path)).strip())
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ import re
 import subprocess
 
 CLIENT = "concord-net/FlClash"
-# Reviewed Go reference, distinct from the moving branch used for category tables.
+# Reviewed source for the category tables of new releases and parity tests.
 SMART_BASELINE = "8bd579896f77c7f4515eb0c2524ad0029c08a82c"
 # Bump for a local Rust port release, even when the upstream tags have not moved.
 PORT_REVISION = 10
@@ -32,15 +32,14 @@ def client_release():
 
 
 def smart_commit():
-    # Freeze the fork head once for every platform in this build.
+    # Only the notification job follows the moving branch.
     ref = api("iCyrene093/GoKernelSmart/git/ref/heads/main-smart")["object"]
     if ref["type"] != "commit" or not re.fullmatch("[0-9a-f]{40}", ref["sha"]):
         raise ValueError("Invalid Smart branch commit")
     return ref["sha"]
 
 
-def plan(releases, upstream, commit, force):
-    marker = f"<!-- smart: {upstream} {commit} concord-{PORT_REVISION} -->"
+def plan(releases, upstream, commit=None, force=False):
     # Only versions of this client release participate in the revision count.
     pattern = re.compile(re.escape(upstream) + r"(?:\.([1-9]\d*))?")
     versions = {
@@ -49,7 +48,18 @@ def plan(releases, upstream, commit, force):
     }
     revision = max(versions, default=-1)
     previous = versions.get(revision)
-    same = bool(previous and marker in (previous["body"] or ""))
+    body = (previous["body"] or "") if previous else ""
+    # The workflow never supplies an explicit table override. Rebuilds of an
+    # existing tag reuse its source for drafts and partial builds too.
+    # New tags use the reviewed local pin.
+    if commit is None:
+        saved = re.search(
+            rf"<!-- smart: {re.escape(upstream)} ([0-9a-f]{{40}}) concord-{PORT_REVISION} -->",
+            body,
+        )
+        commit = saved[1] if saved else SMART_BASELINE
+    marker = f"<!-- smart: {upstream} {commit} concord-{PORT_REVISION} -->"
+    same = marker in body
     if not same:
         revision += 1
     return {
@@ -100,16 +110,15 @@ if __name__ == "__main__":
     from packages import matrix
 
     upstream = client_release()
-    commit = smart_commit()
     releases = api(f"{os.environ['GITHUB_REPOSITORY']}/releases?per_page=100")
-    outputs = plan(releases, upstream, commit, os.getenv("FORCE_BUILD") == "true")
+    outputs = plan(releases, upstream, force=os.getenv("FORCE_BUILD") == "true")
     target = os.getenv("TARGET", "all")
     resume = os.getenv("RESUME_RUN", "")
     if resume and target != "all":
         raise ValueError("Resume only applies to all-platform releases")
     downloads = {}
     for run_id in resume.split(","):
-        reusable_artifacts(run_id.strip(), upstream, commit, outputs["target_tag"], downloads)
+        reusable_artifacts(run_id.strip(), upstream, outputs["smart_commit"], outputs["target_tag"], downloads)
     jobs = matrix(target, downloads)
     outputs["build_jobs"] = bool(jobs["include"])
     outputs["matrix"] = json.dumps(jobs)
