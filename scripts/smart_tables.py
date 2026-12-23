@@ -1,4 +1,4 @@
-"""Generate Rust feature categories from the pinned iCyrene093/mihomo commit.
+"""Generate Rust feature categories from the pinned iCyrene093/GoKernelSmart commit.
 
 Only literal category data is accepted. Never compile or evaluate fetched Go text.
 """
@@ -20,7 +20,7 @@ def generate(smart):
             raise ValueError(f"Empty upstream table: {name}")
         return f"#[rustfmt::skip]\npub const {name}: &[{kind}] = &[" + ",".join(values) + "];\n"
 
-    data = "// Generated from iCyrene093/mihomo component/smart (GPL-3.0).\n"
+    data = "// Generated from iCyrene093/GoKernelSmart component/smart (GPL-3.0).\n"
     for name, var, pattern in [
         ("ASN", "asnCategories", r'\{("[^"\n]+"),\s*(\d+)\}'),
         ("GEO", "geoCategories", r'("[A-Z]+"):\s*(\d+)'),

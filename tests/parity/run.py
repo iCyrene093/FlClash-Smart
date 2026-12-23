@@ -52,10 +52,10 @@ def main():
         model = (opts.model.resolve() if opts.model else fetch(cache / "Model.bin",
                  "https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin"))
         digest = hashlib.sha256(model.read_bytes()).hexdigest()
-        print("mihomo", MI, "Concord", CORE, "Model SHA-256", digest, flush=True)
+        print("GoKernelSmart", MI, "Concord", CORE, "Model SHA-256", digest, flush=True)
         if not opts.model and digest != MODEL:
             raise ValueError("Model.bin changed. Supply --model to explicitly compare a new revision.")
-        mi = source(cache, work, "iCyrene093/mihomo", MI)
+        mi = source(cache, work, "iCyrene093/GoKernelSmart", MI)
         core = source(cache, work, "concord-net/concord", CORE)
         env = dict(os.environ, TZ="UTC", SMART_COMMIT=MI, SMART_SOURCE=str(mi),
                    PARITY_DIR=str(work), PARITY_MODEL=str(model))

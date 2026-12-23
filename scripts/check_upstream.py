@@ -33,7 +33,7 @@ def client_release():
 
 def smart_commit():
     # Freeze the fork head once for every platform in this build.
-    ref = api("iCyrene093/mihomo/git/ref/heads/main-smart")["object"]
+    ref = api("iCyrene093/GoKernelSmart/git/ref/heads/main-smart")["object"]
     if ref["type"] != "commit" or not re.fullmatch("[0-9a-f]{40}", ref["sha"]):
         raise ValueError("Invalid Smart branch commit")
     return ref["sha"]

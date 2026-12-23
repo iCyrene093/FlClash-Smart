@@ -135,16 +135,16 @@ proxy-groups:
 <details>
 <summary>维护者说明（上游同步、发布和补建）</summary>
 
-- **自动构建**　每天北京时间 08:00 检查 FlClash 稳定版和 [mihomo 的 main-smart 分支](https://github.com/iCyrene093/mihomo/tree/main-smart)。上游版本或分支提交变化会触发构建。单独发布本地移植更新时递增 [`PORT_REVISION`](scripts/check_upstream.py)。
-- **源码同步**　构建采用客户端指定的 Concord，应用[集成补丁](concord/integration.patch)和 [Smart 的 Rust 实现](concord/smart)。分类表取自本次构建锁定的 mihomo 提交。算法参考 [Smart 实现](https://github.com/iCyrene093/mihomo/tree/8bd579896f77c7f4515eb0c2524ad0029c08a82c/component/smart)和[选路代码](https://github.com/iCyrene093/mihomo/blob/8bd579896f77c7f4515eb0c2524ad0029c08a82c/adapter/outboundgroup/smart.go)，新算法仍需手动移植。
+- **自动构建**　每天北京时间 08:00 检查 FlClash 稳定版和 [GoKernelSmart 的 main-smart 分支](https://github.com/iCyrene093/GoKernelSmart/tree/main-smart)。上游版本或分支提交变化会触发构建。单独发布本地移植更新时递增 [`PORT_REVISION`](scripts/check_upstream.py)。
+- **源码同步**　构建采用客户端指定的 Concord，应用[集成补丁](concord/integration.patch)和 [Smart 的 Rust 实现](concord/smart)。分类表取自本次构建锁定的 GoKernelSmart 提交。算法参考 [Smart 实现](https://github.com/iCyrene093/GoKernelSmart/tree/8bd579896f77c7f4515eb0c2524ad0029c08a82c/component/smart)和[选路代码](https://github.com/iCyrene093/GoKernelSmart/blob/8bd579896f77c7f4515eb0c2524ad0029c08a82c/adapter/outboundgroup/smart.go)，新算法仍需手动移植。
 - **发布**　校验 15 个安装包的名称、大小和 SHA-256，生成 `manifest.json` 和校验清单。单独构建部分平台时，新版本未集齐安装包会保留为草稿。构建任务失败时会跳过发布。
 - **补建**　手动运行发布工作流时选择 `all`，在 `resume_run` 填入历史运行 ID，多个用逗号分隔。仅复用同分支、同版本、源码检查通过且未过期的产物。修改内核或源码生成脚本后需完整重建。
-- **变更提醒**　独立工作流每天从[适配基准](https://github.com/iCyrene093/mihomo/commit/8bd579896f77c7f4515eb0c2524ad0029c08a82c)或上次提醒的提交开始检查 Smart 源码变化。每个目标提交最多创建一个 Issue，默认通知仓库所有者，可用 Actions 变量 `SMART_NOTIFY_USER` 指定接收人。单独更新模型文件不会触发提醒。
+- **变更提醒**　独立工作流每天从[适配基准](https://github.com/iCyrene093/GoKernelSmart/commit/8bd579896f77c7f4515eb0c2524ad0029c08a82c)或上次提醒的提交开始检查 Smart 源码变化。每个目标提交最多创建一个 Issue，默认通知仓库所有者，可用 Actions 变量 `SMART_NOTIFY_USER` 指定接收人。单独更新模型文件不会触发提醒。
 
 </details>
 
 ## 致谢与许可
 
-感谢 [FlClash](https://github.com/concord-net/FlClash)、[Concord](https://github.com/concord-net/concord)、[vernesong/mihomo](https://github.com/vernesong/mihomo)、[iCyrene093/mihomo](https://github.com/iCyrene093/mihomo) 和 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)。
+感谢 [FlClash](https://github.com/concord-net/FlClash)、[Concord](https://github.com/concord-net/concord)、[vernesong/mihomo](https://github.com/vernesong/mihomo)、[iCyrene093/GoKernelSmart](https://github.com/iCyrene093/GoKernelSmart) 和 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)。
 
-Smart 移植保留上游作者的版权，参见 [mihomo 的 GPLv3 许可](https://github.com/iCyrene093/mihomo/blob/8bd579896f77c7f4515eb0c2524ad0029c08a82c/LICENSE) 和 [Concord 的许可](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/LICENSE)。排序实现参考 Go 标准库，版权和 BSD 三条款许可见 [stable.rs](concord/smart/stable.rs)，并随应用分发于 `assets/data/Smart-Go-LICENSE.txt`。
+Smart 移植保留上游作者的版权，参见 [GoKernelSmart 的 GPLv3 许可](https://github.com/iCyrene093/GoKernelSmart/blob/8bd579896f77c7f4515eb0c2524ad0029c08a82c/LICENSE) 和 [Concord 的许可](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/LICENSE)。排序实现参考 Go 标准库，版权和 BSD 三条款许可见 [stable.rs](concord/smart/stable.rs)，并随应用分发于 `assets/data/Smart-Go-LICENSE.txt`。

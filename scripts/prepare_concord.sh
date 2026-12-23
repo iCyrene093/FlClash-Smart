@@ -13,7 +13,7 @@ for path in lightgbm/lightgbm.go target.go; do
     continue
   fi
   curl -fsSL --retry 3 -o "$tmp/$path" \
-    "https://raw.githubusercontent.com/iCyrene093/mihomo/$SMART_COMMIT/component/smart/$path"
+    "https://raw.githubusercontent.com/iCyrene093/GoKernelSmart/$SMART_COMMIT/component/smart/$path"
 done
 python "$root/scripts/smart_tables.py" "$tmp" "$tmp/tables.rs"
 # An extracted core under a client checkout must not inherit its Git prefix.

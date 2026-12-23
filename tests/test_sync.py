@@ -23,7 +23,7 @@ class SyncTests(unittest.TestCase):
         sha = "a" * 40
         with patch.object(sync, "api", return_value={"object": {"type": "commit", "sha": sha}}) as api:
             self.assertEqual(sync.smart_commit(), sha)
-            api.assert_called_once_with("iCyrene093/mihomo/git/ref/heads/main-smart")
+            api.assert_called_once_with("iCyrene093/GoKernelSmart/git/ref/heads/main-smart")
         with patch.object(sync, "api", return_value={"object": {"type": "commit", "sha": "invalid"}}):
             with self.assertRaises(ValueError):
                 sync.smart_commit()

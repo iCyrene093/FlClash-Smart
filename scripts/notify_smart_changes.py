@@ -1,4 +1,4 @@
-"""Notify the maintainer when mihomo Smart sources need port review."""
+"""Notify the maintainer when GoKernelSmart sources need port review."""
 import argparse
 import json
 import os
@@ -12,7 +12,7 @@ if __package__:
 else:
     from check_upstream import SMART_BASELINE as BASELINE, smart_commit
 
-UPSTREAM = "https://github.com/iCyrene093/mihomo"
+UPSTREAM = "https://github.com/iCyrene093/GoKernelSmart"
 MARKER = re.compile(r"<!-- concord-smart-review-iCyrene093: ([0-9a-f]{40}) -->")
 CONFIG_KEY = re.compile(r"smart|lightgbm|lgbm|collectdata|sample.rate|prefer.asn", re.I)
 
@@ -56,7 +56,7 @@ def changes(base, head):
 def review_body(owner, base, head, files):
     listing = "\n".join(f"- `{path}`" for path in files)
     return f"""<!-- concord-smart-review-iCyrene093: {head} -->
-@{owner}，mihomo Smart 分支源码发生变化，需要人工评估并适配 Concord 的 Rust 实现。
+@{owner}，GoKernelSmart 的 Smart 相关源码发生变化，需要人工评估并适配 Concord 的 Rust 实现。
 
 本次比较从 `{base}` 到 `{head}`，对应上游 `main-smart` 分支。
 
