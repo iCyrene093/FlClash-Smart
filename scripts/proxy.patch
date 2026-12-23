@@ -373,6 +373,100 @@ index af3e64a8..8f885497 100644
        }
      }, fireImmediately: true);
    }
+diff --git a/lib/manager/vpn_manager.dart b/lib/manager/vpn_manager.dart
+index 4b0d5c6..8503ea1 100644
+--- a/lib/manager/vpn_manager.dart
++++ b/lib/manager/vpn_manager.dart
+@@ -6,6 +6,7 @@ import 'package:fl_clash/enum/enum.dart';
+ import 'package:fl_clash/providers/action.dart';
+ import 'package:fl_clash/providers/app.dart';
+ import 'package:fl_clash/providers/state.dart';
++import 'package:fl_clash/state.dart';
+ import 'package:flutter/widgets.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:prism_ui/banner.dart';
+@@ -32,6 +33,19 @@ final _vpnRestartTargetProvider = Provider.autoDispose<VpnRestartTarget?>((
+   return null;
+ });
+ 
++/// Whether the running VPN sends apps to an HTTP port the Core no longer has open.
++/// Android fixes that port when the VPN starts, and a profile brings its own.
++final _vpnProxyGoneProvider = Provider.autoDispose<bool>((ref) {
++  if (ref.watch(listenerSettingsProvider) == null) return false;
++  final running = ref.watch(
++    androidServiceViewProvider.select((view) => view.last?.actual?.options),
++  );
++  return running != null &&
++      running.enable &&
++      running.systemProxy &&
++      running.port != ref.watch(activeHttpPortProvider);
++});
++
+ class VpnManager extends ConsumerStatefulWidget {
+   final Widget child;
+ 
+@@ -42,12 +56,60 @@ class VpnManager extends ConsumerStatefulWidget {
+ }
+ 
+ class _VpnContainerState extends ConsumerState<VpnManager> {
++  static const _restartGrace = Duration(seconds: 5);
++
++  late final AppLifecycleListener _lifecycle;
++  Timer? _tipTimer;
++
+   @override
+   void initState() {
+     super.initState();
++    _lifecycle = AppLifecycleListener(
++      onShow: () {
++        final target = ref.read(_vpnRestartTargetProvider);
++        if (target != null && ref.read(_vpnProxyGoneProvider)) {
++          _replaceProxy(target);
++        }
++      },
++    );
+     ref.listenManual(_vpnRestartTargetProvider, (prev, next) {
+-      if (next != null && prev != next) {
++      if (prev == next) return;
++      _tipTimer?.cancel();
++      if (next == null) return;
++      if (!ref.read(_vpnProxyGoneProvider)) {
+         _showRestartTip(next);
++      } else if (_visible) {
++        _replaceProxy(next);
++      }
++    });
++  }
++
++  @override
++  void dispose() {
++    _lifecycle.dispose();
++    _tipTimer?.cancel();
++    super.dispose();
++  }
++
++  /// A restart stops the service first, and Android may refuse to bring one back
++  /// from the background. Until the app shows, traffic outside the proxy still works.
++  bool get _visible => switch (WidgetsBinding.instance.lifecycleState) {
++    null || AppLifecycleState.resumed || AppLifecycleState.inactive => true,
++    _ => false,
++  };
++
++  /// Apps that use the proxy have no network until the VPN names the new port, so
++  /// this does not wait for a tap, unless the restart does not take.
++  void _replaceProxy(VpnRestartTarget target) {
++    _tipTimer?.cancel();
++    unawaited(
++      globalState.safeRun(
++        () => ref.read(setupActionProvider.notifier).restartVpn(target),
++      ),
++    );
++    _tipTimer = Timer(_restartGrace, () {
++      if (mounted && ref.read(_vpnRestartTargetProvider) == target) {
++        _showRestartTip(target);
+       }
+     });
+   }
 diff --git a/lib/providers/actions/resources.dart b/lib/providers/actions/resources.dart
 index 42a46303..63001b68 100644
 --- a/lib/providers/actions/resources.dart
