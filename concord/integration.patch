@@ -4590,6 +4590,22 @@ index 6cd63550..23117a6d 100644
      }
  
      pub(super) async fn request(
+diff --git a/crates/proxy/src/masque/session.rs b/crates/proxy/src/masque/session.rs
+index e0d5fffd..91b7d8b8 100644
+--- a/crates/proxy/src/masque/session.rs
++++ b/crates/proxy/src/masque/session.rs
+@@ -25,8 +25,10 @@ impl SessionTunnel for MasqueUdp {
+         async move { tunnel.resolve(&shared, &*resolver, &host, initiator).await }
+     }
+ 
++    /// A path that seems silent only turns new flows away: a session polls this between sending
++    /// and the answer, where a live path looks silent too after a quiet spell.
+     fn usable(&self) -> bool {
+-        self.tunnel.usable()
++        self.tunnel.open()
+     }
+ }
+ 
 diff --git a/crates/proxy/src/masque/tests.rs b/crates/proxy/src/masque/tests.rs
 index 5dd0f7aa..15d26509 100644
 --- a/crates/proxy/src/masque/tests.rs
@@ -4633,7 +4649,7 @@ index 5dd0f7aa..15d26509 100644
 +    }
 +}
 diff --git a/crates/proxy/src/masque/tunnel.rs b/crates/proxy/src/masque/tunnel.rs
-index ac564551..c7a8f590 100644
+index ac564551..e230ea3a 100644
 --- a/crates/proxy/src/masque/tunnel.rs
 +++ b/crates/proxy/src/masque/tunnel.rs
 @@ -20,6 +20,8 @@ use crate::wireguard::dns::RemoteDns;
@@ -4645,16 +4661,24 @@ index ac564551..c7a8f590 100644
      stop: CancellationToken,
      _driver: StackDriver,
      _send: JoinHandle<()>,
-@@ -34,7 +36,7 @@ impl Drop for Tunnel {
+@@ -33,9 +35,15 @@ impl Drop for Tunnel {
+ }
  
  impl Tunnel {
-     pub(super) fn usable(&self) -> bool {
--        !self.stop.is_cancelled()
-+        !self.stop.is_cancelled() && self.client.as_ref().is_none_or(|client| client.usable())
+-    pub(super) fn usable(&self) -> bool {
++    /// Whether the tunnel still runs, which is all a session already on it asks.
++    pub(super) fn open(&self) -> bool {
+         !self.stop.is_cancelled()
      }
++
++    /// Whether a new stream or session should go on the tunnel.
++    pub(super) fn usable(&self) -> bool {
++        self.open() && self.client.as_ref().is_none_or(|client| client.usable())
++    }
      pub(super) fn close(&self) {
          self.stop.cancel();
-@@ -69,6 +71,7 @@ impl Tunnel {
+     }
+@@ -69,6 +77,7 @@ impl Tunnel {
              capsule::send(&mut write, 3, &capsule::routes()).await?;
          }
          let stop = tasks.child_token();
@@ -4662,7 +4686,7 @@ index ac564551..c7a8f590 100644
          let (send, recv) = if let Some((client, id)) = h3 {
              h3_operations(wired.send, wired.recv, read, write, client, id)
          } else {
-@@ -81,6 +84,7 @@ impl Tunnel {
+@@ -81,6 +90,7 @@ impl Tunnel {
                  config.dns.clone(),
                  config.addrs.iter().any(|ip| ip.is_ipv6()),
              ),
