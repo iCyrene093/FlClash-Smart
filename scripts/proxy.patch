@@ -215,6 +215,148 @@ index 7041246f..8d282a45 100644
          );
          runApp(guardedRoot(buildAppRoot(container)));
        } catch (e, s) {
+diff --git a/lib/manager/core_manager.dart b/lib/manager/core_manager.dart
+index e2c987b..035baac 100644
+--- a/lib/manager/core_manager.dart
++++ b/lib/manager/core_manager.dart
+@@ -17,6 +17,8 @@ import 'package:flutter/widgets.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:prism_ui/banner.dart';
+ 
++import 'core_recovery.dart';
++
+ class CoreManager extends ConsumerStatefulWidget {
+   final Widget child;
+ 
+@@ -287,6 +289,7 @@ class _CoreContainerState extends ConsumerState<CoreManager> {
+     _demand.removeListener(_syncConnectionCounters);
+     unawaited(_crashes?.cancel());
+     _closeFeeds();
++    _recovery.dispose();
+     _usageTimer?.cancel();
+     debouncer.cancel(FunctionTag.configWarnings);
+     super.dispose();
+@@ -524,13 +527,30 @@ class _CoreContainerState extends ConsumerState<CoreManager> {
+     );
+   }
+ 
++  late final _recovery = CoreRecovery(
++    // A Core that came up but refused the config would refuse it again.
++    wanted: () =>
++        mounted &&
++        ref.read(coreStatusProvider) == CoreStatus.disconnected &&
++        ref.read(setupActionProvider.notifier).runsAsked == _runsAskedAtLoss,
++    restart: () {
++      ref.read(setupActionProvider.notifier).resumeOnRestart();
++      return ref.read(coreActionProvider.notifier).restartCore();
++    },
++  );
++  var _runsAskedAtLoss = 0;
++
+   void _onCrash(String message) {
+     if (ref.read(coreStatusProvider) != CoreStatus.connected) {
+       return;
+     }
+     ref.read(coreStatusProvider.notifier).value = CoreStatus.disconnected;
+     ref.read(coreStopReasonProvider.notifier).value = message;
+-    ref.read(setupActionProvider.notifier).onCoreLost();
++    final setup = ref.read(setupActionProvider.notifier)..onCoreLost();
++    if (system.isDesktop && setup.wantsRunning) {
++      _runsAskedAtLoss = setup.runsAsked;
++      _recovery.lost();
++    }
+     if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+       dialogs.showBanner(message, level: BannerLevel.error);
+     }
+diff --git a/lib/manager/core_recovery.dart b/lib/manager/core_recovery.dart
+new file mode 100644
+index 0000000..ea6fee2
+--- /dev/null
++++ b/lib/manager/core_recovery.dart
+@@ -0,0 +1,83 @@
++import 'dart:async';
++import 'dart:math';
++
++import 'package:clock/clock.dart';
++import 'package:fl_clash/common/common.dart';
++import 'package:fl_clash/enum/enum.dart';
++
++/// Brings back a desktop Core that was lost during a run. The app may be hidden
++/// in the tray with nobody there to restart it.
++class CoreRecovery {
++  CoreRecovery({
++    required bool Function() wanted,
++    required Future<bool> Function() restart,
++  }) : _wanted = wanted,
++       _restart = restart;
++
++  static const delays = [
++    Duration(seconds: 1),
++    Duration(seconds: 3),
++    Duration(seconds: 10),
++    Duration(seconds: 30),
++    Duration(minutes: 1),
++  ];
++
++  /// A Core that is lost this often is not going to stay.
++  static const maxAttempts = 10;
++
++  /// A Core that ran this long since the last loss starts the count again.
++  static const steady = Duration(minutes: 10);
++
++  final bool Function() _wanted;
++  final Future<bool> Function() _restart;
++
++  Timer? _timer;
++  DateTime? _lastLoss;
++  var _attempts = 0;
++
++  void lost() {
++    final now = clock.now();
++    if (_lastLoss case final last? when now.difference(last) > steady) {
++      _attempts = 0;
++    }
++    _lastLoss = now;
++    _schedule();
++  }
++
++  void dispose() => _timer?.cancel();
++
++  void _schedule() {
++    _timer?.cancel();
++    if (_attempts >= maxAttempts) {
++      commonPrint.log(
++        'Core not restarted: lost or failed $_attempts times',
++        logLevel: LogLevel.error,
++      );
++      return;
++    }
++    final delay = delays[min(_attempts, delays.length - 1)];
++    _attempts++;
++    _timer = Timer(delay, () => unawaited(_attempt()));
++  }
++
++  Future<void> _attempt() async {
++    if (!_wanted()) return;
++    commonPrint.log(
++      'Restarting the lost Core, attempt $_attempts',
++      logLevel: LogLevel.warning,
++    );
++    var restarted = false;
++    try {
++      restarted = await _restart();
++    } catch (error) {
++      commonPrint.log(
++        'Core restart failed: ${compactError(error)}',
++        logLevel: LogLevel.warning,
++      );
++    }
++    // A Core lost again meanwhile has its own attempt waiting.
++    if (!restarted && _timer?.isActive != true && _wanted()) {
++      _schedule();
++    }
++  }
++}
 diff --git a/lib/manager/proxy_manager.dart b/lib/manager/proxy_manager.dart
 index af3e64a8..8f885497 100644
 --- a/lib/manager/proxy_manager.dart
@@ -243,6 +385,87 @@ index 42a46303..63001b68 100644
        final client = HttpClient();
        try {
          final request = await client.getUrl(Uri.parse(url));
+diff --git a/lib/providers/actions/setup.dart b/lib/providers/actions/setup.dart
+index 98d1174..5a94fb1 100644
+--- a/lib/providers/actions/setup.dart
++++ b/lib/providers/actions/setup.dart
+@@ -251,7 +251,12 @@ class SetupAction extends _$SetupAction
+     return true;
+   });
+ 
++  /// Counts the starts and stops asked for, not the ones a failed start takes back.
++  int get runsAsked => _runsAsked;
++  var _runsAsked = 0;
++
+   Future<bool> setRunning(bool running, {bool initialize = false}) {
++    _runsAsked++;
+     if (running &&
+         !initialize &&
+         !ref.read(initProvider) &&
+@@ -392,7 +397,9 @@ class SetupAction extends _$SetupAction
+           _endsWithCore &&
+           run != null &&
+           _runs.isCurrent(run)) {
+-        await globalState.safeRun(() => setRunning(false));
++        await globalState.safeRun(
++          () => _run(RunRequest(phase: DispatchPhase.stop)),
++        );
+       }
+     } finally {
+       task.ended.complete();
+@@ -616,7 +623,7 @@ class SetupAction extends _$SetupAction
+ 
+   // False means building the profile, the config write, or the Core setup
+   // step failed; a profile that fails to build is still pushed to the Core
+-  // as the empty config so it never keeps serving the previous one.
++  // as the empty config so it never keeps serving another one.
+   // authorizeCore failures still throw.
+   Future<bool> applyProfile({bool silence = false, bool force = false}) async {
+     return _settleSetup(await runSetup(force: force, silence: silence));
+diff --git a/lib/providers/actions/setup_apply.dart b/lib/providers/actions/setup_apply.dart
+index a116340..3b298dc 100644
+--- a/lib/providers/actions/setup_apply.dart
++++ b/lib/providers/actions/setup_apply.dart
+@@ -299,6 +299,25 @@ class SetupConfigApplier {
+     _ref.invalidate(tailnetAppliedProvider);
+   }
+ 
++  /// Whether the Core runs [profile] and nothing it has open was closed since.
++  bool _canKeepRunning(
++    Profile? profile,
++    ConfigInputs inputs,
++    DesktopCoreSession? session,
++  ) {
++    final running = globalState.appliedConfig;
++    if (session != _pushedTo || running is! AppliedRunning) return false;
++    final state = running.built.inputs.$1;
++    final open = running.key.tailscaleInbound;
++    final asked = inputs.tailscale.openInbound(
++      developerBuild: _ref.read(isDeveloperBuildProvider),
++    );
++    return state.profileId == profile?.id &&
++        (!state.trustInbounds || (profile?.trustInbounds ?? false)) &&
++        open.tcp.every(asked.tcp.contains) &&
++        open.udp.every(asked.udp.contains);
++  }
++
+   /// Nothing is known until the push ends. The returned callback puts the record
+   /// back for a Core that refused the config and kept running its own.
+   void Function() _markUnknown(DesktopCoreSession? session) {
+@@ -411,6 +430,13 @@ class SetupConfigApplier {
+       () async {
+         final build = await _build(profile, inputs);
+         profileFailed = build is _Unbuilt;
++        // The fallback refuses every connection, so it only takes the place of
++        // another profile, never of the last version of this one that did build.
++        if (profileFailed &&
++            preloadInvoke == null &&
++            _canKeepRunning(profile, inputs, session)) {
++          return;
++        }
+         final CoreOptions options;
+         final TailscaleInbound tailscaleInbound;
+         final HostSettings host;
 diff --git a/lib/providers/actions/setup_tun.dart b/lib/providers/actions/setup_tun.dart
 index d4467b75..972626f0 100644
 --- a/lib/providers/actions/setup_tun.dart

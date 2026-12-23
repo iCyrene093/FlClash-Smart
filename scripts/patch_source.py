@@ -679,7 +679,7 @@ def patch_recipe(src_dir: str):
       return pushed;""")
     replace("      recordConfig(const AppliedFallback());", """      _publishSettings(null);
       recordConfig(const AppliedFallback());""")
-    path.write_text(content, encoding="utf-8")
+    path.write_text(content, encoding="utf-8", newline="\n")
 
 
 def patch_editor(src_dir: str):
@@ -744,7 +744,7 @@ def patch_live_settings(src_dir: str):
         content = path.read_text(encoding="utf-8")
         for old, new in edits:
             content = apply_snippet_replacement(content, old, new, name)
-        path.write_text(content, encoding="utf-8")
+        path.write_text(content, encoding="utf-8", newline="\n")
 
 
 def patch_proxy_helpers(src_dir: str):

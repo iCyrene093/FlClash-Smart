@@ -1084,6 +1084,14 @@ struct Worker {
     changes: usize,
     selections: Arc<crate::selection::SelectionStore>,
 }
+/// Runs one step of the worker. A step that panics is lost alone: a worker that ended with it would
+/// leave every Smart group on the scores of that moment until the core restarts.
+fn survive(what: &'static str, step: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).is_err() {
+        tracing::error!(what, "Smart learning step panicked");
+    }
+}
+
 impl Worker {
     fn answer(&mut self, epoch: u64, (sub, kind, answer): ProbeResult) {
         let exits::Answer::Verdict(v) = answer else {
@@ -1492,11 +1500,11 @@ impl Worker {
             }
             let result = tokio::task::spawn_blocking(move || {
                 for event in batch.drain(..) {
-                    self.handle(event);
+                    survive("feedback", || self.handle(event));
                 }
                 if flush {
                     minute += 5;
-                    self.maintenance(minute);
+                    survive("maintenance", || self.maintenance(minute));
                 }
                 if adjust {
                     let pressure = concord_platform::smart_memory_pressure();
